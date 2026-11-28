@@ -37,3 +37,19 @@ Event, and fails on a Protocol violation.
 ```bash
 cargo run -p pubky-watcher --example run_under_cycle
 ```
+
+## `stream_run_under_cycle`
+
+The low-level path over Event streams: an Indexer's own `Run` under a `Cycle`, which reads
+one Batch of the Event stream of each of three User pubkeys per Turn. The Run checks each
+Batch with `check_stream_limit` and `check_stream_cursors`, and each Event with
+`check_event_user_pubkey`, before it handles it. Where the Stream consumer would stop the
+Run, it goes on to the next user: it skips a Batch with a Protocol violation, and ends one at
+an Event of another User pubkey, with the Events before it handled. `WatcherClient` returns
+at most the Events asked for, so `check_stream_limit` finds a violation only through a
+`StreamReader` of your own. The user's Cursor stays before the violation, so every later
+Turn stops at the same place.
+
+```bash
+cargo run -p pubky-watcher --example stream_run_under_cycle
+```

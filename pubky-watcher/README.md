@@ -299,13 +299,13 @@ The rules a Consumer applies to a Homeserver's answer are public, as Protocol ch
 `check_stream_cursors` and `check_event_user_pubkey` for an Event stream's. Each returns the
 `ProtocolViolation` it finds and does nothing else: it handles, logs, skips and stops nothing.
 What a Consumer does about a violation is a default. Your own `Run` calls the same checks and
-reacts in its own way, for instance by handling the Events before a foreign one and going on
-to the next user.
+reacts in its own way, for instance by handling the Events before an Event of another User
+pubkey and going on to the next user.
 
 ## Examples
 
-See [`examples/`](examples/README.md): one per Consumer and one for your own `Run` under a
-`Cycle`.
+See [`examples/`](examples/README.md): one per Consumer, and two for your own `Run` under a
+`Cycle`, over an Events feed and over Event streams.
 
 ## Versioning
 

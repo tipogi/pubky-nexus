@@ -141,7 +141,7 @@ pub fn check_stream_cursors(
 /// Event stream inject another's Events.
 ///
 /// It checks one Event, so that a Run can call it in its own handling loop and choose what
-/// becomes of the Events before a foreign one.
+/// becomes of the Events before an Event of another User pubkey.
 ///
 /// Returns only `ForeignEvent` of [`ProtocolViolation`]. It only reports: what follows is the
 /// caller's.
