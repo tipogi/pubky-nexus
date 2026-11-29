@@ -19,8 +19,9 @@ pub const DEFAULT_MAX_FILE_SIZE: u64 = 100 * (1 << 20);
 
 /// How long a request of a Client that sets no timeout
 /// ([`WatcherClientBuilder::request_timeout`]) may take, reading the response body included,
-/// so that it can download a blob of [`DEFAULT_MAX_FILE_SIZE`]. It bounds each Read of an
-/// Events feed or Event stream too.
+/// so that it can download a blob of [`DEFAULT_MAX_FILE_SIZE`]. It bounds each request of an
+/// Events feed or Event stream too; a rate-limited Read of an Event stream makes more than
+/// one ([`WatcherClientBuilder::request_timeout`]).
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Waits between the retries of a rate-limited Read of an Event stream.
@@ -180,15 +181,18 @@ impl WatcherClientBuilder {
         self
     }
 
-    /// How long a request may take, reading the response body included
-    /// ([`DEFAULT_REQUEST_TIMEOUT`] by default). A Read that runs out of it fails with
-    /// [`HsErrorKind::Timeout`].
+    /// How long one request may take, reading the response body included
+    /// ([`DEFAULT_REQUEST_TIMEOUT`] by default). A Read whose request runs out of it fails
+    /// with [`HsErrorKind::Timeout`].
     ///
-    /// It bounds every Read: of an Events feed or Event stream as much as of a Resource or a
-    /// blob. There is no separate timeout for event Reads, so lower this one to make them
-    /// shorter. A Stream consumer reads its users one after the other, each Read up to this
-    /// long; [`StreamConsumerBuilder::budget`](crate::StreamConsumerBuilder::budget) bounds
-    /// the whole Run.
+    /// It bounds every request: of an Events feed or Event stream as much as of a Resource or
+    /// a blob. There is no separate timeout for event Reads, so lower this one to make them
+    /// shorter. A Read is one request, except a Read of an Event stream the Homeserver rate
+    /// limits: it is sent up to three more times, after waits of 1, 2 and 3 s, so it can take
+    /// four times this timeout and 6 s more. Finding the Homeserver on the Pubky network,
+    /// before a request, is not bounded by it. A Stream consumer reads its users one after
+    /// the other; [`StreamConsumerBuilder::budget`](crate::StreamConsumerBuilder::budget)
+    /// bounds the whole Run.
     pub fn request_timeout(mut self, request_timeout: Duration) -> Self {
         self.request_timeout = request_timeout;
         self

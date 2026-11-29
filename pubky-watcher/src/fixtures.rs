@@ -1,9 +1,15 @@
 //! Test fixtures shared by the unit tests: random User pubkeys, the Stream events of one,
-//! and the Protocol violation of a Cursor that does not advance.
+//! the Protocol violation of a Cursor that does not advance, and a leaked value.
 
 use pubky::{Keypair, PubkyResource, PublicKey};
 
 use crate::{EventType, ProtocolViolation, StreamEvent};
+
+/// `value`, kept for the rest of the test run: a fake reader or Handler a Consumer takes by
+/// value that the test still looks at afterwards.
+pub(crate) fn leak<T>(value: T) -> &'static T {
+    Box::leak(Box::new(value))
+}
 
 /// A random pubkey, for a User pubkey or a Homeserver pubkey.
 pub(crate) fn key() -> PublicKey {

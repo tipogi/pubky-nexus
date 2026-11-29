@@ -177,7 +177,8 @@ impl Watcher {
     ///     .handler(MyHandler)
     ///     .build(shutdown_rx)?;
     /// let outcome = consumer.run(users).await?;
-    /// // store outcome.checkpoints: they are the next Run's users as they are
+    /// // store outcome.checkpoints: they are the next Run's users as they are when
+    /// // outcome.stopped is None, and rotated past the user it names otherwise
     /// // outcome.failures: the users whose Batch ended early;
     /// // outcome.stopped: the user the Run stopped at, and why
     /// ```

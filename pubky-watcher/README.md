@@ -59,11 +59,11 @@ let consumer = Watcher::stream(WatcherClient::mainnet()?, hs_pubkey)
 
 // `users` is a `Vec<(PublicKey, EventCursor)>`, from your Cursor store.
 let outcome = consumer.run(users).await?;
-// Store `outcome.checkpoints`: one pair per user given, in the order given. They are the
-// next Run's users as they are. `outcome.failures` lists the users whose Batch ended early,
-// and `outcome.stopped` names the user the Run stopped at, and why, if it stopped before
-// reading every user.
-let outcome = consumer.run(outcome.checkpoints).await?;
+// Store `outcome.checkpoints`: one pair per user given, in the order given.
+// `outcome.failures` lists the users whose Batch ended early, and `outcome.stopped` names
+// the user the Run stopped at, and why, if it stopped before reading every user. The
+// Checkpoints are the next Run's users: as they are when `outcome.stopped` is `None`, and
+// rotated past the user it names otherwise (see "Catching up").
 ```
 
 A user listed twice fails the Run before any Read, with `WatcherError::DuplicateUser`. A Run
@@ -102,8 +102,8 @@ each of them:
 - **It returns every Checkpoint.** Whatever went wrong with a user, with the Homeserver or
   in your Handler, the Run returns `Ok` with a `StreamOutcome<E>`, whose `checkpoints` hold
   one pair of User pubkey and Cursor for every user given, in the order given. A plain `?` on
-  a Run keeps them. A Checkpoint moves after each Event your Handler handled, and never past
-  one it did not handle.
+  a Run keeps them; only a Run that fails, as the last point says, loses them. A Checkpoint
+  moves after each Event your Handler handled, and never past one it did not handle.
 - **A failure that belongs to one user ends that user's Batch only.** The next user is still
   read. `failures` lists each such user with the error, a `WatcherError<E>`: `Handler(E)`,
   your Handler's own error, or `Homeserver`, the `HsError` of the Read the Homeserver refused.
@@ -116,18 +116,22 @@ each of them:
   every user was read. The failure that stops a Run is not also listed in `failures`. A spent
   Budget is not a failure: the user it stops the Run at is also in `failures` when their
   Batch ended early.
-- **A Budget bounds the Run.** Each Read may take up to the Client's request timeout (300 s
-  by default), so without a Budget a slow Homeserver can hold one Run for that long per user.
-  Set one with `.budget(Duration)` on the builder; a Run has none unless it is set. The Budget
-  starts with the Run and is looked at after each user, so every Run reads at least one user
-  and no Batch is cut short: one user's Batch may take the Run past its Budget. When it has
-  run out and users are left, the Run stops at the user just read with
-  `StopReason::BudgetSpent`. A Budget that runs out after the last user does not stop the
-  Run.
-- **A Run's own error means the Run could not be made.** It fails with a `WatcherError<E>`
-  only as `DuplicateUser` (a User pubkey given twice) or `Panicked` (a panic outside your
-  Handler, in your `StreamReader` or in the crate). That panic loses every Checkpoint of the
-  Run: start the next one from the Cursors you last stored.
+- **A Budget bounds the Run.** Each request may take up to the Client's request timeout
+  (300 s by default), and a rate-limited Read of an Event stream is sent up to three more
+  times, so without a Budget a slow Homeserver can hold one Run for that long or longer per
+  user. Set one with `.budget(Duration)` on the builder; a Run has none unless it is set.
+  The Budget starts with the Run and is looked at after each user, so every Run reads at
+  least one user and no Batch is cut short: one user's Batch may take the Run past its
+  Budget. When it has run out and users are left, the Run stops at the user just read with
+  `StopReason::BudgetSpent`; the Run does not reorder the users, so start the next one after
+  that user (see "Catching up"). A Budget that runs out after the last user does not stop
+  the Run.
+- **A Run fails only when it could not be made, or panicked outside your Handler.** It fails
+  with a `WatcherError<E>` only as `DuplicateUser` (a User pubkey given twice, before any
+  Read) or `Panicked` (a panic outside your Handler, in your `StreamReader` or in the crate).
+  That panic can come after earlier users' Events were handled, and loses every Checkpoint of
+  the Run: start the next one from the Cursors you last stored, and your Handler gets those
+  Events again.
 
 Which failure belongs to whom:
 
@@ -135,7 +139,7 @@ Which failure belongs to whom:
 |---|---|---|---|
 | The Homeserver refuses the user's Read: `HsErrorKind` `NotFound`, `Rejected` (every status, `408` included), `TooLarge`, `Malformed`, `Sdk` | the user | Ends that user's Batch, reads the next user | The Cursor they were given |
 | Your Handler fails on one of the user's Events | the user | Ends that user's Batch, reads the next user | The last Event handled |
-| Your Handler panics on one of the user's Events | the Indexer | Stops | The last Event handled |
+| Your Handler panics on one of the user's Events (caught only when panics unwind: under `panic = "abort"` the process ends) | the Indexer | Stops; the panic is logged at `error` with the Event's Cursor and its message, cut to 256 bytes | The last Event handled |
 | The Homeserver cannot be read: `HsErrorKind` `Timeout`, `Transport`, `ServerError`, `RateLimited` (the Client has already retried a rate-limited Read) | the Homeserver | Stops | The Cursor they were given |
 | A Protocol violation, of any kind | the Homeserver | Stops; none of that answer's Events is handled | The Cursor they were given |
 | The Run's Budget runs out after the user, and users are left | the Indexer | Stops | After their Batch; if it ended early, as the row of the failure that ended it says (that user is also in `failures`) |
@@ -162,7 +166,8 @@ Homeserver had none: you have caught up.
 - **A Stream consumer has one Checkpoint per user.** Run again while any user's Checkpoint
   moved and the Run did not stop: `outcome.checkpoints` differ from the users given, and
   `outcome.stopped` is `None`. A Run that spent its Budget has users left: rotate the
-  Checkpoints and run again. Store the Checkpoints of every Run, a stopped one's too.
+  Checkpoints and run again, while a Checkpoint moves. Store the Checkpoints of every Run, a
+  stopped one's too.
 
 ```rust,ignore
 // A Feed consumer. `cursor` is an `EventCursor`, from your Cursor store.
@@ -181,21 +186,29 @@ loop {
     let outcome = consumer.run(users.clone()).await?;
     let moved = outcome.checkpoints != users;
     users = outcome.checkpoints; // store them, whatever `stopped` says
-    match outcome.stopped {
-        None if moved => {} // there may be more: run again
-        None | Some((_, StopReason::Shutdown)) => break, // caught up, or shutting down
-        Some((user_pubkey, StopReason::BudgetSpent)) => {
-            start_after(&mut users, &user_pubkey); // users are left: run again
+    let Some((user_pubkey, reason)) = outcome.stopped else {
+        if moved {
+            continue; // there may be more: run again
         }
-        Some((user_pubkey, reason)) => {
+        break; // caught up
+    };
+    start_after(&mut users, &user_pubkey); // after every stop
+    match reason {
+        StopReason::BudgetSpent if moved => {} // users are left: run again
+        StopReason::Homeserver(_) | StopReason::Protocol(_) => {
             // See "When the Homeserver stopped the Run"; `back_off` is yours.
-            start_after(&mut users, &user_pubkey);
             back_off(reason);
             break;
         }
+        // Your shutdown, your Handler's panic, a spent Budget where nothing moved (the users
+        // it did not reach go first next time), or a reason added later: nothing to back off.
+        _ => break,
     }
 }
 ```
+
+The `stream_consumer` example runs this loop, `start_after` included (see
+[`examples/`](examples/README.md)).
 
 Compare Cursors; `handled_events` is not the test. On a Feed consumer it can be zero while the
 Checkpoint moved (a Batch whose lines are no Event), and more than zero while the Checkpoint
@@ -223,7 +236,8 @@ times inside that Read, so a Run that stopped as rate limited has already used t
 names the User pubkey the Run stopped at. Rotate the Checkpoints so that this user goes last:
 
 ```rust,ignore
-// `users` holds the Checkpoints of the Run that stopped at `user_pubkey`.
+// `users` holds the Checkpoints of the Run that stopped at `user_pubkey`. The same function
+// is in `examples/stream_consumer.rs`, where it is compiled.
 fn start_after(users: &mut [(PublicKey, EventCursor)], user_pubkey: &PublicKey) {
     if let Some(i) = users.iter().position(|(user, _)| user == user_pubkey) {
         users.rotate_left(i + 1);
@@ -309,9 +323,11 @@ let client = WatcherClient::builder()
     .build()?;
 ```
 
-The request timeout (300 s by default) bounds every Read, those of an Events feed or Event
-stream included: there is no separate timeout for event Reads. A Stream consumer's Budget
-bounds a whole Run.
+The request timeout (300 s by default) bounds every request, those of an Events feed or Event
+stream included: there is no separate timeout for event Reads. A Read is one request, except
+a rate-limited Read of an Event stream, which is sent up to three more times, after waits of
+1, 2 and 3 s. Finding the Homeserver on the Pubky network, before a request, is not bounded by
+it. A Stream consumer's Budget bounds a whole Run.
 
 All three fail with a `ClientError`, whose `source()` is the SDK's error. A Client can also
 wrap an SDK you already set up, with `from_pubky` or `from_shared`. `sdk()` returns the SDK
@@ -422,10 +438,12 @@ as it was first extracted:
   `match`, as `StopReason` is `#[non_exhaustive]`.
 - Dropping the future of a Run aborts the Run's task, which used to go on reading and
   handing Events to the Handler. This holds for `FeedConsumer::run`, `StreamConsumer::run`,
-  `Run::run` and `run_on_own_task`. The Run's Checkpoints are lost: the next Run starts from
-  the Cursors in your Cursor store. The abort does not wait: a task being polled on another
-  worker thread runs on to its next await and ends there. A Handler call may now be
-  cancelled between two awaits. A Run that ends on its own is not affected.
+  `Run::run`, `run_on_own_task` and `Cycle::run`. The Run's Checkpoints are lost, and a
+  Handler call may now be cancelled between two awaits. Dropping `Cycle::run` aborts the task
+  of the Turn's Run in progress and calls neither `record_turn` for that Turn nor
+  `after_cycle`. The task ends the next time it has to wait, as `run_on_own_task`'s "Cancel
+  safety" says: until then a task being polled goes on, and a Handler that never waits can be
+  handed the rest of its Batch. A Run that ends on its own is not affected.
 - `BuildError` is removed: `Cycle` has an associated `type Error`, returned by `build_run`,
   `homeservers` and `run`.
 - `HsErrorKind::from_sdk` and `HsErrorKind::from_reqwest` are no longer public, and

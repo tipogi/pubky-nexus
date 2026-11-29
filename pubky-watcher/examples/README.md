@@ -18,11 +18,12 @@ cargo run -p pubky-watcher --example feed_consumer
 
 ## `stream_consumer`
 
-Per User pubkey: a Stream consumer, built once with `Watcher::stream`. It makes three Runs
-over the Event streams (`/events-stream`) of three User pubkeys on the Homeserver. Each Run
-returns one Checkpoint per User pubkey, and they are the next Run's users as they are. It
-prints each user whose Batch ended early, and ends when a Run stopped before reading every
-user, naming the user it stopped at.
+Per User pubkey: a Stream consumer, built once with `Watcher::stream` and given a Budget. It
+makes up to three Runs over the Event streams (`/events-stream`) of three User pubkeys on the
+Homeserver, and runs again while a Checkpoint moves. Each Run returns one Checkpoint per User
+pubkey, and they are the next Run's users: as they are, or rotated by `start_after` past the
+user a stopped Run names. It prints each user whose Batch ended early, and the user a Run
+stopped at, and why.
 
 ```bash
 cargo run -p pubky-watcher --example stream_consumer

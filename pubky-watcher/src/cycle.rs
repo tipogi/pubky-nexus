@@ -183,6 +183,14 @@ where
     ///
     /// # Returns
     /// How every Turn ended, as a [`CycleReport`].
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the returned future aborts the task of the Turn's Run in progress, and its
+    /// Checkpoints are lost: see [`run_on_own_task`](crate::run_on_own_task#cancel-safety).
+    /// Neither [`Self::record_turn`] for that Turn nor [`Self::after_cycle`] is called, so a
+    /// backoff they keep is not updated. To end a Cycle and have both called, use
+    /// [`Self::shutdown_rx`].
     async fn run(&self) -> Result<CycleReport, Self::Error> {
         let hs_pubkeys = self.homeservers().await?;
         let run_limit = self.run_limit();

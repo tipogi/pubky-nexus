@@ -1,3 +1,4 @@
+use std::any::Any;
 use std::collections::HashSet;
 use std::fmt::{Debug, Display};
 use std::panic::AssertUnwindSafe;
@@ -79,12 +80,16 @@ impl<H> StreamConsumerBuilder<H> {
     /// always reads at least one user, and one user's Batch (at most the events limit) is
     /// never cut short: it may take the Run past its Budget. When the Budget has run out and
     /// users are left, the Run stops at the user just read, with
-    /// [`StopReason::BudgetSpent`]; the next Run starts from the user after them. A Budget
-    /// that runs out after the last user does not stop the Run.
+    /// [`StopReason::BudgetSpent`]. The Run does not reorder the users: start the next Run
+    /// from the user after the one named, as [`StreamOutcome::stopped`] says, or the users
+    /// past the Budget's reach are never read. A Budget that runs out after the last user does
+    /// not stop the Run.
     ///
-    /// Each Read may take up to the Client's request timeout
+    /// One user's Read can take longer than the Client's request timeout
     /// ([`WatcherClientBuilder::request_timeout`](crate::WatcherClientBuilder::request_timeout)),
-    /// so a Budget bounds a Run with many users where that timeout alone does not.
+    /// which bounds each request: a rate-limited Read is sent up to three more times. A Budget
+    /// bounds a Run with many users where that timeout alone does not, and a Run can go past
+    /// it by one user's Read and Batch.
     pub fn budget(mut self, budget: Duration) -> Self {
         self.budget = Some(budget);
         self
@@ -157,6 +162,20 @@ impl<Err> Config<Err> {
         Ok(())
     }
 
+    /// Ends once the shutdown signal is `true`, at once if it already is. A signal whose
+    /// sender is gone can no longer turn `true`, so it never ends then.
+    async fn shutdown_signalled(&self) {
+        if self
+            .shutdown_rx
+            .clone()
+            .wait_for(|shutdown| *shutdown)
+            .await
+            .is_err()
+        {
+            std::future::pending::<()>().await;
+        }
+    }
+
     /// Whether the Run that started at `started` has spent its Budget. A Run without one
     /// never has.
     fn budget_spent(&self, started: Instant) -> bool {
@@ -168,13 +187,14 @@ impl<Err> Config<Err> {
 /// How a Run of a [`StreamConsumer`] ended. [`StreamConsumer::run`] returns it whatever went
 /// wrong with a user, with the Homeserver or in the Handler, so the Checkpoints are not lost:
 /// what went wrong is in [`Self::failures`] and [`Self::stopped`]. Only a Run that fails
-/// loses them, as [`StreamConsumer::run`] says. `Err` is the Handler's error.
+/// loses them, as [`StreamConsumer::run`] says under "Errors". `Err` is the Handler's error.
 #[derive(Debug)]
 pub struct StreamOutcome<Err> {
     /// One Checkpoint per User pubkey the Run was given, in the order given: the Cursor with
     /// every Event of that User pubkey before it handled. They are the ones an Indexer may
-    /// store. They have the shape of the Run's input: pass them to the next
-    /// [`StreamConsumer::run`] as they are.
+    /// store. They have the shape of the Run's input: when [`Self::stopped`] is `None`, pass
+    /// them to the next [`StreamConsumer::run`] as they are; otherwise rotate them first, as
+    /// [`Self::stopped`] says.
     ///
     /// A Checkpoint moves after each Event the Handler handled, and never past an Event it
     /// did not handle. A user listed in [`Self::failures`] for a Handler error stays at the
@@ -205,9 +225,11 @@ pub struct StreamOutcome<Err> {
     /// no users.
     ///
     /// The users after the one named were not read, and every Checkpoint in
-    /// [`Self::checkpoints`] may still be stored. Rotate the Checkpoints so that the user
-    /// named goes last: then a user whose Read stops every Run does not keep the users after
-    /// them from being read.
+    /// [`Self::checkpoints`] may still be stored. The Run does not reorder the users: rotate
+    /// the Checkpoints so that the user named goes last, whatever the [`StopReason`]. Then a
+    /// user whose Read stops every Run, or a Budget that runs out on every Run, does not keep
+    /// the users after them from being read. The `stream_consumer` example does it in
+    /// `start_after`.
     pub stopped: Option<(PublicKey, StopReason)>,
 }
 
@@ -235,10 +257,15 @@ pub enum StopReason {
     /// It names the User pubkey whose Event stream broke the rules, the one
     /// [`StreamOutcome::stopped`] names too.
     Protocol(ProtocolViolation),
-    /// The Handler panicked on an Event of the User pubkey [`StreamOutcome::stopped`] names.
-    /// That user's Checkpoint is the last Event handled before it, so the next Run hands the
-    /// Event that panicked to the Handler again. The Run does not go on to the next user: a
-    /// Handler that panicked may be left broken, by a poisoned lock or a half-done write.
+    /// The Handler panicked on an Event of the User pubkey [`StreamOutcome::stopped`] names,
+    /// while it made its future or while that future was polled. That user's Checkpoint is
+    /// the last Event handled before it, so the next Run hands the Event that panicked to the
+    /// Handler again. The Run does not go on to the next user: a Handler that panicked may be
+    /// left broken, by a poisoned lock or a half-done write. The panic is logged at `error`,
+    /// with the Event's Cursor and at most the first 256 bytes of its message.
+    ///
+    /// Only a panic that unwinds is caught: in a build with `panic = "abort"`, a Handler
+    /// panic ends the process, and the Run returns nothing.
     Panicked,
     /// The Run's Budget ([`StreamConsumerBuilder::budget`]) ran out, and
     /// [`StreamOutcome::stopped`] names the user read last. That user's Checkpoint is after
@@ -262,11 +289,13 @@ where
     /// Makes one Run over `users`, pairs of a User pubkey and the Cursor to read it from:
     /// reads each User pubkey's Events after its Cursor, hands them to the Handler in order,
     /// and returns each one's Checkpoint in [`StreamOutcome::checkpoints`]. The Checkpoints
-    /// have the shape and the order of `users`, so they are the next Run's `users` as they
-    /// are; an Indexer whose list of users changed gives the new list.
+    /// have the shape and the order of `users`: they are the next Run's `users` as they are
+    /// when the Run did not stop, and rotated as [`StreamOutcome::stopped`] says when it did.
+    /// An Indexer whose list of users changed gives the new list.
     ///
-    /// The Run returns `Ok` whenever it has Checkpoints to give, so a plain `?` keeps them.
-    /// What went wrong is in the [`StreamOutcome`]:
+    /// The Run returns `Ok` with every Checkpoint whatever went wrong with a user, with the
+    /// Homeserver or in the Handler, so a plain `?` keeps them; only a Run that fails loses
+    /// them (see "Errors"). What went wrong is in the [`StreamOutcome`]:
     ///
     /// - **A failure that belongs to one user ends that user's Batch only**, and the next
     ///   user is read: a Read the Homeserver refused, or a Handler error. Each such user is
@@ -278,7 +307,8 @@ where
     ///   [`StreamConsumerBuilder::build`].
     /// - **A Handler panic stops the Run** at that user, with [`StopReason::Panicked`]. The
     ///   user's Checkpoint is the last Event handled before the panic, and the users after
-    ///   them are not read.
+    ///   them are not read. Only a panic that unwinds is caught: see
+    ///   [`StopReason::Panicked`].
     /// - **A spent Budget stops the Run** after the user just read, with
     ///   [`StopReason::BudgetSpent`], when users are left
     ///   ([`StreamConsumerBuilder::budget`]; a Run has none unless it is set).
@@ -292,21 +322,25 @@ where
     /// Protocol violation found ([`ProtocolViolation`]) is the one reported: none of the
     /// Batch's Events is handled, and the Run reads nothing more from that Homeserver.
     ///
-    /// The Run's own error means only that the Run could not be made: a User pubkey listed
-    /// twice, rejected before any Read with [`WatcherError::DuplicateUser`], or a panic
-    /// outside the Handler, such as in the [`StreamReader`] or in the crate itself
-    /// ([`WatcherError::Panicked`]). That panic loses every Checkpoint of the Run: the next
-    /// Run starts from the Cursors last stored. A Run with no users is a normal Run: it
-    /// returns `Ok` with nothing read, nothing handled and no [`StreamOutcome::stopped`].
+    /// A Run with no users is a normal Run: it returns `Ok` with nothing read, nothing
+    /// handled and no [`StreamOutcome::stopped`].
+    ///
+    /// # Errors
+    ///
+    /// The Run fails only when it could not be made, or panicked outside the Handler:
+    ///
+    /// - [`WatcherError::DuplicateUser`]: a User pubkey listed twice, rejected before any
+    ///   Read, so nothing was read and nothing handled.
+    /// - [`WatcherError::Panicked`]: a panic outside the Handler, such as in the
+    ///   [`StreamReader`] or in the crate itself. It can come after earlier users' Events were
+    ///   handled, and loses every Checkpoint of the Run: the next Run starts from the Cursors
+    ///   in the Indexer's Cursor store, and hands those Events to the Handler again.
     ///
     /// # Cancel safety
     ///
-    /// Dropping the returned future, as a `timeout` or a `select!` does, aborts the Run's
-    /// task ([`run_on_own_task`](crate::run_on_own_task) says when the task ends): a Read in
-    /// flight is dropped, and a Handler call may be cancelled between two awaits
-    /// ([`EventHandler::handle`](crate::EventHandler::handle)). The Run returns nothing, so
-    /// its Checkpoints are lost and the next Run starts from the Cursors in the Indexer's
-    /// Cursor store. To end a Run and keep its Checkpoints, use the shutdown signal instead.
+    /// Dropping the returned future aborts the Run's task, and its Checkpoints are lost: see
+    /// [`run_on_own_task`](crate::run_on_own_task#cancel-safety). To end a Run and keep its
+    /// Checkpoints, use the shutdown signal given to [`StreamConsumerBuilder::build`].
     pub async fn run(
         &self,
         users: Vec<(PublicKey, EventCursor)>,
@@ -331,8 +365,20 @@ struct StreamRun<Err> {
     users: Vec<(PublicKey, EventCursor)>,
 }
 
+/// Why the Handler did not handle an Event: the error of [`StreamRun`] as a [`Run`], which
+/// the Event's span records.
+#[derive(Debug, thiserror::Error)]
+enum HandlerFailure<Err> {
+    /// The Handler returned its own error.
+    #[error("{0}")]
+    Error(Err),
+    /// The Handler panicked. The panic's message is logged where it was caught, not kept.
+    #[error("the handler panicked")]
+    Panicked,
+}
+
 #[async_trait::async_trait]
-impl<Err> Run<StreamEvent, WatcherError<Err>> for StreamRun<Err>
+impl<Err> Run<StreamEvent, HandlerFailure<Err>> for StreamRun<Err>
 where
     Err: Display + Debug + Send + Sync + 'static,
 {
@@ -344,20 +390,34 @@ where
         &self.config.hs_pubkey_z32
     }
 
-    async fn handle(&self, event: &StreamEvent) -> Result<(), WatcherError<Err>> {
-        // Only the Handler's panic is caught: `read_user` turns it into `StopReason::Panicked`.
-        // The Run is unwind safe: it holds nothing the call can leave half-changed, and stops
-        // without calling the Handler again. Whether a later Run may reuse a Handler that
-        // panicked is the Indexer's call.
-        AssertUnwindSafe(self.config.handler.handle(event))
+    async fn handle(&self, event: &StreamEvent) -> Result<(), HandlerFailure<Err>> {
+        // Only the Handler's panic is caught, raised while it makes its future or while that
+        // future is polled. The Run is unwind safe: it holds nothing the call can leave
+        // half-changed, and stops without calling the Handler again. Whether a later Run may
+        // reuse a Handler that panicked is the Indexer's call.
+        let handled = AssertUnwindSafe(async { self.config.handler.handle(event).await })
             .catch_unwind()
-            .await
-            .map_err(|_| WatcherError::Panicked)?
-            .map_err(WatcherError::Handler)
+            .await;
+        match handled {
+            Ok(result) => result.map_err(HandlerFailure::Error),
+            Err(payload) => {
+                // The Run's stop line, logged here in the Event's span, where the payload is.
+                error!(
+                    homeserver = %self.config.hs_pubkey_z32,
+                    user = %event.user_pubkey().z32(),
+                    cursor = event.cursor,
+                    panic = ?panic_message(&*payload),
+                    "The handler panicked; the run stops"
+                );
+                Err(HandlerFailure::Panicked)
+            }
+        }
     }
 
-    async fn run_internal(self: Arc<Self>) -> Result<RunOutcome, WatcherError<Err>> {
-        self.read().await?;
+    // Never called: `StreamConsumer::run` runs `read` on its own task, so that it can return
+    // the `StreamOutcome`. `StreamRun` is a `Run` only to hand each Event to the Handler in
+    // `Run::handle_event`'s span.
+    async fn run_internal(self: Arc<Self>) -> Result<RunOutcome, HandlerFailure<Err>> {
         Ok(RunOutcome::Completed)
     }
 }
@@ -379,11 +439,11 @@ where
         let mut stopped = None;
 
         for (index, (user_pubkey, checkpoint)) in checkpoints.iter_mut().enumerate() {
-            match self
+            let batch_stop = match self
                 .read_user(user_pubkey, checkpoint, &mut handled_events)
                 .await
             {
-                Ok(()) => {}
+                Ok(()) => None,
                 Err(BatchEnd::Failed(error)) => {
                     warn!(
                         homeserver = %hs_pubkey,
@@ -392,19 +452,18 @@ where
                         "The user's batch ended early; reading the next user"
                     );
                     failures.push((user_pubkey.clone(), error));
+                    None
                 }
-                Err(BatchEnd::Stopped(reason)) => {
-                    log_stop(hs_pubkey, user_pubkey, &reason);
-                    stopped = Some((user_pubkey.clone(), reason));
-                    break;
-                }
-            }
-
-            // Looked at after a user, not before, so that every Run reads at least one user
-            // and no Batch is cut short.
+                Err(BatchEnd::Stopped(reason)) => Some(reason),
+            };
+            // The Budget is looked at after a user, not before, so that every Run reads at
+            // least one user and no Batch is cut short.
             let users_left = index + 1 < self.users.len();
-            if users_left && self.config.budget_spent(started) {
-                let reason = StopReason::BudgetSpent;
+            let stop = batch_stop.or_else(|| {
+                (users_left && self.config.budget_spent(started)).then_some(StopReason::BudgetSpent)
+            });
+
+            if let Some(reason) = stop {
                 log_stop(hs_pubkey, user_pubkey, &reason);
                 stopped = Some((user_pubkey.clone(), reason));
                 break;
@@ -442,7 +501,7 @@ where
         );
         // Only the Read is raced against shutdown: dropping it has no side effect, and the
         // user keeps the Cursor they were given. A Handler call never is.
-        let events = match select(read, pin!(shutdown_signalled(&config.shutdown_rx))).await {
+        let events = match select(read, pin!(config.shutdown_signalled())).await {
             Either::Left((read, _)) => read.map_err(sort_failed_read)?,
             Either::Right(_) => return Err(BatchEnd::Stopped(StopReason::Shutdown)),
         };
@@ -457,10 +516,9 @@ where
             config.check_shutdown()?;
             self.handle_event(event)
                 .await
-                .map_err(|error| match error {
-                    // Only `handle` returns `Panicked`, for a Handler panic it caught.
-                    WatcherError::Panicked => BatchEnd::Stopped(StopReason::Panicked),
-                    error => BatchEnd::Failed(error),
+                .map_err(|failure| match failure {
+                    HandlerFailure::Error(error) => BatchEnd::Failed(WatcherError::Handler(error)),
+                    HandlerFailure::Panicked => BatchEnd::Stopped(StopReason::Panicked),
                 })?;
             *checkpoint = EventCursor::new(event.cursor);
             *handled_events += 1;
@@ -497,7 +555,8 @@ fn sort_failed_read<Err>(error: HsError) -> BatchEnd<Err> {
     }
 }
 
-/// Logs that the Run on the Homeserver `hs_pubkey` stopped at `user_pubkey`, for `reason`.
+/// Logs that the Run on the Homeserver `hs_pubkey` stopped at `user_pubkey`, for `reason`,
+/// except for a Handler panic, whose line [`StreamRun::handle`] logs.
 fn log_stop(hs_pubkey: &str, user_pubkey: &PublicKey, reason: &StopReason) {
     let user = user_pubkey.z32();
     match reason {
@@ -518,12 +577,8 @@ fn log_stop(hs_pubkey: &str, user_pubkey: &PublicKey, reason: &StopReason) {
             error = %violation,
             "Protocol violation; the run stops"
         ),
-        // The panic hook has already printed the panic's message and where it was raised.
-        StopReason::Panicked => error!(
-            homeserver = %hs_pubkey,
-            %user,
-            "The handler panicked; the run stops"
-        ),
+        // Only `StreamRun::handle` holds the panic's message and the Event's Cursor.
+        StopReason::Panicked => {}
         StopReason::BudgetSpent => info!(
             homeserver = %hs_pubkey,
             %user,
@@ -532,17 +587,23 @@ fn log_stop(hs_pubkey: &str, user_pubkey: &PublicKey, reason: &StopReason) {
     }
 }
 
-/// Ends once `shutdown_rx` is `true`, at once if it already is. A signal whose sender is gone
-/// can no longer turn `true`, so it never ends then.
-async fn shutdown_signalled(shutdown_rx: &Receiver<bool>) {
-    if shutdown_rx
-        .clone()
-        .wait_for(|shutdown| *shutdown)
-        .await
-        .is_err()
-    {
-        std::future::pending::<()>().await;
+/// How much of a Handler panic's message is logged: the message can hold any text an Event
+/// led to, and has no cap of its own.
+const MAX_PANIC_MESSAGE_BYTES: usize = 256;
+
+/// The message of a caught panic's `payload`, cut to at most [`MAX_PANIC_MESSAGE_BYTES`] on
+/// a char boundary. `panic!` gives a `&str` or a `String`; any other payload has no message.
+fn panic_message(payload: &(dyn Any + Send)) -> String {
+    let message = payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("the panic carries no message");
+    let mut end = message.len().min(MAX_PANIC_MESSAGE_BYTES);
+    while !message.is_char_boundary(end) {
+        end -= 1;
     }
+    message[..end].to_string()
 }
 
 /// The first User pubkey `users` lists a second time, if any: read from two Cursors, its
@@ -557,14 +618,17 @@ fn listed_twice(users: &[(PublicKey, EventCursor)]) -> Option<&PublicKey> {
 
 #[cfg(test)]
 mod tests {
+    use std::any::Any;
     use std::collections::{HashMap, VecDeque};
+    use std::future::Future;
+    use std::pin::{pin, Pin};
     use std::sync::Mutex;
     use std::time::Duration;
 
     use pubky::{EventCursor, PublicKey};
     use tokio::sync::{watch, Notify};
 
-    use crate::fixtures::{event, key};
+    use crate::fixtures::{event, key, leak};
     use crate::{
         ConfigError, EventHandler, HsError, HsErrorKind, HsOp, ProtocolViolation, StopReason,
         StreamEvent, StreamOutcome, StreamReader, Watcher, WatcherError,
@@ -606,7 +670,7 @@ mod tests {
         /// Each User pubkey's answers, one per Read, in order: a Batch, or the kind of
         /// failure the Read ends with.
         fn answering(answers: Vec<(&PublicKey, Vec<Answer>)>) -> &'static Self {
-            Box::leak(Box::new(Self {
+            leak(Self {
                 answers: Mutex::new(
                     answers
                         .into_iter()
@@ -614,7 +678,7 @@ mod tests {
                         .collect(),
                 ),
                 requests: Mutex::default(),
-            }))
+            })
         }
 
         /// The Reads asked for so far: whose Event stream, and after which Cursor.
@@ -653,15 +717,15 @@ mod tests {
         }
     }
 
-    /// Records the Cursors of the Events it gets, shuts the Consumer down after
-    /// `shutdown_after` of them, or panics on the Event at `panic_at`. After recording the
-    /// Event at `wait_at`, it notifies `waiting` and waits for `gate`.
+    /// Records the Cursors of the Events it gets. Shuts the Consumer down once it has recorded
+    /// `shutdown_after_events` of them, or panics on the Event at `panic_at_cursor`. After
+    /// recording the Event at `wait_at_cursor`, it notifies `waiting` and waits for `gate`.
     #[derive(Default)]
     struct Recorder {
         cursors: Mutex<Vec<u64>>,
-        shutdown_after: Option<(usize, watch::Sender<bool>)>,
-        panic_at: Option<u64>,
-        wait_at: Option<u64>,
+        shutdown_after_events: Option<(usize, watch::Sender<bool>)>,
+        panic_at_cursor: Option<u64>,
+        wait_at_cursor: Option<u64>,
         waiting: Notify,
         gate: Notify,
     }
@@ -669,19 +733,19 @@ mod tests {
     #[async_trait::async_trait]
     impl EventHandler<StreamEvent, String> for &'static Recorder {
         async fn handle(&self, event: &StreamEvent) -> Result<(), String> {
-            if self.panic_at == Some(event.cursor) {
+            if self.panic_at_cursor == Some(event.cursor) {
                 panic!("the handler panicked at cursor {}", event.cursor);
             }
             {
                 let mut cursors = self.cursors.lock().unwrap();
                 cursors.push(event.cursor);
-                if let Some((after, shutdown)) = &self.shutdown_after {
+                if let Some((after, shutdown)) = &self.shutdown_after_events {
                     if cursors.len() == *after {
                         shutdown.send(true).unwrap();
                     }
                 }
             }
-            if self.wait_at == Some(event.cursor) {
+            if self.wait_at_cursor == Some(event.cursor) {
                 self.waiting.notify_one();
                 self.gate.notified().await;
             }
@@ -690,7 +754,7 @@ mod tests {
     }
 
     fn recorder() -> &'static Recorder {
-        Box::leak(Box::default())
+        leak(Recorder::default())
     }
 
     /// Each User pubkey's Events are handled, and each moves to its own Checkpoint.
@@ -730,8 +794,8 @@ mod tests {
         assert_eq!(*handler.cursors.lock().unwrap(), [11, 12, 31]);
     }
 
-    /// One Consumer makes any number of Runs: the Checkpoints a Run returns are the next
-    /// Run's users as they are, and each user is read from where they stopped.
+    /// One Consumer makes any number of Runs: the Checkpoints of a Run that did not stop are
+    /// the next Run's users as they are, and each user is read from where they stopped.
     #[tokio::test]
     async fn the_next_run_reads_each_user_from_the_last_checkpoints() {
         let (alice, bob, carol) = (key(), key(), key());
@@ -1045,10 +1109,10 @@ mod tests {
             (&bob, vec![event(&bob, 31)]),
         ]);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let handler: &'static Recorder = Box::leak(Box::new(Recorder {
-            shutdown_after: Some((1, shutdown_tx)),
+        let handler: &'static Recorder = leak(Recorder {
+            shutdown_after_events: Some((1, shutdown_tx)),
             ..Recorder::default()
-        }));
+        });
         let users = vec![
             (alice.clone(), EventCursor::new(10)),
             (bob.clone(), EventCursor::new(30)),
@@ -1110,10 +1174,10 @@ mod tests {
     async fn a_shutdown_during_a_read_that_never_answers_stops_the_run_at_once() {
         let (bob, carol) = (key(), key());
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let reader: &'static NeverAnswers = Box::leak(Box::new(NeverAnswers {
+        let reader: &'static NeverAnswers = leak(NeverAnswers {
             shutdown_tx,
             reads: Mutex::default(),
-        }));
+        });
         let handler = recorder();
         let users = vec![
             (bob.clone(), EventCursor::new(30)),
@@ -1147,32 +1211,71 @@ mod tests {
     /// each Read and handles every user as if it were there.
     #[tokio::test(start_paused = true)]
     async fn a_shutdown_signal_whose_sender_is_gone_does_not_stop_the_run() {
-        let (alice, bob) = (key(), key());
-        let streams = Streams::new(vec![
-            (&alice, vec![event(&alice, 11)]),
-            (&bob, vec![event(&bob, 31)]),
-        ]);
-        let reader = SlowStreams {
-            streams,
-            read_time: Duration::from_secs(1),
-        };
+        let slow = SlowUsers::new(Duration::from_secs(1));
         let handler = recorder();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         drop(shutdown_tx);
 
-        let outcome = Watcher::stream(reader, key())
+        let outcome = Watcher::stream(slow.reader, key())
             .handler(handler)
             .build(shutdown_rx)
             .unwrap()
-            .run(vec![
-                (alice, EventCursor::new(10)),
-                (bob, EventCursor::new(30)),
-            ])
+            .run(slow.users())
             .await
             .unwrap();
 
         assert!(outcome.stopped.is_none(), "{:?}", outcome.stopped);
-        assert_eq!(*handler.cursors.lock().unwrap(), [11, 31]);
+        assert_eq!(*handler.cursors.lock().unwrap(), [11, 12, 13, 31]);
+    }
+
+    /// A shutdown signalled while the Handler waits on an Event does not cut that call short:
+    /// the Handler finishes the Event, the user's Checkpoint is that Event's, and the Run
+    /// stops before the user's next Event, naming them with `Shutdown`.
+    #[tokio::test(start_paused = true)]
+    async fn a_shutdown_while_the_handler_waits_lets_it_finish_the_event() {
+        let (alice, bob) = (key(), key());
+        let reader = Streams::new(vec![
+            (&alice, vec![event(&alice, 11), event(&alice, 12)]),
+            (&bob, vec![event(&bob, 31)]),
+        ]);
+        let handler = leak(Recorder {
+            wait_at_cursor: Some(11),
+            ..Recorder::default()
+        });
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let consumer = Watcher::stream(reader, key())
+            .handler(handler)
+            .build(shutdown_rx)
+            .unwrap();
+        let mut run = pin!(consumer.run(vec![
+            (alice.clone(), EventCursor::new(10)),
+            (bob.clone(), EventCursor::new(30)),
+        ]));
+
+        tokio::select! {
+            outcome = &mut run => panic!("the Run ended before its Handler waited: {outcome:?}"),
+            () = handler.waiting.notified() => {}
+        }
+        shutdown_tx.send(true).unwrap();
+        tokio::time::sleep(Duration::from_secs(3_600)).await;
+        handler.gate.notify_one();
+        let outcome = run.await.unwrap();
+
+        assert!(
+            matches!(&outcome.stopped, Some((user, StopReason::Shutdown)) if *user == alice),
+            "{:?}",
+            outcome.stopped
+        );
+        assert_eq!(outcome.handled_events, 1);
+        assert_eq!(
+            outcome.checkpoints,
+            vec![
+                (alice.clone(), EventCursor::new(11)),
+                (bob, EventCursor::new(30))
+            ]
+        );
+        assert_eq!(*handler.cursors.lock().unwrap(), [11]);
+        assert_eq!(reader.reads(), [(alice, 10)]);
     }
 
     /// A caller that drops the future of `run` while the Handler waits, as a `select!` does,
@@ -1185,10 +1288,10 @@ mod tests {
             (&alice, vec![event(&alice, 11), event(&alice, 12)]),
             (&bob, vec![event(&bob, 31)]),
         ]);
-        let handler: &'static Recorder = Box::leak(Box::new(Recorder {
-            wait_at: Some(11),
+        let handler: &'static Recorder = leak(Recorder {
+            wait_at_cursor: Some(11),
             ..Recorder::default()
-        }));
+        });
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
         let consumer = Watcher::stream(reader, key())
             .handler(handler)
@@ -1213,30 +1316,15 @@ mod tests {
     /// dropped its future) gets no Event handed to the Handler, and no further Read.
     #[tokio::test(start_paused = true)]
     async fn a_read_answered_after_the_future_of_its_run_was_dropped_is_never_handled() {
-        let (alice, bob) = (key(), key());
-        let streams = Streams::new(vec![
-            (&alice, vec![event(&alice, 11)]),
-            (&bob, vec![event(&bob, 31)]),
-        ]);
-        let reader = SlowStreams {
-            streams,
-            read_time: Duration::from_secs(60),
-        };
+        let slow = SlowUsers::new(Duration::from_secs(60));
         let handler = recorder();
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
-        let consumer = Watcher::stream(reader, key())
+        let consumer = Watcher::stream(slow.reader, key())
             .handler(handler)
             .build(shutdown_rx)
             .unwrap();
 
-        let run = tokio::time::timeout(
-            Duration::from_secs(1),
-            consumer.run(vec![
-                (alice, EventCursor::new(10)),
-                (bob, EventCursor::new(30)),
-            ]),
-        )
-        .await;
+        let run = tokio::time::timeout(Duration::from_secs(1), consumer.run(slow.users())).await;
         tokio::time::sleep(Duration::from_secs(3_600)).await;
 
         assert!(
@@ -1246,7 +1334,8 @@ mod tests {
         assert!(handler.cursors.lock().unwrap().is_empty());
         // `SlowStreams` records a Read once it has answered: Alice's never did, and Bob's
         // was never asked for.
-        assert!(streams.reads().is_empty(), "{:?}", streams.reads());
+        let reads = slow.reader.streams.reads();
+        assert!(reads.is_empty(), "{reads:?}");
     }
 
     /// Fails every Read of an Event stream, as a Homeserver that is down, counting the Reads
@@ -1303,16 +1392,16 @@ mod tests {
     }
 
     fn failing_at(fail_at: u64) -> &'static FailingAt {
-        Box::leak(Box::new(FailingAt {
+        leak(FailingAt {
             fail_at,
             cursors: Mutex::default(),
-        }))
+        })
     }
 
     /// A Handler panic stops the Run at that user and keeps every Checkpoint: the Run returns
     /// `Ok`, Alice has moved, Bob sits after the last Event handled before the panic, Carol
     /// keeps her Cursor and is not read, and `stopped` names Bob. The panic is logged at
-    /// `error` with Bob.
+    /// `error` with Bob, the Cursor of the Event that panicked and the panic's message.
     #[tokio::test]
     #[tracing_test::traced_test]
     async fn a_handler_panic_stops_the_run_at_that_user_and_keeps_every_checkpoint() {
@@ -1325,10 +1414,10 @@ mod tests {
             ),
             (&carol, vec![event(&carol, 31)]),
         ]);
-        let handler: &'static Recorder = Box::leak(Box::new(Recorder {
-            panic_at: Some(22),
+        let handler: &'static Recorder = leak(Recorder {
+            panic_at_cursor: Some(22),
             ..Recorder::default()
-        }));
+        });
         let users = vec![
             (alice.clone(), EventCursor::new(10)),
             (bob.clone(), EventCursor::new(20)),
@@ -1365,10 +1454,123 @@ mod tests {
         logs_assert(|lines| {
             lines
                 .iter()
-                .any(|line| line.contains(" ERROR ") && line.contains(&bob))
+                .any(|line| {
+                    line.contains(" ERROR ")
+                        && line.contains(&bob)
+                        && line.contains("cursor=22")
+                        && line.contains("the handler panicked at cursor 22")
+                })
                 .then_some(())
-                .ok_or(format!("no error line names {bob}"))
+                .ok_or(format!(
+                    "no error line names {bob}, the Cursor 22 and the panic's message"
+                ))
         });
+    }
+
+    /// A Handler that panics before it returns its future, as a `handle` written by hand
+    /// without `#[async_trait]` can, with the payload `payload` gives.
+    struct PanicsBeforeItsFuture {
+        payload: fn() -> Box<dyn Any + Send>,
+    }
+
+    impl EventHandler<StreamEvent, String> for PanicsBeforeItsFuture {
+        fn handle<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _event: &'life1 StreamEvent,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            std::panic::resume_unwind((self.payload)())
+        }
+    }
+
+    /// Makes one Run over Alice, then Bob, whose Handler panics with the payload `payload`
+    /// gives before it returns its future, on Alice's Event 11. Returns Alice, the users
+    /// given, the reader and the outcome.
+    async fn run_panicking_before_its_future(
+        payload: fn() -> Box<dyn Any + Send>,
+    ) -> (
+        PublicKey,
+        Vec<(PublicKey, EventCursor)>,
+        &'static Streams,
+        StreamOutcome<String>,
+    ) {
+        let (alice, bob) = (key(), key());
+        let reader = Streams::new(vec![
+            (&alice, vec![event(&alice, 11)]),
+            (&bob, vec![event(&bob, 31)]),
+        ]);
+        let users = vec![
+            (alice.clone(), EventCursor::new(10)),
+            (bob, EventCursor::new(30)),
+        ];
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let outcome = Watcher::stream(reader, key())
+            .handler(PanicsBeforeItsFuture { payload })
+            .build(shutdown_rx)
+            .unwrap()
+            .run(users.clone())
+            .await
+            .unwrap();
+        (alice, users, reader, outcome)
+    }
+
+    /// Whether one `ERROR` line of the captured logs contains `text`.
+    fn an_error_line_contains(lines: &[&str], text: &str) -> Result<(), String> {
+        lines
+            .iter()
+            .any(|line| line.contains(" ERROR ") && line.contains(text))
+            .then_some(())
+            .ok_or(format!("no error line contains {text:?}"))
+    }
+
+    /// A Handler that panics before it returns its future stops the Run as one that panics
+    /// while its future is polled: the Run returns `Ok`, `stopped` names that user with
+    /// `Panicked`, every user keeps their Checkpoint, and the panic's message is logged.
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn a_handler_that_panics_before_returning_its_future_stops_the_run() {
+        let (alice, users, reader, outcome) =
+            run_panicking_before_its_future(|| Box::new("the handler panicked early")).await;
+
+        assert!(
+            matches!(&outcome.stopped, Some((user, StopReason::Panicked)) if *user == alice),
+            "{:?}",
+            outcome.stopped
+        );
+        assert_eq!(outcome.checkpoints, users);
+        assert_eq!(outcome.handled_events, 0);
+        assert_eq!(reader.reads(), [(alice, 10)]);
+        logs_assert(|lines| an_error_line_contains(lines, "the handler panicked early"));
+    }
+
+    /// A panic's message is logged as its first 256 bytes at most, cut on a char boundary.
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn a_long_panic_message_is_logged_cut_on_a_char_boundary() {
+        // "€" is 3 bytes: 85 of them fit in 256 bytes, and the 86th would be cut through.
+        run_panicking_before_its_future(|| Box::new("€".repeat(100))).await;
+
+        logs_assert(|lines| {
+            an_error_line_contains(lines, &"€".repeat(85))?;
+            match lines.iter().find(|line| line.contains(&"€".repeat(86))) {
+                Some(line) => Err(format!("the message is not cut: {line}")),
+                None => Ok(()),
+            }
+        });
+    }
+
+    /// A panic whose payload is no text is logged with a fixed message.
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn a_panic_with_no_text_is_logged_with_a_fixed_message() {
+        run_panicking_before_its_future(|| Box::new(7_u8)).await;
+
+        logs_assert(|lines| an_error_line_contains(lines, "the panic carries no message"));
     }
 
     /// Panics on every Read of an Event stream, as a bug outside the Handler would.
@@ -1547,7 +1749,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_stream_request_stops_the_run_with_every_checkpoint() {
         let (alice, bob) = (key(), key());
-        let reader: &'static Down = Box::leak(Box::default());
+        let reader: &'static Down = leak(Down::default());
         let handler = recorder();
         let users = vec![(alice, EventCursor::new(10)), (bob, EventCursor::new(30))];
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -1817,6 +2019,7 @@ mod tests {
     }
 
     /// Answers as [`Streams`] does, after each Read has taken `read_time` on the clock.
+    #[derive(Clone, Copy)]
     struct SlowStreams {
         streams: &'static Streams,
         read_time: Duration,
@@ -1839,37 +2042,60 @@ mod tests {
         }
     }
 
+    /// Alice, with the Events 11 to 13 after her Cursor 10, and Bob, with the Event 31 after
+    /// his Cursor 30, on a Homeserver whose every Read takes `read_time`.
+    struct SlowUsers {
+        alice: PublicKey,
+        bob: PublicKey,
+        reader: SlowStreams,
+    }
+
+    impl SlowUsers {
+        fn new(read_time: Duration) -> Self {
+            let (alice, bob) = (key(), key());
+            let streams = Streams::new(vec![
+                (
+                    &alice,
+                    vec![event(&alice, 11), event(&alice, 12), event(&alice, 13)],
+                ),
+                (&bob, vec![event(&bob, 31)]),
+            ]);
+            Self {
+                alice,
+                bob,
+                reader: SlowStreams { streams, read_time },
+            }
+        }
+
+        /// The users of a Run: Alice from her Cursor, then Bob from his.
+        fn users(&self) -> Vec<(PublicKey, EventCursor)> {
+            vec![
+                (self.alice.clone(), EventCursor::new(10)),
+                (self.bob.clone(), EventCursor::new(30)),
+            ]
+        }
+    }
+
     /// A Budget spent while reading Alice stops the Run after her: `stopped` names Alice with
     /// `BudgetSpent`, she has moved, and Bob is not read and keeps his Cursor.
     #[tokio::test(start_paused = true)]
     async fn a_budget_spent_while_reading_a_user_stops_the_run_after_them() {
-        let (alice, bob) = (key(), key());
-        let streams = Streams::new(vec![
-            (&alice, vec![event(&alice, 11), event(&alice, 12)]),
-            (&bob, vec![event(&bob, 31)]),
-        ]);
-        let reader = SlowStreams {
-            streams,
-            read_time: Duration::from_secs(61),
-        };
+        let slow = SlowUsers::new(Duration::from_secs(61));
+        let SlowUsers { alice, bob, .. } = &slow;
         let handler = recorder();
-        let users = vec![
-            (alice.clone(), EventCursor::new(10)),
-            (bob.clone(), EventCursor::new(30)),
-        ];
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
 
-        let outcome = Watcher::stream(reader, key())
+        let outcome = Watcher::stream(slow.reader, key())
             .handler(handler)
             .budget(Duration::from_secs(60))
             .build(shutdown_rx)
             .unwrap()
-            .run(users)
+            .run(slow.users())
             .await
             .unwrap();
 
         assert!(
-            matches!(&outcome.stopped, Some((user, StopReason::BudgetSpent)) if *user == alice),
+            matches!(&outcome.stopped, Some((user, StopReason::BudgetSpent)) if user == alice),
             "{:?}",
             outcome.stopped
         );
@@ -1877,12 +2103,12 @@ mod tests {
         assert_eq!(
             outcome.checkpoints,
             vec![
-                (alice.clone(), EventCursor::new(12)),
-                (bob, EventCursor::new(30)),
+                (alice.clone(), EventCursor::new(13)),
+                (bob.clone(), EventCursor::new(30)),
             ]
         );
-        assert_eq!(streams.reads(), [(alice, 10)]);
-        assert_eq!(*handler.cursors.lock().unwrap(), [11, 12]);
+        assert_eq!(slow.reader.streams.reads(), [(alice.clone(), 10)]);
+        assert_eq!(*handler.cursors.lock().unwrap(), [11, 12, 13]);
     }
 
     /// A Budget spent while reading a user whose Batch a Handler error ended still stops the
@@ -1891,44 +2117,30 @@ mod tests {
     /// Cursor.
     #[tokio::test(start_paused = true)]
     async fn a_budget_spent_on_a_user_whose_batch_ended_early_names_them_in_both() {
-        let (alice, bob) = (key(), key());
-        let streams = Streams::new(vec![
-            (
-                &alice,
-                vec![event(&alice, 11), event(&alice, 12), event(&alice, 13)],
-            ),
-            (&bob, vec![event(&bob, 31)]),
-        ]);
-        let reader = SlowStreams {
-            streams,
-            read_time: Duration::from_secs(61),
-        };
+        let slow = SlowUsers::new(Duration::from_secs(61));
+        let SlowUsers { alice, bob, .. } = &slow;
         let handler = failing_at(12);
-        let users = vec![
-            (alice.clone(), EventCursor::new(10)),
-            (bob.clone(), EventCursor::new(30)),
-        ];
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
 
-        let outcome = Watcher::stream(reader, key())
+        let outcome = Watcher::stream(slow.reader, key())
             .handler(handler)
             .budget(Duration::from_secs(60))
             .build(shutdown_rx)
             .unwrap()
-            .run(users)
+            .run(slow.users())
             .await
             .unwrap();
 
         assert!(
             matches!(
                 outcome.failures.as_slice(),
-                [(user, WatcherError::Handler(FailedAt(12)))] if *user == alice
+                [(user, WatcherError::Handler(FailedAt(12)))] if user == alice
             ),
             "{:?}",
             outcome.failures
         );
         assert!(
-            matches!(&outcome.stopped, Some((user, StopReason::BudgetSpent)) if *user == alice),
+            matches!(&outcome.stopped, Some((user, StopReason::BudgetSpent)) if user == alice),
             "{:?}",
             outcome.stopped
         );
@@ -1936,10 +2148,10 @@ mod tests {
             outcome.checkpoints,
             vec![
                 (alice.clone(), EventCursor::new(11)),
-                (bob, EventCursor::new(30)),
+                (bob.clone(), EventCursor::new(30)),
             ]
         );
-        assert_eq!(streams.reads(), [(alice, 10)]);
+        assert_eq!(slow.reader.streams.reads(), [(alice.clone(), 10)]);
         assert_eq!(*handler.cursors.lock().unwrap(), [11]);
     }
 
@@ -1947,18 +2159,9 @@ mod tests {
     async fn run_over_two_users_reading_a_minute_each(
         budget: Option<Duration>,
     ) -> StreamOutcome<String> {
-        let (alice, bob) = (key(), key());
-        let streams = Streams::new(vec![
-            (&alice, vec![event(&alice, 11)]),
-            (&bob, vec![event(&bob, 31)]),
-        ]);
-        let reader = SlowStreams {
-            streams,
-            read_time: Duration::from_secs(60),
-        };
-        let users = vec![(alice, EventCursor::new(10)), (bob, EventCursor::new(30))];
+        let slow = SlowUsers::new(Duration::from_secs(60));
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
-        let mut builder = Watcher::stream(reader, key()).handler(recorder());
+        let mut builder = Watcher::stream(slow.reader, key()).handler(recorder());
         if let Some(budget) = budget {
             builder = builder.budget(budget);
         }
@@ -1966,7 +2169,7 @@ mod tests {
         builder
             .build(shutdown_rx)
             .unwrap()
-            .run(users)
+            .run(slow.users())
             .await
             .unwrap()
     }
@@ -1978,7 +2181,7 @@ mod tests {
         let outcome = run_over_two_users_reading_a_minute_each(Some(Duration::from_secs(90))).await;
 
         assert!(outcome.stopped.is_none(), "{:?}", outcome.stopped);
-        assert_eq!(outcome.handled_events, 2);
+        assert_eq!(outcome.handled_events, 4);
     }
 
     /// A Run has no Budget unless it is set: however long its Reads take, it reads every
@@ -1988,7 +2191,7 @@ mod tests {
         let outcome = run_over_two_users_reading_a_minute_each(None).await;
 
         assert!(outcome.stopped.is_none(), "{:?}", outcome.stopped);
-        assert_eq!(outcome.handled_events, 2);
+        assert_eq!(outcome.handled_events, 4);
     }
 
     /// An events limit of zero, or a path that does not start with `/`, is rejected at build

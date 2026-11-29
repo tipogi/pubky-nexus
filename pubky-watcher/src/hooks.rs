@@ -56,9 +56,16 @@ pub trait EventHandler<E, Err>: Send + Sync {
     /// [`StreamConsumer`](crate::StreamConsumer) in
     /// [`StreamOutcome::failures`](crate::StreamOutcome::failures).
     ///
+    /// A panic stops a Stream consumer's Run with
+    /// [`StopReason::Panicked`](crate::StopReason::Panicked), and the next Run hands the same
+    /// Event to the Handler again. It fails a Feed consumer's Run with
+    /// [`WatcherError::Panicked`](crate::WatcherError::Panicked), and the next Run reads the
+    /// Batch again. Either holds only when panics unwind: under `panic = "abort"` the process
+    /// ends.
+    ///
     /// A call may be cancelled between two awaits, when the caller drops the future of the
-    /// call's Run (see [`StreamConsumer::run`](crate::StreamConsumer::run)): the rest of
-    /// `handle` does not run, and the Event is handed to the Handler again by a later Run.
+    /// call's Run (see [`run_on_own_task`](crate::run_on_own_task#cancel-safety)): the rest
+    /// of `handle` does not run, and the Event is handed to the Handler again by a later Run.
     /// Write it so that an Event left half-handled that way is handled whole the next time.
     /// The shutdown signal never cancels a call.
     async fn handle(&self, event: &E) -> Result<(), Err>;

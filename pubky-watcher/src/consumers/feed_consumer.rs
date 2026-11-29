@@ -107,11 +107,9 @@ where
     ///
     /// # Cancel safety
     ///
-    /// Dropping the returned future aborts the Run's task, as for [`StreamConsumer::run`]: the
-    /// Run returns no Checkpoint, so the next Run starts from the Cursor in the Indexer's
-    /// Cursor store.
-    ///
-    /// [`StreamConsumer::run`]: crate::StreamConsumer::run
+    /// Dropping the returned future aborts the Run's task, and its Checkpoint is lost: see
+    /// [`run_on_own_task`](crate::run_on_own_task#cancel-safety). To end a Run and keep its
+    /// Checkpoint, use the shutdown signal given to [`FeedConsumerBuilder::build`].
     pub async fn run(&self, cursor: EventCursor) -> Result<FeedOutcome, WatcherError<Err>> {
         let run = Arc::new(FeedRun {
             config: self.config.clone(),
@@ -220,6 +218,7 @@ mod tests {
     use pubky::{EventCursor, Keypair, PublicKey};
     use tokio::sync::watch;
 
+    use crate::fixtures::leak;
     use crate::{
         ConfigError, EventHandler, EventType, FeedEvent, FeedReader, HsError, HsErrorKind, HsOp,
         ProtocolViolation, Watcher, WatcherError,
@@ -282,40 +281,37 @@ mod tests {
         }
     }
 
-    /// Records the Events it gets. Shuts the Consumer down after `shutdown_after` of them,
-    /// fails the one numbered `fail_at`, or panics on the one numbered `panic_at`.
+    /// Records the Events it gets. Shuts the Consumer down once it has recorded
+    /// `shutdown_after_events` of them, fails the Event at `fail_at_index` (counted from
+    /// zero), or panics on the one at `panic_at_index`.
     #[derive(Default)]
     struct Recorder {
         events: Mutex<Vec<FeedEvent>>,
-        shutdown_after: Option<(usize, watch::Sender<bool>)>,
-        fail_at: Option<usize>,
-        panic_at: Option<usize>,
+        shutdown_after_events: Option<(usize, watch::Sender<bool>)>,
+        fail_at_index: Option<usize>,
+        panic_at_index: Option<usize>,
     }
 
     #[async_trait::async_trait]
     impl EventHandler<FeedEvent, HandlerFailed> for &'static Recorder {
         async fn handle(&self, event: &FeedEvent) -> Result<(), HandlerFailed> {
             let mut events = self.events.lock().unwrap();
-            if self.fail_at == Some(events.len()) {
+            if self.fail_at_index == Some(events.len()) {
                 return Err(HandlerFailed(events.len()));
             }
-            if self.panic_at == Some(events.len()) {
+            if self.panic_at_index == Some(events.len()) {
                 let n = events.len();
                 drop(events); // unpoisoned, for the test to read
                 panic!("the handler panicked on event {n}");
             }
             events.push(event.clone());
-            if let Some((after, shutdown)) = &self.shutdown_after {
+            if let Some((after, shutdown)) = &self.shutdown_after_events {
                 if events.len() == *after {
                     shutdown.send(true).unwrap();
                 }
             }
             Ok(())
         }
-    }
-
-    fn leak<T>(value: T) -> &'static T {
-        Box::leak(Box::new(value))
     }
 
     fn hs_pubkey() -> PublicKey {
@@ -425,7 +421,7 @@ mod tests {
     async fn a_run_stopped_by_shutdown_keeps_the_checkpoint() {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let handler = leak(Recorder {
-            shutdown_after: Some((1, shutdown_tx)),
+            shutdown_after_events: Some((1, shutdown_tx)),
             ..Recorder::default()
         });
         let reader = Lines::new(&["PUT pubky://a/pub/x", "PUT pubky://a/pub/y", "cursor: 12"]);
@@ -473,7 +469,7 @@ mod tests {
         );
 
         let failing = leak(Recorder {
-            fail_at: Some(1),
+            fail_at_index: Some(1),
             ..Recorder::default()
         });
         let reader = Lines::new(&["PUT pubky://a/pub/x", "PUT pubky://a/pub/y", "cursor: 11"]);
@@ -490,7 +486,7 @@ mod tests {
     #[tokio::test]
     async fn a_handler_panic_fails_the_run() {
         let panicking = leak(Recorder {
-            panic_at: Some(1),
+            panic_at_index: Some(1),
             ..Recorder::default()
         });
         let reader = Lines::new(&["PUT pubky://a/pub/x", "PUT pubky://a/pub/y", "cursor: 11"]);

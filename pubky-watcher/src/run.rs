@@ -258,13 +258,19 @@ where
 /// # Cancel safety
 ///
 /// Dropping the returned future, as a `timeout` or a `select!` does, aborts the Run's task
-/// without waiting for it to end. A task waiting at an await is never polled again; one
-/// being polled on another worker thread runs on to its next await and ends there, the only
-/// stretch in which it can overlap a Run started right after. A Handler call may be
-/// cancelled between two awaits that way
-/// ([`EventHandler::handle`](crate::EventHandler::handle)). The Cursors the Run reached are
-/// lost: the next Run starts from the Cursors in the Indexer's Cursor store. To end a Run
-/// and keep its Cursors, use the shutdown signal the Run watches.
+/// without waiting for it to end. The Run returns nothing, so its Checkpoints are lost,
+/// unless it stored them itself: the next Run starts from the Cursors in the Indexer's
+/// Cursor store. To end a Run and keep its Checkpoints, use the shutdown signal the Run
+/// watches.
+///
+/// The task ends the next time it has to wait: at an await whose future is not ready at
+/// once (it returns `Pending`). A task waiting at one is never polled again. A task being
+/// polled on another worker thread when the future is dropped runs on until it has to wait,
+/// and an await that is ready at once does not count: a Handler that never waits can still be
+/// handed the rest of the Batch in hand, and the Events of further Reads that answer at
+/// once, while a Run started right after hands it the same Events. That stretch is the only
+/// one in which the two Runs overlap. A Handler call may be cancelled between two awaits
+/// ([`EventHandler::handle`](crate::EventHandler::handle)).
 pub async fn run_on_own_task<Err>(
     instance_name: &'static str,
     hs_pubkey: Option<&str>,
@@ -286,7 +292,8 @@ where
 pub(crate) struct Panicked;
 
 /// Runs `run` on its own task as [`run_on_own_task`] does, and returns what it returned, or
-/// [`Panicked`]. A Run that fails is logged. Dropping this future aborts the task.
+/// [`Panicked`]. A Run that fails is logged. Dropping this future aborts the task, as
+/// [`run_on_own_task`] says under "Cancel safety".
 pub(crate) async fn wait_on_own_task<T, Err>(
     instance_name: &'static str,
     hs_pubkey: Option<&str>,
@@ -305,8 +312,8 @@ where
     );
     let started = tokio::time::Instant::now();
     let mut handle = tokio::spawn(run.instrument(span));
-    // Dropping this future aborts the Run's task, which would otherwise read from the same
-    // Cursors as the caller's next Run. Aborting an ended task does nothing.
+    // Left running, the task would read from the same Cursors as the caller's next Run.
+    // Aborting an ended task does nothing.
     let _abort_on_drop = AbortOnDrop(handle.abort_handle());
 
     let join_result = loop {
