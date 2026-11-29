@@ -61,7 +61,7 @@ pub enum ConfigError {
 /// be made. Whatever else went wrong, it returns `Ok` with every Checkpoint. A `Homeserver`
 /// or `Handler` error that ended one user's Batch is listed in
 /// [`StreamOutcome::failures`], and what stopped the Run is a [`StopReason`] in
-/// [`StreamOutcome::stopped`].
+/// [`StreamOutcome::stopped`], with the user it stopped at.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum WatcherError<Err> {
@@ -177,7 +177,8 @@ impl Watcher {
     ///     .build(shutdown_rx)?;
     /// let outcome = consumer.run(users).await?;
     /// // store outcome.checkpoints: they are the next Run's users as they are
-    /// // outcome.failures: the users whose Batch ended early; outcome.stopped: why it stopped
+    /// // outcome.failures: the users whose Batch ended early;
+    /// // outcome.stopped: the user the Run stopped at, and why
     /// ```
     pub fn stream<C>(client: C, hs_pubkey: PublicKey) -> StreamConsumerBuilder<Missing>
     where

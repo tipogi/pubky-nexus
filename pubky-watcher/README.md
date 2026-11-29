@@ -60,7 +60,8 @@ let consumer = Watcher::stream(WatcherClient::mainnet()?, hs_pubkey)
 let outcome = consumer.run(users).await?;
 // Store `outcome.checkpoints`: one pair per user given, in the order given. They are the
 // next Run's users as they are. `outcome.failures` lists the users whose Batch ended early,
-// and `outcome.stopped` says why the Run stopped before reading every user, if it did.
+// and `outcome.stopped` names the user the Run stopped at, and why, if it stopped before
+// reading every user.
 let outcome = consumer.run(outcome.checkpoints).await?;
 ```
 
@@ -73,7 +74,7 @@ Each call of a Consumer makes one Run. What a Run guarantees:
   store. A Stream consumer returns one per User pubkey.
 - **Shutdown loses nothing.** A Run stopped by its shutdown signal returns `Ok` and a
   Checkpoint that may still be stored: a Feed consumer's with `completed = false`, a Stream
-  consumer's with `stopped` set to `StopReason::Shutdown`.
+  consumer's with `stopped` set to the user it stopped at and `StopReason::Shutdown`.
 - **An idle Homeserver is cheap.** It answers no Events, and the Checkpoint is the Cursor the
   Run started from.
 - **A hostile or broken Homeserver cannot move you backwards.** The Batch of an Events feed
@@ -104,10 +105,11 @@ each of them:
   read. `failures` lists each such user with the error, a `WatcherError<E>`: `Handler(E)`,
   your Handler's own error, or `Homeserver`, the `HsError` of the Read the Homeserver refused.
 - **A failure that belongs to the Homeserver stops the Run.** The users after it are not
-  read. `stopped` says why, as a `StopReason`: `Homeserver` (an `HsError`), `Protocol` (a
-  `ProtocolViolation`, which names the User pubkey whose Event stream broke the rules) or
-  `Shutdown`, your own signal. It is `None` when every user was read. What stops a Run is not
-  also listed in `failures`.
+  read. `stopped` is the Run's Stop reason, a `(PublicKey, StopReason)` pair as in
+  `failures`: the User pubkey it stopped at, and why. The `StopReason` is `Homeserver` (an
+  `HsError`), `Protocol` (a `ProtocolViolation`, which names the same User pubkey) or
+  `Shutdown`, your own signal. `stopped` is `None` when every user was read. What stops a
+  Run is not also listed in `failures`.
 - **A Run's own error means the Run could not be made.** It fails with a `WatcherError<E>`
   only as `DuplicateUser` (a User pubkey given twice) or `Panicked` (its task panicked).
 
@@ -162,9 +164,11 @@ loop {
     users = outcome.checkpoints; // store them, whatever `stopped` says
     match outcome.stopped {
         None if moved => {} // there may be more: run again
-        None | Some(StopReason::Shutdown) => break, // caught up, or shutting down
-        Some(reason) => {
-            back_off(reason); // yours: see "When the Homeserver stopped the Run"
+        None | Some((_, StopReason::Shutdown)) => break, // caught up, or shutting down
+        Some((user_pubkey, reason)) => {
+            // See "When the Homeserver stopped the Run"; `back_off` is yours.
+            start_after(&mut users, &user_pubkey);
+            back_off(reason);
             break;
         }
     }
@@ -183,8 +187,8 @@ caught up: they are in `failures` again on each Run, until the cause is gone.
 
 **Do not run again at once.** The Homeserver stopped the Run when:
 
-- a Stream consumer's `stopped` is `StopReason::Homeserver` (it could not be read) or
-  `StopReason::Protocol` (a Protocol violation);
+- a Stream consumer's `stopped` names a user with `StopReason::Homeserver` (it could not be
+  read) or `StopReason::Protocol` (a Protocol violation);
 - a Feed consumer's Run failed with `WatcherError::Homeserver` or `WatcherError::Protocol`.
 
 Back the Homeserver off: wait before its next Run, for as long as you choose. The crate does
@@ -192,6 +196,34 @@ not do it: a Consumer keeps nothing from one Run to the next, so a loop that run
 sends Read after Read to a Homeserver that is down. An `HsError` carries the kind of failure
 (`kind`) to choose the wait by. The Client retries a rate-limited Read of an Event stream a few
 times inside that Read, so a Run that stopped as rate limited has already used those retries.
+
+**Start the next Run from the user after the one named.** A Stream consumer's `stopped`
+names the User pubkey the Run stopped at. Rotate the Checkpoints so that this user goes last:
+
+```rust,ignore
+// `users` holds the Checkpoints of the Run that stopped at `user_pubkey`.
+fn start_after(users: &mut [(PublicKey, EventCursor)], user_pubkey: &PublicKey) {
+    if let Some(i) = users.iter().position(|(user, _)| user == user_pubkey) {
+        users.rotate_left(i + 1);
+    }
+}
+```
+
+Without it, a user whose Read fails with a `5xx` on every Run stops every Run at the same
+place, and the users after them are never read. With it, the next Run reads them first.
+Rotating skips no user: it only changes who goes first. Users A, B and C, where B's Read
+answers `503`:
+
+```text
+run([A@10, B@20, C@30]) -> Ok(StreamOutcome {
+    checkpoints: [A@15, B@20, C@30],
+    stopped: Some((B, Homeserver(..))),        // next Run: [C@30, A@15, B@20]
+    ..
+})
+```
+
+A `5xx` still stops the Run rather than moving on to the next user: it usually means the
+Homeserver itself is struggling, and each further user would send it one more Read.
 
 `StopReason::Shutdown` is your own signal: there is nothing to back off. An Indexer that
 follows many Homeservers under a `Cycle` skips the ones in its backoff with the `should_skip`
@@ -346,6 +378,9 @@ as it was first extracted:
   `StreamOutcome<E>`, generic over the Handler's error: it gains `failures` and `stopped`,
   loses `completed`, and no longer implements `Clone`, `PartialEq` and `Eq`. The new
   `StopReason` says why a Run stopped.
+- `StreamOutcome::stopped` is `Option<(PublicKey, StopReason)>` instead of
+  `Option<StopReason>`: it also names the User pubkey the Run stopped at, as `failures` does.
+  `StopReason` is unchanged.
 - `BuildError` is removed: `Cycle` has an associated `type Error`, returned by `build_run`,
   `homeservers` and `run`.
 - `HsErrorKind::from_sdk` and `HsErrorKind::from_reqwest` are no longer public, and

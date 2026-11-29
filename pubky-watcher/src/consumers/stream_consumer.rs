@@ -146,16 +146,20 @@ pub struct StreamOutcome<Err> {
     /// The Events the Handler handled, each through [`EventHandler::handle`]. It counts those
     /// of a user listed in [`Self::failures`] too: the ones handled before their Batch ended.
     pub handled_events: usize,
-    /// Why the Run stopped before reading every User pubkey's Event stream, as a
-    /// [`StopReason`]; `None` when it read them all, and for a Run given no users. The users
-    /// after the one it stopped at were not read, and every Checkpoint in
-    /// [`Self::checkpoints`] may still be stored.
-    pub stopped: Option<StopReason>,
+    /// The Run's Stop reason: the User pubkey it stopped at and the [`StopReason`], the same
+    /// pair as in [`Self::failures`]. `None` when the Run read every user, and for a Run given
+    /// no users.
+    ///
+    /// The users after the one named were not read, and every Checkpoint in
+    /// [`Self::checkpoints`] may still be stored. Rotate the Checkpoints so that the user
+    /// named goes last: then a user whose Read stops every Run does not keep the users after
+    /// them from being read.
+    pub stopped: Option<(PublicKey, StopReason)>,
 }
 
-/// Why a Run of a [`StreamConsumer`] stopped before reading every User pubkey's Event stream:
-/// see [`StreamOutcome::stopped`]. A stopped Run has not failed: it returned `Ok`, with
-/// every Checkpoint in [`StreamOutcome::checkpoints`].
+/// Why a Run of a [`StreamConsumer`] stopped before reading every User pubkey's Event
+/// stream, next to the user it stopped at in [`StreamOutcome::stopped`]. A stopped Run has
+/// not failed: it returned `Ok`, with every Checkpoint in [`StreamOutcome::checkpoints`].
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum StopReason {
@@ -169,7 +173,8 @@ pub enum StopReason {
     Homeserver(HsError),
     /// The Homeserver's answer was a Protocol violation, as the [`ProtocolViolation`] says:
     /// none of its Events is handled, and the Run reads nothing more from that Homeserver.
-    /// It names the User pubkey whose Event stream broke the rules.
+    /// It names the User pubkey whose Event stream broke the rules, the one
+    /// [`StreamOutcome::stopped`] names too.
     Protocol(ProtocolViolation),
 }
 
@@ -199,8 +204,9 @@ where
     ///   listed in [`StreamOutcome::failures`].
     /// - **A failure that belongs to the Homeserver stops the Run**, and the users after it
     ///   are not read: a Homeserver that cannot be read, or a Protocol violation.
-    ///   [`StreamOutcome::stopped`] says why, as a [`StopReason`], as it does for the
-    ///   shutdown signal given to [`StreamConsumerBuilder::build`].
+    ///   [`StreamOutcome::stopped`] names the user the Run stopped at and says why, as a
+    ///   [`StopReason`], as it does for the shutdown signal given to
+    ///   [`StreamConsumerBuilder::build`].
     ///
     /// An Event stream's Batch is checked whole before any of its Events is handled, by the
     /// Protocol checks in this order: [`check_stream_limit`] (no more Events than asked for),
@@ -296,7 +302,7 @@ where
                 }
                 Err(BatchEnd::Stopped(reason)) => {
                     log_stop(hs_pubkey, user_pubkey, &reason);
-                    stopped = Some(reason);
+                    stopped = Some((user_pubkey.clone(), reason));
                     break;
                 }
             }
@@ -666,7 +672,10 @@ mod tests {
             got: 12,
         };
         assert!(
-            matches!(&second.stopped, Some(StopReason::Protocol(got)) if *got == expected),
+            matches!(
+                &second.stopped,
+                Some((user, StopReason::Protocol(got))) if *user == alice && *got == expected
+            ),
             "{:?}",
             second.stopped
         );
@@ -814,7 +823,10 @@ mod tests {
                 .unwrap();
 
             assert!(
-                matches!(&outcome.stopped, Some(StopReason::Protocol(got)) if *got == expected),
+                matches!(
+                    &outcome.stopped,
+                    Some((user, StopReason::Protocol(got))) if *user == bob && *got == expected
+                ),
                 "{:?}",
                 outcome.stopped
             );
@@ -864,7 +876,10 @@ mod tests {
             got: 30,
         };
         assert!(
-            matches!(&outcome.stopped, Some(StopReason::Protocol(got)) if *got == expected),
+            matches!(
+                &outcome.stopped,
+                Some((user, StopReason::Protocol(got))) if *user == bob && *got == expected
+            ),
             "{:?}",
             outcome.stopped
         );
@@ -903,7 +918,7 @@ mod tests {
             .unwrap();
 
         assert!(
-            matches!(outcome.stopped, Some(StopReason::Shutdown)),
+            matches!(&outcome.stopped, Some((user, StopReason::Shutdown)) if *user == alice),
             "{:?}",
             outcome.stopped
         );
@@ -1137,8 +1152,10 @@ mod tests {
         assert!(
             matches!(
                 &outcome.stopped,
-                Some(StopReason::Homeserver(e))
-                    if e.op == HsOp::ReadStream && matches!(e.kind, HsErrorKind::ServerError(503, _))
+                Some((user, StopReason::Homeserver(e)))
+                    if *user == users[0].0
+                        && e.op == HsOp::ReadStream
+                        && matches!(e.kind, HsErrorKind::ServerError(503, _))
             ),
             "{:?}",
             outcome.stopped
@@ -1269,9 +1286,10 @@ mod tests {
         assert_a_refused_read_ends_that_users_batch(HsErrorKind::Sdk("no record".into())).await;
     }
 
-    /// A Homeserver failure stops the Run: the stop reason carries the Homeserver's error,
-    /// which is not also listed under `failures`, later users are not read, and the earlier
-    /// users keep the Checkpoints they reached.
+    /// A Homeserver failure stops the Run at the user whose Read failed: `stopped` names
+    /// that user, with the Homeserver's error as the `StopReason`, which is not also listed
+    /// under `failures`. That user and the later ones keep their Cursors, the later ones are
+    /// not read, and the earlier users keep the Checkpoints they reached.
     async fn assert_a_homeserver_failure_stops_the_run(kind: HsErrorKind) {
         let expected = kind.to_string();
         let run = run_where_the_second_read_fails(kind).await;
@@ -1282,8 +1300,10 @@ mod tests {
         assert!(
             matches!(
                 &run.outcome.stopped,
-                Some(StopReason::Homeserver(error))
-                    if error.op == HsOp::ReadStream && error.kind.to_string() == expected
+                Some((user, StopReason::Homeserver(error)))
+                    if *user == bob
+                        && error.op == HsOp::ReadStream
+                        && error.kind.to_string() == expected
             ),
             "{:?}",
             run.outcome.stopped
@@ -1320,9 +1340,10 @@ mod tests {
         assert_a_homeserver_failure_stops_the_run(HsErrorKind::transport("connection reset")).await;
     }
 
-    /// A `5xx` answer stops the Run, with later users unread and earlier Checkpoints kept.
+    /// A `503` on Bob's Event stream stops the Run at Bob: `stopped` names Bob with the
+    /// Homeserver's error, Alice has moved, and Bob and Carol keep their Cursors.
     #[tokio::test]
-    async fn a_server_error_stops_the_run_and_keeps_the_earlier_checkpoints() {
+    async fn a_server_error_stops_the_run_at_that_user_and_keeps_the_earlier_checkpoints() {
         assert_a_homeserver_failure_stops_the_run(HsErrorKind::ServerError(503, "down".into()))
             .await;
     }
@@ -1373,7 +1394,8 @@ mod tests {
         assert!(
             matches!(
                 &outcome.stopped,
-                Some(StopReason::Homeserver(error)) if matches!(error.kind, HsErrorKind::Timeout)
+                Some((user, StopReason::Homeserver(error)))
+                    if *user == bob && matches!(error.kind, HsErrorKind::Timeout)
             ),
             "{:?}",
             outcome.stopped

@@ -6,8 +6,9 @@
 //! they are. An Indexer would store them.
 //!
 //! A Run returns `Ok` with every Checkpoint whatever went wrong with a user or with the
-//! Homeserver. Its outcome lists the users whose Batch ended early (`failures`) and says why
-//! the Run stopped before reading every user, if it did (`stopped`). From the workspace root:
+//! Homeserver. Its outcome lists the users whose Batch ended early (`failures`) and names the
+//! user the Run stopped at, and why, if it stopped before reading every user (`stopped`).
+//! From the workspace root:
 //!
 //! ```bash
 //! cargo run -p pubky-watcher --example stream_consumer
@@ -77,10 +78,14 @@ async fn main() -> Result<(), BoxError> {
         // The Checkpoints are the next Run's users as they are.
         users = outcome.checkpoints;
 
-        // A stopped Run did not read every user. An Indexer would back the Homeserver off,
-        // unless the reason is its own shutdown.
-        if let Some(reason) = outcome.stopped {
-            println!("the Run stopped before reading every user: {reason:?}");
+        // A stopped Run did not read every user. An Indexer would start its next Run from
+        // the user after the one named, and back the Homeserver off, unless the reason is
+        // its own shutdown.
+        if let Some((user_pubkey, reason)) = outcome.stopped {
+            println!(
+                "the Run stopped at {} before reading every user: {reason:?}",
+                user_pubkey.z32()
+            );
             break;
         }
     }
