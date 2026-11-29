@@ -54,6 +54,7 @@ is built once, and each Run is given its users, as pairs of User pubkey and Curs
 ```rust,ignore
 let consumer = Watcher::stream(WatcherClient::mainnet()?, hs_pubkey)
     .handler(Print) // an `EventHandler<StreamEvent, PrintError>` here
+    .budget(Duration::from_secs(8 * 60)) // optional: no Budget unless set
     .build(shutdown_rx)?;
 
 // `users` is a `Vec<(PublicKey, EventCursor)>`, from your Cursor store.
@@ -74,7 +75,9 @@ Each call of a Consumer makes one Run. What a Run guarantees:
   store. A Stream consumer returns one per User pubkey.
 - **Shutdown loses nothing.** A Run stopped by its shutdown signal returns `Ok` and a
   Checkpoint that may still be stored: a Feed consumer's with `completed = false`, a Stream
-  consumer's with `stopped` set to the user it stopped at and `StopReason::Shutdown`.
+  consumer's with `stopped` set to the user it stopped at and `StopReason::Shutdown`. A
+  Stream consumer also sees the signal while a Read is in flight: it drops the Read and does
+  not wait for it. A Handler call is never cut short.
 - **An idle Homeserver is cheap.** It answers no Events, and the Checkpoint is the Cursor the
   Run started from.
 - **A hostile or broken Homeserver cannot move you backwards.** The Batch of an Events feed
@@ -108,9 +111,19 @@ each of them:
   read. `stopped` is the Run's Stop reason, a `(PublicKey, StopReason)` pair as in
   `failures`: the User pubkey it stopped at, and why. The `StopReason` is `Homeserver` (an
   `HsError`), `Protocol` (a `ProtocolViolation`, which names the same User pubkey),
-  `Panicked` (your Handler panicked on one of that user's Events) or `Shutdown`, your own
-  signal. `stopped` is `None` when every user was read. What stops a Run is not also listed
-  in `failures`.
+  `Panicked` (your Handler panicked on one of that user's Events), `BudgetSpent` (the Run's
+  Budget ran out after that user) or `Shutdown`, your own signal. `stopped` is `None` when
+  every user was read. The failure that stops a Run is not also listed in `failures`. A spent
+  Budget is not a failure: the user it stops the Run at is also in `failures` when their
+  Batch ended early.
+- **A Budget bounds the Run.** Each Read may take up to the Client's request timeout (300 s
+  by default), so without a Budget a slow Homeserver can hold one Run for that long per user.
+  Set one with `.budget(Duration)` on the builder; a Run has none unless it is set. The Budget
+  starts with the Run and is looked at after each user, so every Run reads at least one user
+  and no Batch is cut short: one user's Batch may take the Run past its Budget. When it has
+  run out and users are left, the Run stops at the user just read with
+  `StopReason::BudgetSpent`. A Budget that runs out after the last user does not stop the
+  Run.
 - **A Run's own error means the Run could not be made.** It fails with a `WatcherError<E>`
   only as `DuplicateUser` (a User pubkey given twice) or `Panicked` (a panic outside your
   Handler, in your `StreamReader` or in the crate). That panic loses every Checkpoint of the
@@ -125,7 +138,8 @@ Which failure belongs to whom:
 | Your Handler panics on one of the user's Events | the Indexer | Stops | The last Event handled |
 | The Homeserver cannot be read: `HsErrorKind` `Timeout`, `Transport`, `ServerError`, `RateLimited` (the Client has already retried a rate-limited Read) | the Homeserver | Stops | The Cursor they were given |
 | A Protocol violation, of any kind | the Homeserver | Stops; none of that answer's Events is handled | The Cursor they were given |
-| The shutdown signal | the Indexer | Stops | The last Event handled |
+| The Run's Budget runs out after the user, and users are left | the Indexer | Stops | After their Batch; if it ended early, as the row of the failure that ended it says (that user is also in `failures`) |
+| The shutdown signal | the Indexer | Stops; a Read in flight is dropped | The last Event handled; the Cursor they were given if their Read was dropped |
 
 A user the Run stopped before keeps the Cursor they were given. `handled_events` counts every
 Event your Handler handled, those of a user whose Batch ended early included.
@@ -147,7 +161,8 @@ Homeserver had none: you have caught up.
   it was given is still the one to run from.
 - **A Stream consumer has one Checkpoint per user.** Run again while any user's Checkpoint
   moved and the Run did not stop: `outcome.checkpoints` differ from the users given, and
-  `outcome.stopped` is `None`. Store the Checkpoints of every Run, a stopped one's too.
+  `outcome.stopped` is `None`. A Run that spent its Budget has users left: rotate the
+  Checkpoints and run again. Store the Checkpoints of every Run, a stopped one's too.
 
 ```rust,ignore
 // A Feed consumer. `cursor` is an `EventCursor`, from your Cursor store.
@@ -169,6 +184,9 @@ loop {
     match outcome.stopped {
         None if moved => {} // there may be more: run again
         None | Some((_, StopReason::Shutdown)) => break, // caught up, or shutting down
+        Some((user_pubkey, StopReason::BudgetSpent)) => {
+            start_after(&mut users, &user_pubkey); // users are left: run again
+        }
         Some((user_pubkey, reason)) => {
             // See "When the Homeserver stopped the Run"; `back_off` is yours.
             start_after(&mut users, &user_pubkey);
@@ -229,9 +247,11 @@ run([A@10, B@20, C@30]) -> Ok(StreamOutcome {
 A `5xx` still stops the Run rather than moving on to the next user: it usually means the
 Homeserver itself is struggling, and each further user would send it one more Read.
 
-`StopReason::Shutdown` is your own signal and `StopReason::Panicked` your Handler's: there is
-nothing to back off. An Indexer that follows many Homeservers under a `Cycle` skips the ones
-in its backoff with the `should_skip` hook (see [Advanced](#advanced-your-own-run-and-cycle)).
+`StopReason::Shutdown` and `StopReason::BudgetSpent` are your own limits and
+`StopReason::Panicked` your Handler's: there is nothing to back off. Rotate the Checkpoints
+after a `BudgetSpent` too, so that the next Run reads the users this one did not reach first.
+An Indexer that follows many Homeservers under a `Cycle` skips the ones in its backoff with the
+`should_skip` hook (see [Advanced](#advanced-your-own-run-and-cycle)).
 
 ## A Consumer never skips an Event
 
@@ -288,6 +308,10 @@ let client = WatcherClient::builder()
     .max_file_size(10 * (1 << 20))
     .build()?;
 ```
+
+The request timeout (300 s by default) bounds every Read, those of an Events feed or Event
+stream included: there is no separate timeout for event Reads. A Stream consumer's Budget
+bounds a whole Run.
 
 All three fail with a `ClientError`, whose `source()` is the SDK's error. A Client can also
 wrap an SDK you already set up, with `from_pubky` or `from_shared`. `sdk()` returns the SDK
@@ -389,6 +413,12 @@ as it was first extracted:
   user with the new `StopReason::Panicked`; that user stays at the last Event handled, and the
   users after them are not read. A panic outside the Handler still fails the Run with
   `WatcherError::Panicked`, and a Feed consumer's Run still fails on any panic.
+- A Stream consumer's Run can have a Budget, set with `StreamConsumerBuilder::budget`, and
+  stops with the new `StopReason::BudgetSpent` when it is spent with users left. A Run has no
+  Budget unless one is set, and behaves as before. The shutdown signal now also stops a Run
+  while a Read is in flight: the Read is dropped, and the user named with
+  `StopReason::Shutdown` keeps the Cursor they were given. The new variant breaks no
+  `match`, as `StopReason` is `#[non_exhaustive]`.
 - `BuildError` is removed: `Cycle` has an associated `type Error`, returned by `build_run`,
   `homeservers` and `run`.
 - `HsErrorKind::from_sdk` and `HsErrorKind::from_reqwest` are no longer public, and

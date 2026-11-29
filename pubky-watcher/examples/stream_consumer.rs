@@ -82,7 +82,7 @@ async fn main() -> Result<(), BoxError> {
 
         // A stopped Run did not read every user. An Indexer would start its next Run from
         // the user after the one named, and back the Homeserver off, unless the reason is
-        // its own shutdown or a Handler panic.
+        // its own shutdown, a spent Budget or a Handler panic.
         if let Some((user_pubkey, reason)) = outcome.stopped {
             println!(
                 "the Run stopped at {} before reading every user: {reason:?}",
