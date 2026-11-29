@@ -18,6 +18,7 @@ mod watcher_client;
 
 pub use error::{ClientError, HsError, HsErrorKind, HsOp};
 pub use event::EventType;
+pub(crate) use fetch::{format_error_body, MAX_ERROR_BODY};
 pub use pkdns_lookup::{published_homeserver, PkdnsLookup, PkdnsLookupError};
 pub use watcher_client::{
     FeedReader, ResourceReader, StreamEvent, StreamReader, WatcherClient, WatcherClientBuilder,

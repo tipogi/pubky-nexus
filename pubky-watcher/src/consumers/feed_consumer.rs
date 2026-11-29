@@ -100,9 +100,9 @@ where
     /// order, and returns the Checkpoint to start the next Run from.
     ///
     /// The Batch's Cursor is checked before any Event is handled, with the Protocol check
-    /// [`FeedBatch::closing_cursor`]: it must be a number, and move past `cursor` when the
-    /// Batch has Events. A Protocol violation fails the Run
-    /// with [`WatcherError::Protocol`]. An idle Homeserver answers no Events, and the Cursor
+    /// [`FeedBatch::closing_cursor`]: it must be a number, a Batch with Events must close with
+    /// one that moves past `cursor`, and a Batch with no Events must not move it. A Protocol
+    /// violation fails the Run with [`WatcherError::Protocol`]. An idle Homeserver answers no Events, and the Cursor
     /// stays where it was. A Handler error fails the Run.
     pub async fn run(&self, cursor: EventCursor) -> Result<FeedOutcome, WatcherError<Err>> {
         let run = Arc::new(FeedRun {

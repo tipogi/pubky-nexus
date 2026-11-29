@@ -12,6 +12,7 @@ use opentelemetry::{global, KeyValue};
 use pubky::EventCursor;
 use pubky_social_specs::PubkyId;
 use pubky_watcher::{FeedBatch, FeedReader, HsErrorKind, HsOp, ProtocolViolation};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 use tokio::sync::watch::Receiver;
@@ -123,6 +124,20 @@ impl HsMapping {
     }
 }
 
+/// The most bytes of primary-homeserver text, a cursor line or an error quoting one, that a
+/// log line or a rejection reason carries. A `u64` cursor has at most 20 digits.
+const MAX_LOGGED_HS_TEXT: usize = 128;
+
+/// `text`, cut to [`MAX_LOGGED_HS_TEXT`] bytes, so that a cursor line of megabytes cannot
+/// fill the logs on every run.
+fn cut_for_log(text: &str) -> Cow<'_, str> {
+    if text.len() <= MAX_LOGGED_HS_TEXT {
+        return Cow::Borrowed(text);
+    }
+    let end = text.floor_char_boundary(MAX_LOGGED_HS_TEXT);
+    Cow::Owned(format!("{}… (truncated)", &text[..end]))
+}
+
 /// Why a batch's closing cursor was not applied. Each variant has its own metric.
 enum CursorRejection {
     /// Unparseable, would rewind the stored cursor, or advances without events.
@@ -135,7 +150,7 @@ enum CursorRejection {
 
 impl CursorRejection {
     /// The rejection, and the reason the warning gives, for a Protocol violation that
-    /// [`FeedBatch::closing_cursor`] found in a Batch whose cursor line is `raw_cursor`.
+    /// [`FeedBatch::closing_cursor`] found in a batch whose cursor line is `raw_cursor`.
     fn for_violation(violation: &ProtocolViolation, raw_cursor: Option<&str>) -> (Self, String) {
         match (violation, raw_cursor) {
             (ProtocolViolation::MissingCursor, _) => (
@@ -145,19 +160,21 @@ impl CursorRejection {
             (ProtocolViolation::CursorNotAdvanced { requested, .. }, Some(raw_cursor)) => (
                 Self::Stalled,
                 format!(
-                    "batch carried events but cursor '{raw_cursor}' does not advance past the requested {requested}"
+                    "batch carried events but cursor '{}' does not advance past the requested {requested}",
+                    cut_for_log(raw_cursor)
                 ),
             ),
             (ProtocolViolation::CursorMovedWithoutEvents { requested, .. }, Some(raw_cursor)) => (
                 Self::Invalid,
                 format!(
-                    "batch carried no events but cursor '{raw_cursor}' differs from the requested {requested}"
+                    "batch carried no events but cursor '{}' differs from the requested {requested}",
+                    cut_for_log(raw_cursor)
                 ),
             ),
             // Never reached: Nexus's own check rejects a cursor line that is no `u64` first.
             (ProtocolViolation::MalformedCursor { .. }, _) => (Self::Invalid, violation.to_string()),
             // Never reached: `closing_cursor` returns none of the other violations, and the two
-            // above only for a Batch with a cursor line.
+            // above only for a batch with a cursor line.
             _ => (Self::Invalid, violation.to_string()),
         }
     }
@@ -370,8 +387,8 @@ impl HsEventProcessor {
     pub async fn process_event_lines(&self, lines: Vec<String>) -> Result<(), EventProcessorError> {
         let batch = FeedBatch::split(&lines);
 
-        // An idle answer: nothing to handle and no Cursor to store. `closing_cursor` would
-        // return the requested Cursor, and storing it would only add a Redis write.
+        // An idle answer: nothing to handle and no cursor to store. `closing_cursor` would
+        // return the requested cursor, and storing it would only add a Redis write.
         if batch.cursor.is_none() && !batch.has_events() {
             return Ok(());
         }
@@ -398,27 +415,28 @@ impl HsEventProcessor {
         Ok(())
     }
 
-    /// Checks the Cursor closing `batch` and returns the [`Homeserver`] that stores it once
-    /// the Batch is handled.
+    /// Checks the cursor closing `batch` and returns the [`Homeserver`] that stores it once
+    /// the batch is handled.
     ///
-    /// A cursor line first goes through Nexus's own check against the stored Cursor, which
+    /// A cursor line first goes through Nexus's own check against the stored cursor, which
     /// refuses one that does not parse or would rewind it. Then the crate's Protocol check,
-    /// [`FeedBatch::closing_cursor`], compares the Batch with the Cursor it was read from:
+    /// [`FeedBatch::closing_cursor`], compares the batch with the cursor it was read from:
     /// `self.homeserver.cursor`, read from Redis when `self` was built and unchanged since,
-    /// as a Run reads one Batch.
+    /// as a run reads one batch.
     ///
-    /// Returns `Ok(None)` when the Cursor must not be stored, so the caller skips the Batch.
-    /// Redis failures propagate instead of being charged to the Homeserver as bad input, so
-    /// the Run is recorded as failed and retried on the next scheduled execution.
+    /// Returns `Ok(None)` when the cursor must not be stored, so the caller skips the batch.
+    /// Redis failures propagate instead of being charged to the homeserver as bad input, so
+    /// the run is recorded as failed and retried on the next scheduled execution.
     async fn resolve_batch_cursor(
         &self,
         batch: &FeedBatch<'_>,
     ) -> Result<Option<Homeserver>, EventProcessorError> {
         if let Some(raw_cursor) = batch.cursor {
-            info!("Received cursor for the next request: {raw_cursor}");
+            let logged_cursor = cut_for_log(raw_cursor);
+            info!("Received cursor for the next request: {logged_cursor}");
 
             match Homeserver::try_from_cursor(self.homeserver.id.clone(), raw_cursor).await {
-                // The Cursor to store is the one the Protocol check below returns.
+                // The cursor to store is the one the Protocol check below returns.
                 Ok(_) => {}
                 // Only the monotonicity guard raises `InvalidInput`; every other
                 // Redis error is our own infrastructure failing, not bad HS input,
@@ -430,7 +448,10 @@ impl HsEventProcessor {
                 }
                 // Unparseable, or it would rewind the stored cursor.
                 Err(e) => {
-                    let reason = format!("cursor '{raw_cursor}' cannot be applied: {e}");
+                    let reason = format!(
+                        "cursor '{logged_cursor}' cannot be applied: {}",
+                        cut_for_log(&e.to_string())
+                    );
                     self.reject_batch(&CursorRejection::Invalid, &reason);
                     return Ok(None);
                 }
@@ -464,7 +485,18 @@ impl HsEventProcessor {
 
 #[cfg(test)]
 mod tests {
-    use super::HsMapping;
+    use super::{cut_for_log, HsMapping, MAX_LOGGED_HS_TEXT};
+
+    #[test]
+    fn a_cursor_line_is_logged_whole_up_to_the_cap_and_cut_past_it() {
+        assert_eq!(cut_for_log("18446744073709551615"), "18446744073709551615");
+
+        let huge = "0".repeat(1024 * 1024);
+        assert_eq!(
+            cut_for_log(&huge),
+            format!("{}… (truncated)", &huge[..MAX_LOGGED_HS_TEXT])
+        );
+    }
 
     #[test]
     fn a_stored_mapping_is_current_only_for_its_own_homeserver() {

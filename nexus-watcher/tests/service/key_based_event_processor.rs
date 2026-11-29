@@ -319,7 +319,8 @@ async fn key_based_processor_rejects_out_of_order_batch() -> Result<(), DynError
         .await
         .expect_err("out-of-order cursor must abort the homeserver run");
 
-    assert_internal_event_cursor_out_of_order(err);
+    // The second event is checked against the first one's cursor, not the stored one.
+    assert_internal_event_cursor_out_of_order(err, 1, 4);
 
     assert_eq!(handler.get_handle_count(), 0);
     assert_eq!(user_cursor(&user_id, &hs_id).await?, None);
@@ -390,7 +391,7 @@ async fn key_based_processor_does_not_rewind_stored_cursor() -> Result<(), DynEr
         .run()
         .await
         .expect_err("rewound cursor must abort the homeserver run");
-    assert_internal_event_cursor_out_of_order(err);
+    assert_internal_event_cursor_out_of_order(err, 9, 42);
 
     // The stale event must be rejected before the handler runs (not merely
     // ignored at cursor-write time), and the persisted cursor stays at 42.
@@ -427,7 +428,7 @@ async fn key_based_processor_rejects_cursor_equal_to_stored() -> Result<(), DynE
         .run()
         .await
         .expect_err("replayed boundary cursor must abort the homeserver run");
-    assert_internal_event_cursor_out_of_order(err);
+    assert_internal_event_cursor_out_of_order(err, 42, 42);
 
     // The boundary event must be rejected before the handler runs, and the
     // persisted cursor stays at 42.
@@ -1458,9 +1459,19 @@ fn assert_internal_hs_rate_limit_exhausted(err: RunError) {
     }
 }
 
-fn assert_internal_event_cursor_out_of_order(err: RunError) {
+/// Asserts `err` is an `EventCursorOutOfOrder` for the homeserver's `cursor`, at or below
+/// `cursor_floor`.
+fn assert_internal_event_cursor_out_of_order(err: RunError, cursor: u64, cursor_floor: u64) {
     match err {
-        RunError::Internal(EventProcessorError::EventCursorOutOfOrder { .. }) => {}
+        RunError::Internal(EventProcessorError::EventCursorOutOfOrder {
+            cursor: got_cursor,
+            cursor_floor: got_cursor_floor,
+            ..
+        }) => assert_eq!(
+            (got_cursor, got_cursor_floor),
+            (cursor, cursor_floor),
+            "(cursor, cursor_floor)"
+        ),
         other => panic!("expected internal EventCursorOutOfOrder error, got {other:?}"),
     }
 }

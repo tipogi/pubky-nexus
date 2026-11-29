@@ -20,7 +20,7 @@
 //!   store.
 //! - **The Protocol checks.** The rules of an Events feed and an Event stream, which the
 //!   Consumers apply, for an Indexer's own Run to apply too: [`FeedBatch::closing_cursor`],
-//!   [`check_stream_cursors`], [`check_event_user_pubkey`] and [`check_stream_limit`]. Each
+//!   [`check_stream_limit`], [`check_stream_cursors`] and [`check_event_user_pubkey`]. Each
 //!   reports the [`ProtocolViolation`] in a Homeserver's answer, and the caller chooses what
 //!   follows.
 //! - **[`Run`].** One pass over one Homeserver, for an Indexer that writes its own: its own

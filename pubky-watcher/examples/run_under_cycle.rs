@@ -57,8 +57,8 @@ impl Run<FeedEvent, BoxError> for PrintRun {
             .read_feed(&self.hs_pubkey, cursor, EVENTS_PER_RUN)
             .await?;
         let batch = FeedBatch::split(&lines);
-        // Checked before the loop, so that a Batch with a Protocol violation reaches no
-        // Handler and leaves the stored Cursor where it was.
+        // Checked before any Event is handled, so that a Batch with a Protocol violation
+        // reaches no Handler and leaves the stored Cursor where it was.
         let next = batch.closing_cursor(EventCursor::new(cursor))?.id();
         if !batch.has_events() {
             println!("No new events");

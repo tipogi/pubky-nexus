@@ -10,7 +10,7 @@ use std::convert::Infallible;
 
 use pubky::EventCursor;
 
-use crate::client::EventType;
+use crate::client::{format_error_body, EventType, MAX_ERROR_BODY};
 use crate::hooks::{EventLineOutcome, FromEventLine};
 use crate::ProtocolViolation;
 
@@ -136,7 +136,7 @@ impl<'a> FeedBatch<'a> {
     /// only reports: what follows is the caller's.
     #[allow(
         clippy::result_large_err,
-        reason = "the errors carry the keys involved (a `PublicKey` is about 200 bytes); a run holds at most one per user"
+        reason = "`ProtocolViolation` is about 392 bytes, for the User pubkeys of its Event stream variants"
     )]
     pub fn closing_cursor(&self, requested: EventCursor) -> Result<EventCursor, ProtocolViolation> {
         let got = self
@@ -144,7 +144,7 @@ impl<'a> FeedBatch<'a> {
             .map(|raw| {
                 raw.parse::<u64>()
                     .map_err(|_| ProtocolViolation::MalformedCursor {
-                        raw: raw.to_string(),
+                        raw: format_error_body(raw.as_bytes(), MAX_ERROR_BODY),
                     })
             })
             .transpose()?;
@@ -175,6 +175,8 @@ mod tests {
     use pubky::EventCursor;
 
     use super::{FeedBatch, FeedEvent};
+    use crate::client::MAX_ERROR_BODY;
+    use crate::fixtures::not_advanced;
     use crate::{EventLineOutcome, EventType, FromEventLine, ProtocolViolation};
 
     fn parsed(line: &str) -> FeedEvent {
@@ -324,14 +326,6 @@ mod tests {
         FeedBatch::split(&lines).closing_cursor(EventCursor::new(requested))
     }
 
-    fn not_advanced(requested: u64, got: u64) -> ProtocolViolation {
-        ProtocolViolation::CursorNotAdvanced {
-            user_pubkey: None,
-            requested,
-            got,
-        }
-    }
-
     /// A Batch of Events closes with the Cursor its cursor line carries.
     #[test]
     fn a_batch_of_events_closes_with_its_cursor() {
@@ -386,21 +380,36 @@ mod tests {
         }
     }
 
+    /// A cursor line far past 4 KiB is kept cut to its first 4 KiB, so that the violation
+    /// does not carry megabytes of the Homeserver's text into a log line.
+    #[test]
+    fn a_malformed_cursor_is_cut_to_the_cap() {
+        let sent = "9".repeat(MAX_ERROR_BODY * 256);
+        let line = format!("cursor: {sent}");
+
+        let Err(ProtocolViolation::MalformedCursor { raw }) =
+            closing_cursor(&["PUT pubky://a/pub/x", &line], 10)
+        else {
+            panic!("a cursor of {} digits is no u64", sent.len());
+        };
+        assert_eq!(raw, format!("{}… (truncated)", &sent[..MAX_ERROR_BODY]));
+    }
+
     /// Events whose Cursor holds or goes back would have the next Read ask for them again.
     #[test]
     fn events_whose_cursor_does_not_move_past_the_requested_one_are_reported() {
         assert_eq!(
             closing_cursor(&["PUT pubky://a/pub/x", "cursor: 10"], 10),
-            Err(not_advanced(10, 10))
+            Err(not_advanced(None, 10, 10))
         );
         assert_eq!(
             closing_cursor(&["PUT pubky://a/pub/x", "cursor: 3"], 10),
-            Err(not_advanced(10, 3))
+            Err(not_advanced(None, 10, 3))
         );
     }
 
-    /// A Batch with no Events that moves the Cursor, forward or back, would skip or replay
-    /// whatever lies between.
+    /// A Batch with no Events that moves the Cursor, forward or back, would skip whatever lies
+    /// between, or read it again.
     #[test]
     fn a_batch_without_events_that_moves_the_cursor_is_reported() {
         for got in [11, 9] {

@@ -294,7 +294,7 @@ impl KeyBasedEventProcessor {
     /// `persisted_cursor` is the user's currently stored cursor for this
     /// homeserver; it acts as the initial ordering floor so that events at or
     /// below what we have already indexed are rejected. The complete batch goes
-    /// through the Protocol check of its Cursors before any handler runs.
+    /// through the Protocol check of its cursors before any handler runs.
     ///
     /// Returns the latest cursor that is safe to persist, plus the processing
     /// result. Cursor advancement is intentionally skipped for `UserIdMismatch`
@@ -348,7 +348,7 @@ impl KeyBasedEventProcessor {
 
             // External homeservers must not index another user's URI.
             // Check the Event's User pubkey before [Event::from_stream_event],
-            // because a foreign User pubkey with an unsupported path would
+            // because an Event of another User pubkey on an unsupported path would
             // return Ok(None) thus skipping but also advancing latest_cursor.
             if check_event_user_pubkey(user_pk, &stream_event).is_err() {
                 return (
