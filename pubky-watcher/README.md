@@ -81,11 +81,12 @@ Each call of a Consumer makes one Run. What a Run guarantees:
 - **An idle Homeserver is cheap.** It answers no Events, and the Checkpoint is the Cursor the
   Run started from.
 - **A hostile or broken Homeserver cannot move you backwards.** The Batch of an Events feed
-  must be a success, within the size cap, and carry a numeric Cursor that advances when it
-  has Events. The Batch of an Event stream must hold no more Events than asked for, only
-  those of the User pubkey asked for, with Cursors that advance. A Batch that breaks
-  this is a Protocol violation: none of its Events reaches your Handler, and the Run reads
-  nothing more from that Homeserver.
+  must carry a numeric Cursor that advances when it has Events. The Batch of an Event stream
+  must hold no more Events than asked for, only those of the User pubkey asked for, with
+  Cursors that advance. A Batch that breaks this is a Protocol violation: none of its Events
+  reaches your Handler, and the Run reads nothing more from that Homeserver. An Events feed
+  that answers with a failed status, or with a Batch over the size cap, is not a Protocol
+  violation: the Read fails with an `HsError`, and the Run with `WatcherError::Homeserver`.
 - **Misconfiguration fails at build time:** an events limit of zero, or a path that does not
   start with `/`. `build` fails with a `ConfigError`.
 
@@ -103,7 +104,8 @@ each of them:
   in your Handler, the Run returns `Ok` with a `StreamOutcome<E>`, whose `checkpoints` hold
   one pair of User pubkey and Cursor for every user given, in the order given. A plain `?` on
   a Run keeps them; only a Run that fails, as the last point says, loses them. A Checkpoint
-  moves after each Event your Handler handled, and never past one it did not handle.
+  moves after each Event your Handler handled, and never past one it did not handle, save
+  the stream events the SDK cannot read (see "A Consumer never skips an Event").
 - **A failure that belongs to one user ends that user's Batch only.** The next user is still
   read. `failures` lists each such user with the error, a `WatcherError<E>`: `Handler(E)`,
   your Handler's own error, or `Homeserver`, the `HsError` of the Read the Homeserver refused.
@@ -157,7 +159,9 @@ moves.**
 
 When nothing failed and nothing stopped the Run, a Checkpoint moves exactly when its Batch had
 Events. A Checkpoint that moved may have more Events after it. One that stayed means the
-Homeserver had none: you have caught up.
+Homeserver had none: you have caught up. A Stream consumer's Checkpoint that stayed can also
+sit behind stream events the SDK cannot read: a Batch made only of them holds no Event, so
+that user looks caught up on every Run (see "A Consumer never skips an Event").
 
 - **A Feed consumer has one Checkpoint.** Run again while `outcome.checkpoint` is not the
   Cursor the Run was given. A Run stopped by its shutdown signal returns the Cursor it was
@@ -264,13 +268,16 @@ Homeserver itself is struggling, and each further user would send it one more Re
 `StopReason::Shutdown` and `StopReason::BudgetSpent` are your own limits and
 `StopReason::Panicked` your Handler's: there is nothing to back off. Rotate the Checkpoints
 after a `BudgetSpent` too, so that the next Run reads the users this one did not reach first.
-An Indexer that follows many Homeservers under a `Cycle` skips the ones in its backoff with the
-`should_skip` hook (see [Advanced](#advanced-your-own-run-and-cycle)).
+A Consumer does not run under a `Cycle`: a `Cycle` runs your own `Run`, one per Homeserver.
+An Indexer that follows many Homeservers that way learns how each Turn went from the
+`record_turn` hook, and skips the Homeservers in its backoff with the `should_skip` hook (see
+[Advanced](#advanced-your-own-run-and-cycle)).
 
 ## A Consumer never skips an Event
 
-**A Consumer never moves a Checkpoint past an Event your Handler did not handle.** When the
-Handler returns an error for an Event, the next Run hands it the same Event again:
+**A Consumer never moves a Checkpoint past an Event your Handler did not handle**, save what
+it cannot read as an Event (see "What each Consumer passes over" below). When the Handler
+returns an error for an Event, the next Run hands it the same Event again:
 
 - **A Stream consumer keeps that user at the failing Event.** Their Checkpoint stays before
   it, and each Run reads them from there and lists them in `failures`, until the Handler
@@ -280,8 +287,16 @@ Handler returns an error for an Event, the next Run hands it the same Event agai
   hosts waits behind the failing Event, and the Handler gets the Events before it in the Batch
   a second time: it must come to the same result.
 
-The one thing a Feed consumer passes over is a line of an Events feed that is no Event: an
-empty line, which it drops, or one that is not `PUT <uri>` or `DEL <uri>`, which it logs.
+What each Consumer passes over, without handing it to your Handler:
+
+- **A Feed consumer: a line of an Events feed that is no Event.** An empty line, which it
+  drops, or one that is not `PUT <uri>` or `DEL <uri>`, which it logs.
+- **A Stream consumer: a stream event the SDK cannot read.** One with no valid path or
+  Cursor line, of a type other than `PUT` or `DEL`, or a `PUT` without a valid content hash.
+  The SDK drops it before the Consumer sees it, and logs it at `error` ("Failed to parse SSE
+  event, skipping"). The Checkpoint moves past it with the next Event of that user's Batch.
+  A Batch made only of such events holds no Event: the user's Checkpoint stays where it was,
+  they are in neither `failures` nor `stopped`, and they look caught up on every Run.
 
 **Moving past an Event is the Handler's decision.** A Consumer cannot tell an Event that can
 never be handled from a store of yours that is down for a minute; your Handler can. It returns
@@ -425,6 +440,12 @@ as it was first extracted:
   `StopReason` says why a Run stopped.
 - `StreamOutcome::stopped` is `Option<(PublicKey, StopReason)>` instead of
   `Option<StopReason>`: it also names the User pubkey the Run stopped at, as `failures` does.
+- `StreamOutcome` is `#[non_exhaustive]`: code outside the crate reads its fields, and can no
+  longer build it with a struct literal or take it apart without `..`.
+- A Stream consumer logs a user's failed Batch, and a Homeserver failure or Protocol violation
+  that stops its Run, at `warn`, no longer at `error` as "Event processor failed": that line
+  is logged only for a Run that returns `Err`, and a Stream consumer's Run now returns `Ok`
+  for them. A Feed consumer's failed Run is still logged at `error`.
 - A Handler panic no longer fails a Stream consumer's Run. `StreamConsumer::run` returns `Ok`
   with every Checkpoint where it failed with `WatcherError::Panicked`, and `stopped` names the
   user with the new `StopReason::Panicked`; that user stays at the last Event handled, and the

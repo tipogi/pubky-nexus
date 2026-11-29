@@ -56,6 +56,11 @@ pub trait EventHandler<E, Err>: Send + Sync {
     /// [`StreamConsumer`](crate::StreamConsumer) in
     /// [`StreamOutcome::failures`](crate::StreamOutcome::failures).
     ///
+    /// `Ok` is how the Handler moves past an Event it chooses to skip, one it can never
+    /// handle: the Consumer takes it as handled, the Checkpoint moves past it, and it counts
+    /// in `handled_events`. Return an error for an Event a later Run should hand to the
+    /// Handler again.
+    ///
     /// A panic stops a Stream consumer's Run with
     /// [`StopReason::Panicked`](crate::StopReason::Panicked), and the next Run hands the same
     /// Event to the Handler again. It fails a Feed consumer's Run with

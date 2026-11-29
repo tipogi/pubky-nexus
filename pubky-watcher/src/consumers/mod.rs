@@ -147,12 +147,29 @@ impl FeedOutcome {
 /// Feed consumer, which reads its Events feed, and [`Watcher::stream`] a Stream consumer,
 /// which reads the Event streams of chosen User pubkeys.
 ///
-/// ```ignore
+/// ```no_run
+/// # use pubky::{EventCursor, PublicKey};
+/// # use pubky_watcher::{EventHandler, FeedEvent, Watcher, WatcherClient};
+/// # use tokio::sync::watch::Receiver;
+/// # struct MyHandler;
+/// # #[async_trait::async_trait]
+/// # impl EventHandler<FeedEvent, String> for MyHandler {
+/// #     async fn handle(&self, _event: &FeedEvent) -> Result<(), String> {
+/// #         Ok(())
+/// #     }
+/// # }
+/// # async fn example(
+/// #     hs_pubkey: PublicKey,
+/// #     cursor: EventCursor,
+/// #     shutdown_rx: Receiver<bool>,
+/// # ) -> Result<(), Box<dyn std::error::Error>> {
 /// let consumer = Watcher::feed(WatcherClient::mainnet()?, hs_pubkey)
 ///     .handler(MyHandler)
 ///     .build(shutdown_rx)?;
 /// let outcome = consumer.run(cursor).await?;
 /// // store outcome.checkpoint
+/// # Ok(())
+/// # }
 /// ```
 pub struct Watcher;
 
@@ -172,7 +189,22 @@ impl Watcher {
     /// them, each with the Cursor to read it from, and returns one Checkpoint per User pubkey.
     /// The Handler gets each [`StreamEvent`](crate::StreamEvent).
     ///
-    /// ```ignore
+    /// ```no_run
+    /// # use pubky::{EventCursor, PublicKey};
+    /// # use pubky_watcher::{EventHandler, StreamEvent, Watcher, WatcherClient};
+    /// # use tokio::sync::watch::Receiver;
+    /// # struct MyHandler;
+    /// # #[async_trait::async_trait]
+    /// # impl EventHandler<StreamEvent, String> for MyHandler {
+    /// #     async fn handle(&self, _event: &StreamEvent) -> Result<(), String> {
+    /// #         Ok(())
+    /// #     }
+    /// # }
+    /// # async fn example(
+    /// #     hs_pubkey: PublicKey,
+    /// #     users: Vec<(PublicKey, EventCursor)>,
+    /// #     shutdown_rx: Receiver<bool>,
+    /// # ) -> Result<(), Box<dyn std::error::Error>> {
     /// let consumer = Watcher::stream(WatcherClient::mainnet()?, hs_pubkey)
     ///     .handler(MyHandler)
     ///     .build(shutdown_rx)?;
@@ -181,6 +213,8 @@ impl Watcher {
     /// // outcome.stopped is None, and rotated past the user it names otherwise
     /// // outcome.failures: the users whose Batch ended early;
     /// // outcome.stopped: the user the Run stopped at, and why
+    /// # Ok(())
+    /// # }
     /// ```
     pub fn stream<C>(client: C, hs_pubkey: PublicKey) -> StreamConsumerBuilder<Missing>
     where

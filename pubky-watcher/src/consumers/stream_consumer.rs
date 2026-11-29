@@ -189,6 +189,7 @@ impl<Err> Config<Err> {
 /// what went wrong is in [`Self::failures`] and [`Self::stopped`]. Only a Run that fails
 /// loses them, as [`StreamConsumer::run`] says under "Errors". `Err` is the Handler's error.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct StreamOutcome<Err> {
     /// One Checkpoint per User pubkey the Run was given, in the order given: the Cursor with
     /// every Event of that User pubkey before it handled. They are the ones an Indexer may
@@ -202,6 +203,12 @@ pub struct StreamOutcome<Err> {
     /// Budget stopped the Run at ([`Self::stopped`]). A user whose Read failed, whose answer
     /// was a Protocol violation, whose Read the shutdown signal dropped, or who was not read
     /// because the Run stopped before them, keeps the Cursor they were given.
+    ///
+    /// The one thing a Checkpoint moves past unhandled is a stream event the SDK cannot read
+    /// (no valid path or Cursor line, a type other than `PUT` or `DEL`, a `PUT` without a valid
+    /// content hash): the SDK drops it before the Consumer sees it, and the Checkpoint moves
+    /// past it with the next Event of that user's Batch. A Batch made only of such events
+    /// holds no Event, so that user's Checkpoint stays, and they look caught up.
     pub checkpoints: Vec<(PublicKey, EventCursor)>,
     /// Each User pubkey whose Batch ended early while the Run went on to the next user, with
     /// the error that ended it, in the order read. Only two variants of [`WatcherError`]
@@ -216,6 +223,11 @@ pub struct StreamOutcome<Err> {
     /// The failure that stops a Run is in [`Self::stopped`] only, never here. A spent Budget
     /// is not a failure: the user it stops the Run at ([`StopReason::BudgetSpent`]) is also
     /// listed here when their Batch ended early.
+    ///
+    /// It holds at most one entry per user given, as a Batch ends early once. A
+    /// `Homeserver` entry from a [`WatcherClient`](crate::WatcherClient) holds at most 4 KiB
+    /// of text the Homeserver wrote, as each [`HsErrorKind`] built by its constructors does.
+    /// A `Handler` entry holds what the Handler returned, which the crate does not bound.
     pub failures: Vec<(PublicKey, WatcherError<Err>)>,
     /// The Events the Handler handled, each through [`EventHandler::handle`]. It counts those
     /// of a user listed in [`Self::failures`] too: the ones handled before their Batch ended.
@@ -630,8 +642,9 @@ mod tests {
 
     use crate::fixtures::{event, key, leak};
     use crate::{
-        ConfigError, EventHandler, HsError, HsErrorKind, HsOp, ProtocolViolation, StopReason,
-        StreamEvent, StreamOutcome, StreamReader, Watcher, WatcherError,
+        ConfigError, EventHandler, FeedConsumer, HsError, HsErrorKind, HsOp, ProtocolViolation,
+        StopReason, StreamConsumer, StreamEvent, StreamOutcome, StreamReader, Watcher,
+        WatcherError,
     };
 
     /// What a scripted Read of a User pubkey's Event stream answers: a Batch, or why the
@@ -1142,6 +1155,52 @@ mod tests {
         );
         assert_eq!(reader.reads(), [(alice, 10)]);
         assert_eq!(*handler.cursors.lock().unwrap(), [11]);
+    }
+
+    /// A shutdown signalled before `run` is called stops the Run before its first Read:
+    /// `stopped` names the first user with `Shutdown`, nothing is read or handled, and every
+    /// user keeps the Cursor they were given.
+    #[tokio::test]
+    async fn a_shutdown_signalled_before_the_run_stops_it_before_any_read() {
+        let (alice, bob) = (key(), key());
+        let reader = Streams::new(vec![
+            (&alice, vec![event(&alice, 11)]),
+            (&bob, vec![event(&bob, 31)]),
+        ]);
+        let handler = recorder();
+        let users = vec![
+            (alice.clone(), EventCursor::new(10)),
+            (bob, EventCursor::new(30)),
+        ];
+        let (_shutdown_tx, shutdown_rx) = watch::channel(true);
+
+        let outcome = Watcher::stream(reader, key())
+            .handler(handler)
+            .build(shutdown_rx)
+            .unwrap()
+            .run(users.clone())
+            .await
+            .unwrap();
+
+        assert!(
+            matches!(&outcome.stopped, Some((user, StopReason::Shutdown)) if *user == alice),
+            "{:?}",
+            outcome.stopped
+        );
+        assert!(outcome.failures.is_empty(), "{:?}", outcome.failures);
+        assert_eq!(outcome.handled_events, 0);
+        assert_eq!(outcome.checkpoints, users);
+        assert!(reader.reads().is_empty(), "{:?}", reader.reads());
+        assert!(handler.cursors.lock().unwrap().is_empty());
+    }
+
+    /// The future of each Consumer's `run` is `Send`, so an Indexer can `tokio::spawn` a Run.
+    /// A compile-time check: this function only has to build, and is never called.
+    #[allow(dead_code, reason = "a compile-time check, never called")]
+    fn the_future_of_a_run_is_send(stream: &StreamConsumer<String>, feed: &FeedConsumer<String>) {
+        fn assert_send(_: &impl Send) {}
+        assert_send(&stream.run(Vec::new()));
+        assert_send(&feed.run(EventCursor::new(0)));
     }
 
     /// A Homeserver that never answers: each Read of an Event stream signals shutdown once it
