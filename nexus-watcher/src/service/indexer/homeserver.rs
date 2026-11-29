@@ -12,7 +12,6 @@ use opentelemetry::{global, KeyValue};
 use pubky::EventCursor;
 use pubky_social_specs::PubkyId;
 use pubky_watcher::{FeedBatch, FeedReader, HsErrorKind, HsOp, ProtocolViolation};
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 use tokio::sync::watch::Receiver;
@@ -124,20 +123,6 @@ impl HsMapping {
     }
 }
 
-/// The most bytes of primary-homeserver text, a cursor line or an error quoting one, that a
-/// log line or a rejection reason carries. A `u64` cursor has at most 20 digits.
-const MAX_LOGGED_HS_TEXT: usize = 128;
-
-/// `text`, cut to [`MAX_LOGGED_HS_TEXT`] bytes, so that a cursor line of megabytes cannot
-/// fill the logs on every run.
-fn cut_for_log(text: &str) -> Cow<'_, str> {
-    if text.len() <= MAX_LOGGED_HS_TEXT {
-        return Cow::Borrowed(text);
-    }
-    let end = text.floor_char_boundary(MAX_LOGGED_HS_TEXT);
-    Cow::Owned(format!("{}… (truncated)", &text[..end]))
-}
-
 /// Why a batch's closing cursor was not applied. Each variant has its own metric.
 enum CursorRejection {
     /// Unparseable, would rewind the stored cursor, or advances without events.
@@ -160,15 +145,13 @@ impl CursorRejection {
             (ProtocolViolation::CursorNotAdvanced { requested, .. }, Some(raw_cursor)) => (
                 Self::Stalled,
                 format!(
-                    "batch carried events but cursor '{}' does not advance past the requested {requested}",
-                    cut_for_log(raw_cursor)
+                    "batch carried events but cursor '{raw_cursor}' does not advance past the requested {requested}"
                 ),
             ),
             (ProtocolViolation::CursorMovedWithoutEvents { requested, .. }, Some(raw_cursor)) => (
                 Self::Invalid,
                 format!(
-                    "batch carried no events but cursor '{}' differs from the requested {requested}",
-                    cut_for_log(raw_cursor)
+                    "batch carried no events but cursor '{raw_cursor}' differs from the requested {requested}"
                 ),
             ),
             // Never reached: Nexus's own check rejects a cursor line that is no `u64` first.
@@ -432,8 +415,7 @@ impl HsEventProcessor {
         batch: &FeedBatch<'_>,
     ) -> Result<Option<Homeserver>, EventProcessorError> {
         if let Some(raw_cursor) = batch.cursor {
-            let logged_cursor = cut_for_log(raw_cursor);
-            info!("Received cursor for the next request: {logged_cursor}");
+            info!("Received cursor for the next request: {raw_cursor}");
 
             match Homeserver::try_from_cursor(self.homeserver.id.clone(), raw_cursor).await {
                 // The cursor to store is the one the Protocol check below returns.
@@ -448,10 +430,7 @@ impl HsEventProcessor {
                 }
                 // Unparseable, or it would rewind the stored cursor.
                 Err(e) => {
-                    let reason = format!(
-                        "cursor '{logged_cursor}' cannot be applied: {}",
-                        cut_for_log(&e.to_string())
-                    );
+                    let reason = format!("cursor '{raw_cursor}' cannot be applied: {e}");
                     self.reject_batch(&CursorRejection::Invalid, &reason);
                     return Ok(None);
                 }
@@ -485,18 +464,7 @@ impl HsEventProcessor {
 
 #[cfg(test)]
 mod tests {
-    use super::{cut_for_log, HsMapping, MAX_LOGGED_HS_TEXT};
-
-    #[test]
-    fn a_cursor_line_is_logged_whole_up_to_the_cap_and_cut_past_it() {
-        assert_eq!(cut_for_log("18446744073709551615"), "18446744073709551615");
-
-        let huge = "0".repeat(1024 * 1024);
-        assert_eq!(
-            cut_for_log(&huge),
-            format!("{}… (truncated)", &huge[..MAX_LOGGED_HS_TEXT])
-        );
-    }
+    use super::HsMapping;
 
     #[test]
     fn a_stored_mapping_is_current_only_for_its_own_homeserver() {
