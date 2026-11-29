@@ -58,9 +58,9 @@ pub enum ConfigError {
 /// [`FeedConsumer::run`] fails with `Homeserver`, `Protocol`, `Handler` or `Panicked`.
 ///
 /// [`StreamConsumer::run`] fails only with `DuplicateUser` or `Panicked`: the Run could not
-/// be made. Whatever else went wrong, it returns `Ok` with every Checkpoint. A `Homeserver`
-/// or `Handler` error that ended one user's Batch is listed in
-/// [`StreamOutcome::failures`], and what stopped the Run is a [`StopReason`] in
+/// be made, or panicked outside the Handler. Whatever else went wrong, it returns `Ok` with
+/// every Checkpoint. A `Homeserver` or `Handler` error that ended one user's Batch is listed
+/// in [`StreamOutcome::failures`], and what stopped the Run is a [`StopReason`] in
 /// [`StreamOutcome::stopped`], with the user it stopped at.
 #[derive(Debug, Error)]
 #[non_exhaustive]
@@ -95,9 +95,10 @@ pub enum WatcherError<Err> {
         /// The User pubkey listed twice.
         user_pubkey: PublicKey,
     },
-    /// The Run's task panicked; the panic is logged, not returned. An Indexer's own
-    /// [`Run`](crate::Run) reports the same with
-    /// [`RunError::Panicked`](crate::RunError::Panicked).
+    /// The Run's task panicked; the panic is logged, not returned, and the Run's Checkpoints
+    /// are lost. A [`StreamConsumer`]'s Run fails with it only for a panic outside the
+    /// Handler: see [`StopReason::Panicked`]. An Indexer's own [`Run`](crate::Run) reports a
+    /// panic with [`RunError::Panicked`](crate::RunError::Panicked).
     #[error("the watcher run panicked")]
     Panicked,
 }

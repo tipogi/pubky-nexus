@@ -96,10 +96,10 @@ a `WatcherError<E>`, where `E` is your Handler's error: `Homeserver` (an `HsErro
 A Stream consumer reads its users one after the other, so its Run reports what happened to
 each of them:
 
-- **It always returns every Checkpoint.** Whatever went wrong with a user or with the
-  Homeserver, the Run returns `Ok` with a `StreamOutcome<E>`, whose `checkpoints` hold one
-  pair of User pubkey and Cursor for every user given, in the order given. A plain `?` on a
-  Run keeps them. A Checkpoint moves after each Event your Handler handled, and never past
+- **It returns every Checkpoint.** Whatever went wrong with a user, with the Homeserver or
+  in your Handler, the Run returns `Ok` with a `StreamOutcome<E>`, whose `checkpoints` hold
+  one pair of User pubkey and Cursor for every user given, in the order given. A plain `?` on
+  a Run keeps them. A Checkpoint moves after each Event your Handler handled, and never past
   one it did not handle.
 - **A failure that belongs to one user ends that user's Batch only.** The next user is still
   read. `failures` lists each such user with the error, a `WatcherError<E>`: `Handler(E)`,
@@ -107,11 +107,14 @@ each of them:
 - **A failure that belongs to the Homeserver stops the Run.** The users after it are not
   read. `stopped` is the Run's Stop reason, a `(PublicKey, StopReason)` pair as in
   `failures`: the User pubkey it stopped at, and why. The `StopReason` is `Homeserver` (an
-  `HsError`), `Protocol` (a `ProtocolViolation`, which names the same User pubkey) or
-  `Shutdown`, your own signal. `stopped` is `None` when every user was read. What stops a
-  Run is not also listed in `failures`.
+  `HsError`), `Protocol` (a `ProtocolViolation`, which names the same User pubkey),
+  `Panicked` (your Handler panicked on one of that user's Events) or `Shutdown`, your own
+  signal. `stopped` is `None` when every user was read. What stops a Run is not also listed
+  in `failures`.
 - **A Run's own error means the Run could not be made.** It fails with a `WatcherError<E>`
-  only as `DuplicateUser` (a User pubkey given twice) or `Panicked` (its task panicked).
+  only as `DuplicateUser` (a User pubkey given twice) or `Panicked` (a panic outside your
+  Handler, in your `StreamReader` or in the crate). That panic loses every Checkpoint of the
+  Run: start the next one from the Cursors you last stored.
 
 Which failure belongs to whom:
 
@@ -119,6 +122,7 @@ Which failure belongs to whom:
 |---|---|---|---|
 | The Homeserver refuses the user's Read: `HsErrorKind` `NotFound`, `Rejected` (every status, `408` included), `TooLarge`, `Malformed`, `Sdk` | the user | Ends that user's Batch, reads the next user | The Cursor they were given |
 | Your Handler fails on one of the user's Events | the user | Ends that user's Batch, reads the next user | The last Event handled |
+| Your Handler panics on one of the user's Events | the Indexer | Stops | The last Event handled |
 | The Homeserver cannot be read: `HsErrorKind` `Timeout`, `Transport`, `ServerError`, `RateLimited` (the Client has already retried a rate-limited Read) | the Homeserver | Stops | The Cursor they were given |
 | A Protocol violation, of any kind | the Homeserver | Stops; none of that answer's Events is handled | The Cursor they were given |
 | The shutdown signal | the Indexer | Stops | The last Event handled |
@@ -225,9 +229,9 @@ run([A@10, B@20, C@30]) -> Ok(StreamOutcome {
 A `5xx` still stops the Run rather than moving on to the next user: it usually means the
 Homeserver itself is struggling, and each further user would send it one more Read.
 
-`StopReason::Shutdown` is your own signal: there is nothing to back off. An Indexer that
-follows many Homeservers under a `Cycle` skips the ones in its backoff with the `should_skip`
-hook (see [Advanced](#advanced-your-own-run-and-cycle)).
+`StopReason::Shutdown` is your own signal and `StopReason::Panicked` your Handler's: there is
+nothing to back off. An Indexer that follows many Homeservers under a `Cycle` skips the ones
+in its backoff with the `should_skip` hook (see [Advanced](#advanced-your-own-run-and-cycle)).
 
 ## A Consumer never skips an Event
 
@@ -380,7 +384,11 @@ as it was first extracted:
   `StopReason` says why a Run stopped.
 - `StreamOutcome::stopped` is `Option<(PublicKey, StopReason)>` instead of
   `Option<StopReason>`: it also names the User pubkey the Run stopped at, as `failures` does.
-  `StopReason` is unchanged.
+- A Handler panic no longer fails a Stream consumer's Run. `StreamConsumer::run` returns `Ok`
+  with every Checkpoint where it failed with `WatcherError::Panicked`, and `stopped` names the
+  user with the new `StopReason::Panicked`; that user stays at the last Event handled, and the
+  users after them are not read. A panic outside the Handler still fails the Run with
+  `WatcherError::Panicked`, and a Feed consumer's Run still fails on any panic.
 - `BuildError` is removed: `Cycle` has an associated `type Error`, returned by `build_run`,
   `homeservers` and `run`.
 - `HsErrorKind::from_sdk` and `HsErrorKind::from_reqwest` are no longer public, and

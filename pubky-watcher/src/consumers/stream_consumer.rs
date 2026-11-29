@@ -1,10 +1,12 @@
 use std::collections::HashSet;
 use std::fmt::{Debug, Display};
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
+use futures::FutureExt;
 use pubky::{EventCursor, PublicKey};
 use tokio::sync::watch::Receiver;
-use tracing::{debug, warn};
+use tracing::{debug, error, warn};
 
 use super::{
     run_consumer, validate_limit, ConfigError, Missing, WatcherError, DEFAULT_EVENTS_LIMIT,
@@ -65,7 +67,7 @@ impl<H> StreamConsumerBuilder<H> {
 
     /// The Handler each Event goes to: an [`EventHandler`] of [`StreamEvent`]s. Its error
     /// ends that User pubkey's Batch, and the Run gives it back as [`WatcherError::Handler`]
-    /// in [`StreamOutcome::failures`].
+    /// in [`StreamOutcome::failures`]. Its panic stops the Run: see [`StopReason::Panicked`].
     pub fn handler<NewH>(self, handler: NewH) -> StreamConsumerBuilder<NewH> {
         StreamConsumerBuilder {
             hs_pubkey: self.hs_pubkey,
@@ -116,8 +118,9 @@ struct Config<Err> {
 }
 
 /// How a Run of a [`StreamConsumer`] ended. [`StreamConsumer::run`] returns it whatever went
-/// wrong with a user or with the Homeserver, so the Checkpoints are never lost: what went
-/// wrong is in [`Self::failures`] and [`Self::stopped`]. `Err` is the Handler's error.
+/// wrong with a user, with the Homeserver or in the Handler, so the Checkpoints are not lost:
+/// what went wrong is in [`Self::failures`] and [`Self::stopped`]. Only a Run that fails
+/// loses them, as [`StreamConsumer::run`] says. `Err` is the Handler's error.
 #[derive(Debug)]
 pub struct StreamOutcome<Err> {
     /// One Checkpoint per User pubkey the Run was given, in the order given: the Cursor with
@@ -127,9 +130,10 @@ pub struct StreamOutcome<Err> {
     ///
     /// A Checkpoint moves after each Event the Handler handled, and never past an Event it
     /// did not handle. A user listed in [`Self::failures`] for a Handler error stays at the
-    /// last Event handled. A user whose Read failed, whose answer was a Protocol violation,
-    /// or who was not read because the Run stopped before them ([`Self::stopped`]), keeps the
-    /// Cursor they were given.
+    /// last Event handled, as does the user a Handler panic or the shutdown signal stopped
+    /// the Run at ([`Self::stopped`]). A user whose Read failed, whose answer was a Protocol
+    /// violation, or who was not read because the Run stopped before them, keeps the Cursor
+    /// they were given.
     pub checkpoints: Vec<(PublicKey, EventCursor)>,
     /// Each User pubkey whose Batch ended early while the Run went on to the next user, with
     /// the error that ended it, in the order read. Only two variants of [`WatcherError`]
@@ -176,6 +180,11 @@ pub enum StopReason {
     /// It names the User pubkey whose Event stream broke the rules, the one
     /// [`StreamOutcome::stopped`] names too.
     Protocol(ProtocolViolation),
+    /// The Handler panicked on an Event of the User pubkey [`StreamOutcome::stopped`] names.
+    /// That user's Checkpoint is the last Event handled before it, so the next Run hands the
+    /// Event that panicked to the Handler again. The Run does not go on to the next user: a
+    /// Handler that panicked may be left broken, by a poisoned lock or a half-done write.
+    Panicked,
 }
 
 /// A Stream consumer: a Consumer that reads the Event streams of chosen User pubkeys on one
@@ -207,6 +216,9 @@ where
     ///   [`StreamOutcome::stopped`] names the user the Run stopped at and says why, as a
     ///   [`StopReason`], as it does for the shutdown signal given to
     ///   [`StreamConsumerBuilder::build`].
+    /// - **A Handler panic stops the Run** at that user, with [`StopReason::Panicked`]. The
+    ///   user's Checkpoint is the last Event handled before the panic, and the users after
+    ///   them are not read.
     ///
     /// An Event stream's Batch is checked whole before any of its Events is handled, by the
     /// Protocol checks in this order: [`check_stream_limit`] (no more Events than asked for),
@@ -216,9 +228,11 @@ where
     /// Batch's Events is handled, and the Run reads nothing more from that Homeserver.
     ///
     /// The Run's own error means only that the Run could not be made: a User pubkey listed
-    /// twice, rejected before any Read with [`WatcherError::DuplicateUser`], or a task that
-    /// panicked ([`WatcherError::Panicked`]). A Run with no users is a normal Run: it returns
-    /// `Ok` with nothing read, nothing handled and no [`StreamOutcome::stopped`].
+    /// twice, rejected before any Read with [`WatcherError::DuplicateUser`], or a panic
+    /// outside the Handler, such as in the [`StreamReader`] or in the crate itself
+    /// ([`WatcherError::Panicked`]). That panic loses every Checkpoint of the Run: the next
+    /// Run starts from the Cursors last stored. A Run with no users is a normal Run: it
+    /// returns `Ok` with nothing read, nothing handled and no [`StreamOutcome::stopped`].
     pub async fn run(
         &self,
         users: Vec<(PublicKey, EventCursor)>,
@@ -257,10 +271,14 @@ where
     }
 
     async fn handle(&self, event: &StreamEvent) -> Result<(), WatcherError<Err>> {
-        self.config
-            .handler
-            .handle(event)
+        // Only the Handler's panic is caught: `read_user` turns it into `StopReason::Panicked`.
+        // The Run is unwind safe: it holds nothing the call can leave half-changed, and stops
+        // without calling the Handler again. Whether a later Run may reuse a Handler that
+        // panicked is the Indexer's call.
+        AssertUnwindSafe(self.config.handler.handle(event))
+            .catch_unwind()
             .await
+            .map_err(|_| WatcherError::Panicked)?
             .map_err(WatcherError::Handler)
     }
 
@@ -355,7 +373,13 @@ where
                 return Err(BatchEnd::Stopped(StopReason::Shutdown));
             }
 
-            self.handle_event(event).await.map_err(BatchEnd::Failed)?;
+            self.handle_event(event)
+                .await
+                .map_err(|error| match error {
+                    // Only `handle` returns `Panicked`, for a Handler panic it caught.
+                    WatcherError::Panicked => BatchEnd::Stopped(StopReason::Panicked),
+                    error => BatchEnd::Failed(error),
+                })?;
             *checkpoint = EventCursor::new(event.cursor);
             *handled_events += 1;
         }
@@ -411,6 +435,12 @@ fn log_stop(hs_pubkey: &str, user_pubkey: &PublicKey, reason: &StopReason) {
             %user,
             error = %violation,
             "Protocol violation; the run stops"
+        ),
+        // The panic hook has already printed the panic's message and where it was raised.
+        StopReason::Panicked => error!(
+            homeserver = %hs_pubkey,
+            %user,
+            "The handler panicked; the run stops"
         ),
     }
 }
@@ -522,17 +552,21 @@ mod tests {
         }
     }
 
-    /// Records the Cursors of the Events it gets, and shuts the Consumer down after
-    /// `shutdown_after` of them.
+    /// Records the Cursors of the Events it gets, shuts the Consumer down after
+    /// `shutdown_after` of them, or panics on the Event at `panic_at`.
     #[derive(Default)]
     struct Recorder {
         cursors: Mutex<Vec<u64>>,
         shutdown_after: Option<(usize, watch::Sender<bool>)>,
+        panic_at: Option<u64>,
     }
 
     #[async_trait::async_trait]
     impl EventHandler<StreamEvent, String> for &'static Recorder {
         async fn handle(&self, event: &StreamEvent) -> Result<(), String> {
+            if self.panic_at == Some(event.cursor) {
+                panic!("the handler panicked at cursor {}", event.cursor);
+            }
             let mut cursors = self.cursors.lock().unwrap();
             cursors.push(event.cursor);
             if let Some((after, shutdown)) = &self.shutdown_after {
@@ -993,6 +1027,103 @@ mod tests {
             fail_at,
             cursors: Mutex::default(),
         }))
+    }
+
+    /// A Handler panic stops the Run at that user and keeps every Checkpoint: the Run returns
+    /// `Ok`, Alice has moved, Bob sits after the last Event handled before the panic, Carol
+    /// keeps her Cursor and is not read, and `stopped` names Bob. The panic is logged at
+    /// `error` with Bob.
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn a_handler_panic_stops_the_run_at_that_user_and_keeps_every_checkpoint() {
+        let (alice, bob, carol) = (key(), key(), key());
+        let reader = Streams::new(vec![
+            (&alice, vec![event(&alice, 11), event(&alice, 15)]),
+            (
+                &bob,
+                vec![event(&bob, 21), event(&bob, 22), event(&bob, 23)],
+            ),
+            (&carol, vec![event(&carol, 31)]),
+        ]);
+        let handler: &'static Recorder = Box::leak(Box::new(Recorder {
+            panic_at: Some(22),
+            ..Recorder::default()
+        }));
+        let users = vec![
+            (alice.clone(), EventCursor::new(10)),
+            (bob.clone(), EventCursor::new(20)),
+            (carol.clone(), EventCursor::new(30)),
+        ];
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let outcome = Watcher::stream(reader, key())
+            .handler(handler)
+            .build(shutdown_rx)
+            .unwrap()
+            .run(users)
+            .await
+            .unwrap();
+
+        assert!(
+            matches!(&outcome.stopped, Some((user, StopReason::Panicked)) if *user == bob),
+            "{:?}",
+            outcome.stopped
+        );
+        assert!(outcome.failures.is_empty(), "{:?}", outcome.failures);
+        assert_eq!(
+            outcome.checkpoints,
+            vec![
+                (alice.clone(), EventCursor::new(15)),
+                (bob.clone(), EventCursor::new(21)),
+                (carol, EventCursor::new(30)),
+            ]
+        );
+        assert_eq!(outcome.handled_events, 3);
+        assert_eq!(reader.reads(), [(alice, 10), (bob.clone(), 20)]);
+        assert_eq!(*handler.cursors.lock().unwrap(), [11, 15, 21]);
+        let bob = bob.z32();
+        logs_assert(|lines| {
+            lines
+                .iter()
+                .any(|line| line.contains(" ERROR ") && line.contains(&bob))
+                .then_some(())
+                .ok_or(format!("no error line names {bob}"))
+        });
+    }
+
+    /// Panics on every Read of an Event stream, as a bug outside the Handler would.
+    struct PanickingReader;
+
+    #[async_trait::async_trait]
+    impl StreamReader for PanickingReader {
+        async fn read_stream(
+            &self,
+            _hs_pubkey: &PublicKey,
+            _user_pubkey: &PublicKey,
+            _cursor: u64,
+            _limit: u16,
+            _path: &str,
+        ) -> Result<Vec<StreamEvent>, HsError> {
+            panic!("the reader panicked");
+        }
+    }
+
+    /// A panic outside the Handler still fails the Run with `WatcherError::Panicked`: it is
+    /// not taken for a Stop reason.
+    #[tokio::test]
+    async fn a_panic_outside_the_handler_fails_the_run() {
+        let handler = recorder();
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let result = Watcher::stream(PanickingReader, key())
+            .handler(handler)
+            .build(shutdown_rx)
+            .unwrap()
+            .run(vec![(key(), EventCursor::new(10))])
+            .await;
+
+        assert!(matches!(result, Err(WatcherError::Panicked)), "{result:?}");
+        assert!(handler.cursors.lock().unwrap().is_empty());
     }
 
     /// A Handler error ends that user's Batch only: the Run lists the user with the Handler's

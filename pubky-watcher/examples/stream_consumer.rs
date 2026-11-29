@@ -5,9 +5,10 @@
 //! Checkpoint per User pubkey, in the same shape and order: they are the next Run's users as
 //! they are. An Indexer would store them.
 //!
-//! A Run returns `Ok` with every Checkpoint whatever went wrong with a user or with the
-//! Homeserver. Its outcome lists the users whose Batch ended early (`failures`) and names the
-//! user the Run stopped at, and why, if it stopped before reading every user (`stopped`).
+//! A Run returns `Ok` with every Checkpoint whatever went wrong with a user, with the
+//! Homeserver or in the Handler. Its outcome lists the users whose Batch ended early
+//! (`failures`) and names the user the Run stopped at, and why, if it stopped before reading
+//! every user (`stopped`).
 //! From the workspace root:
 //!
 //! ```bash
@@ -66,7 +67,8 @@ async fn main() -> Result<(), BoxError> {
 
     for n in 1..=RUNS {
         println!("Run {n}/{RUNS}");
-        // `?` loses no Checkpoint: a Run fails only when it could not be made.
+        // `?` loses the Checkpoints only of a Run that failed: it could not be made, or
+        // something other than the Handler panicked.
         let outcome = consumer.run(users).await?;
 
         // A user whose Batch ended early stays at the last Event handled; the others were
@@ -80,7 +82,7 @@ async fn main() -> Result<(), BoxError> {
 
         // A stopped Run did not read every user. An Indexer would start its next Run from
         // the user after the one named, and back the Homeserver off, unless the reason is
-        // its own shutdown.
+        // its own shutdown or a Handler panic.
         if let Some((user_pubkey, reason)) = outcome.stopped {
             println!(
                 "the Run stopped at {} before reading every user: {reason:?}",

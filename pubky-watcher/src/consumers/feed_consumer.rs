@@ -274,13 +274,14 @@ mod tests {
         }
     }
 
-    /// Records the Events it gets. Shuts the Consumer down after `shutdown_after` of them, or
-    /// fails the one numbered `fail_at`.
+    /// Records the Events it gets. Shuts the Consumer down after `shutdown_after` of them,
+    /// fails the one numbered `fail_at`, or panics on the one numbered `panic_at`.
     #[derive(Default)]
     struct Recorder {
         events: Mutex<Vec<FeedEvent>>,
         shutdown_after: Option<(usize, watch::Sender<bool>)>,
         fail_at: Option<usize>,
+        panic_at: Option<usize>,
     }
 
     #[async_trait::async_trait]
@@ -289,6 +290,11 @@ mod tests {
             let mut events = self.events.lock().unwrap();
             if self.fail_at == Some(events.len()) {
                 return Err(HandlerFailed(events.len()));
+            }
+            if self.panic_at == Some(events.len()) {
+                let n = events.len();
+                drop(events); // unpoisoned, for the test to read
+                panic!("the handler panicked on event {n}");
             }
             events.push(event.clone());
             if let Some((after, shutdown)) = &self.shutdown_after {
@@ -469,6 +475,22 @@ mod tests {
             "{error:?}"
         );
         assert_eq!(error.to_string(), "handler failed on event 1");
+    }
+
+    /// A Handler panic fails a Feed consumer's Run with `WatcherError::Panicked`, so it
+    /// returns no Checkpoint and the next Run reads the Batch again.
+    #[tokio::test]
+    async fn a_handler_panic_fails_the_run() {
+        let panicking = leak(Recorder {
+            panic_at: Some(1),
+            ..Recorder::default()
+        });
+        let reader = Lines::new(&["PUT pubky://a/pub/x", "PUT pubky://a/pub/y", "cursor: 11"]);
+
+        let result = run(reader, panicking, 10).await;
+
+        assert!(matches!(result, Err(WatcherError::Panicked)), "{result:?}");
+        assert_eq!(panicking.events.lock().unwrap().len(), 1);
     }
 
     /// The limit is passed to the Homeserver, and zero is rejected at build time.
