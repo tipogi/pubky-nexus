@@ -860,7 +860,7 @@ mod tests {
     }
 
     /// A failure after the response headers fails the Read as a transport error, which
-    /// aborts the Homeserver's Run.
+    /// stops the Homeserver's Run.
     #[tokio::test]
     async fn event_stream_error_is_a_transport_failure() {
         let error = pubky::Error::from(pubky::errors::RequestError::Validation {

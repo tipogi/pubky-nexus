@@ -254,6 +254,17 @@ where
 /// bound to one Homeserver names none.
 /// It fails with [`RunError::Panicked`] or [`RunError::Internal`], or with
 /// [`RunError::BudgetSpent`] when the Run returns [`RunOutcome::BudgetSpent`].
+///
+/// # Cancel safety
+///
+/// Dropping the returned future, as a `timeout` or a `select!` does, aborts the Run's task
+/// without waiting for it to end. A task waiting at an await is never polled again; one
+/// being polled on another worker thread runs on to its next await and ends there, the only
+/// stretch in which it can overlap a Run started right after. A Handler call may be
+/// cancelled between two awaits that way
+/// ([`EventHandler::handle`](crate::EventHandler::handle)). The Cursors the Run reached are
+/// lost: the next Run starts from the Cursors in the Indexer's Cursor store. To end a Run
+/// and keep its Cursors, use the shutdown signal the Run watches.
 pub async fn run_on_own_task<Err>(
     instance_name: &'static str,
     hs_pubkey: Option<&str>,
@@ -275,7 +286,7 @@ where
 pub(crate) struct Panicked;
 
 /// Runs `run` on its own task as [`run_on_own_task`] does, and returns what it returned, or
-/// [`Panicked`]. A Run that fails is logged.
+/// [`Panicked`]. A Run that fails is logged. Dropping this future aborts the task.
 pub(crate) async fn wait_on_own_task<T, Err>(
     instance_name: &'static str,
     hs_pubkey: Option<&str>,
@@ -294,6 +305,9 @@ where
     );
     let started = tokio::time::Instant::now();
     let mut handle = tokio::spawn(run.instrument(span));
+    // Dropping this future aborts the Run's task, which would otherwise read from the same
+    // Cursors as the caller's next Run. Aborting an ended task does nothing.
+    let _abort_on_drop = AbortOnDrop(handle.abort_handle());
 
     let join_result = loop {
         match tokio::time::timeout(slow_run_threshold, &mut handle).await {
@@ -312,8 +326,8 @@ where
     // - join_error.is_cancelled() => inner future was abruptly interrupted, for example
     //   - JoinHandle::abort() is called on the handle
     //   - the Tokio runtime is shut down
-    // In our model, we don't trigger such interruptions. Instead we use the shutdown signal
-    // to gracefully stop a Run. Therefore we consider all JoinErrors as panics.
+    // `AbortOnDrop` aborts the task only once nobody waits here, and a Run is stopped
+    // gracefully through the shutdown signal, so we consider all JoinErrors as panics.
     let result = join_result
         .inspect_err(|je| {
             error!(
@@ -336,12 +350,47 @@ where
     Ok(result)
 }
 
+/// Aborts the task of a Run when the future waiting for it is dropped.
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::convert::Infallible;
     use std::time::Duration;
 
+    use tokio::sync::oneshot;
+
     use super::{run_on_own_task, RunOutcome};
+
+    /// A caller that wraps a Run in a `timeout` drops its future: the Run's task is aborted
+    /// with it, not left running next to the caller's next Run.
+    #[tokio::test(start_paused = true)]
+    async fn dropping_the_future_of_a_run_aborts_its_task() {
+        let (alive_tx, alive_rx) = oneshot::channel::<()>();
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            run_on_own_task::<Infallible>("NeverEnds", None, Duration::from_secs(60), async {
+                // Held by the Run's task until the task ends: dropped only when it is aborted.
+                let _alive = alive_tx;
+                std::future::pending::<()>().await;
+                Ok(RunOutcome::Completed)
+            }),
+        )
+        .await;
+
+        assert!(result.is_err(), "the run never ends, so the timeout fires");
+        tokio::time::timeout(Duration::from_secs(3_600), alive_rx)
+            .await
+            .expect("the run's task is still running after its future was dropped")
+            .expect_err("the task cannot send, only drop its sender");
+    }
 
     /// The warning is the only sign of a Run that never returns, so it repeats after every
     /// threshold, with how long the Run has been going, and the Run is still waited for.

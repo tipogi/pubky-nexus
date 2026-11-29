@@ -298,6 +298,15 @@ where
     /// ([`WatcherError::Panicked`]). That panic loses every Checkpoint of the Run: the next
     /// Run starts from the Cursors last stored. A Run with no users is a normal Run: it
     /// returns `Ok` with nothing read, nothing handled and no [`StreamOutcome::stopped`].
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the returned future, as a `timeout` or a `select!` does, aborts the Run's
+    /// task ([`run_on_own_task`](crate::run_on_own_task) says when the task ends): a Read in
+    /// flight is dropped, and a Handler call may be cancelled between two awaits
+    /// ([`EventHandler::handle`](crate::EventHandler::handle)). The Run returns nothing, so
+    /// its Checkpoints are lost and the next Run starts from the Cursors in the Indexer's
+    /// Cursor store. To end a Run and keep its Checkpoints, use the shutdown signal instead.
     pub async fn run(
         &self,
         users: Vec<(PublicKey, EventCursor)>,
@@ -553,7 +562,7 @@ mod tests {
     use std::time::Duration;
 
     use pubky::{EventCursor, PublicKey};
-    use tokio::sync::watch;
+    use tokio::sync::{watch, Notify};
 
     use crate::fixtures::{event, key};
     use crate::{
@@ -645,12 +654,16 @@ mod tests {
     }
 
     /// Records the Cursors of the Events it gets, shuts the Consumer down after
-    /// `shutdown_after` of them, or panics on the Event at `panic_at`.
+    /// `shutdown_after` of them, or panics on the Event at `panic_at`. After recording the
+    /// Event at `wait_at`, it notifies `waiting` and waits for `gate`.
     #[derive(Default)]
     struct Recorder {
         cursors: Mutex<Vec<u64>>,
         shutdown_after: Option<(usize, watch::Sender<bool>)>,
         panic_at: Option<u64>,
+        wait_at: Option<u64>,
+        waiting: Notify,
+        gate: Notify,
     }
 
     #[async_trait::async_trait]
@@ -659,12 +672,18 @@ mod tests {
             if self.panic_at == Some(event.cursor) {
                 panic!("the handler panicked at cursor {}", event.cursor);
             }
-            let mut cursors = self.cursors.lock().unwrap();
-            cursors.push(event.cursor);
-            if let Some((after, shutdown)) = &self.shutdown_after {
-                if cursors.len() == *after {
-                    shutdown.send(true).unwrap();
+            {
+                let mut cursors = self.cursors.lock().unwrap();
+                cursors.push(event.cursor);
+                if let Some((after, shutdown)) = &self.shutdown_after {
+                    if cursors.len() == *after {
+                        shutdown.send(true).unwrap();
+                    }
                 }
+            }
+            if self.wait_at == Some(event.cursor) {
+                self.waiting.notify_one();
+                self.gate.notified().await;
             }
             Ok(())
         }
@@ -1154,6 +1173,80 @@ mod tests {
 
         assert!(outcome.stopped.is_none(), "{:?}", outcome.stopped);
         assert_eq!(*handler.cursors.lock().unwrap(), [11, 31]);
+    }
+
+    /// A caller that drops the future of `run` while the Handler waits, as a `select!` does,
+    /// aborts the Run's task: the Handler is never called again, not even once its wait could
+    /// end, so the task cannot overlap a next Run on the same Consumer.
+    #[tokio::test(start_paused = true)]
+    async fn dropping_the_future_of_a_run_while_the_handler_waits_aborts_its_task() {
+        let (alice, bob) = (key(), key());
+        let reader = Streams::new(vec![
+            (&alice, vec![event(&alice, 11), event(&alice, 12)]),
+            (&bob, vec![event(&bob, 31)]),
+        ]);
+        let handler: &'static Recorder = Box::leak(Box::new(Recorder {
+            wait_at: Some(11),
+            ..Recorder::default()
+        }));
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let consumer = Watcher::stream(reader, key())
+            .handler(handler)
+            .build(shutdown_rx)
+            .unwrap();
+
+        tokio::select! {
+            outcome = consumer.run(vec![
+                (alice.clone(), EventCursor::new(10)),
+                (bob, EventCursor::new(30)),
+            ]) => panic!("the Run ended while its Handler waited: {outcome:?}"),
+            () = handler.waiting.notified() => {}
+        }
+        handler.gate.notify_one();
+        tokio::time::sleep(Duration::from_secs(3_600)).await;
+
+        assert_eq!(*handler.cursors.lock().unwrap(), [11]);
+        assert_eq!(reader.reads(), [(alice, 10)]);
+    }
+
+    /// A Homeserver that answers only after the caller gave up on the Run (a `timeout` that
+    /// dropped its future) gets no Event handed to the Handler, and no further Read.
+    #[tokio::test(start_paused = true)]
+    async fn a_read_answered_after_the_future_of_its_run_was_dropped_is_never_handled() {
+        let (alice, bob) = (key(), key());
+        let streams = Streams::new(vec![
+            (&alice, vec![event(&alice, 11)]),
+            (&bob, vec![event(&bob, 31)]),
+        ]);
+        let reader = SlowStreams {
+            streams,
+            read_time: Duration::from_secs(60),
+        };
+        let handler = recorder();
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let consumer = Watcher::stream(reader, key())
+            .handler(handler)
+            .build(shutdown_rx)
+            .unwrap();
+
+        let run = tokio::time::timeout(
+            Duration::from_secs(1),
+            consumer.run(vec![
+                (alice, EventCursor::new(10)),
+                (bob, EventCursor::new(30)),
+            ]),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_secs(3_600)).await;
+
+        assert!(
+            run.is_err(),
+            "the Read takes a minute, so the timeout fires"
+        );
+        assert!(handler.cursors.lock().unwrap().is_empty());
+        // `SlowStreams` records a Read once it has answered: Alice's never did, and Bob's
+        // was never asked for.
+        assert!(streams.reads().is_empty(), "{:?}", streams.reads());
     }
 
     /// Fails every Read of an Event stream, as a Homeserver that is down, counting the Reads

@@ -104,6 +104,14 @@ where
     /// one that advances past `cursor`, and a Batch with no Events must not move it. A Protocol
     /// violation fails the Run with [`WatcherError::Protocol`]. An idle Homeserver answers no Events, and the Cursor
     /// stays where it was. A Handler error fails the Run.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the returned future aborts the Run's task, as for [`StreamConsumer::run`]: the
+    /// Run returns no Checkpoint, so the next Run starts from the Cursor in the Indexer's
+    /// Cursor store.
+    ///
+    /// [`StreamConsumer::run`]: crate::StreamConsumer::run
     pub async fn run(&self, cursor: EventCursor) -> Result<FeedOutcome, WatcherError<Err>> {
         let run = Arc::new(FeedRun {
             config: self.config.clone(),

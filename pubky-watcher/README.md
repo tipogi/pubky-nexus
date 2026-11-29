@@ -343,7 +343,8 @@ Retry queue or backoff implements directly:
 - `FromEventLine` parses an Event line into your Event type.
 - `Run<E, Err>` is one pass over one Homeserver: Events are read from a Cursor and each is
   handed to the Handler. Each Run is waited for on its own task, logged as slow after a
-  threshold, and reported as failed if it panics. Its `handle_error` fails fast by default.
+  threshold, and reported as failed if it panics; its task is aborted if the future waiting
+  for it is dropped. Its `handle_error` fails fast by default.
 - `Cycle<E, Err>` is one round over the Homeservers you follow: one Turn each, one after the
   other, reported in `CycleStats` (Runs that completed, failed, panicked or reached their
   Budget, and Homeservers skipped). Its hooks decide which Homeservers it goes round
@@ -419,6 +420,12 @@ as it was first extracted:
   while a Read is in flight: the Read is dropped, and the user named with
   `StopReason::Shutdown` keeps the Cursor they were given. The new variant breaks no
   `match`, as `StopReason` is `#[non_exhaustive]`.
+- Dropping the future of a Run aborts the Run's task, which used to go on reading and
+  handing Events to the Handler. This holds for `FeedConsumer::run`, `StreamConsumer::run`,
+  `Run::run` and `run_on_own_task`. The Run's Checkpoints are lost: the next Run starts from
+  the Cursors in your Cursor store. The abort does not wait: a task being polled on another
+  worker thread runs on to its next await and ends there. A Handler call may now be
+  cancelled between two awaits. A Run that ends on its own is not affected.
 - `BuildError` is removed: `Cycle` has an associated `type Error`, returned by `build_run`,
   `homeservers` and `run`.
 - `HsErrorKind::from_sdk` and `HsErrorKind::from_reqwest` are no longer public, and

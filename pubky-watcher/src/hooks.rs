@@ -55,6 +55,12 @@ pub trait EventHandler<E, Err>: Send + Sync {
     /// [`FeedConsumer`](crate::FeedConsumer) as its Run's error, by a
     /// [`StreamConsumer`](crate::StreamConsumer) in
     /// [`StreamOutcome::failures`](crate::StreamOutcome::failures).
+    ///
+    /// A call may be cancelled between two awaits, when the caller drops the future of the
+    /// call's Run (see [`StreamConsumer::run`](crate::StreamConsumer::run)): the rest of
+    /// `handle` does not run, and the Event is handed to the Handler again by a later Run.
+    /// Write it so that an Event left half-handled that way is handled whole the next time.
+    /// The shutdown signal never cancels a call.
     async fn handle(&self, event: &E) -> Result<(), Err>;
 }
 
