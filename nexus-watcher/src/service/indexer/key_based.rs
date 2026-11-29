@@ -14,7 +14,7 @@ use opentelemetry::{global, KeyValue};
 use pubky::{EventCursor, PublicKey};
 use pubky_social_specs::PubkyId;
 use pubky_watcher::{
-    check_event_user_pubkey, check_stream_cursors, HsOp, ProtocolViolation, StreamEvent,
+    check_stream_cursors, check_stream_user_pubkey, HsOp, ProtocolViolation, StreamEvent,
     StreamReader,
 };
 use tokio::sync::watch::Receiver;
@@ -315,7 +315,7 @@ impl KeyBasedEventProcessor {
 
         if let Err(violation) = check_stream_cursors(user_pk, persisted_cursor, &stream_events) {
             let (cursor_floor, cursor) = match violation {
-                ProtocolViolation::CursorNotAdvanced { requested, got, .. } => (requested, got),
+                ProtocolViolation::CursorNotAdvanced { previous, got, .. } => (previous, got),
                 // Never reached: `check_stream_cursors` returns no other violation.
                 _ => (
                     persisted_cursor.id(),
@@ -350,7 +350,7 @@ impl KeyBasedEventProcessor {
             // Check the Event's User pubkey before [Event::from_stream_event],
             // because an Event of another User pubkey on an unsupported path would
             // return Ok(None) thus skipping but also advancing latest_cursor.
-            if check_event_user_pubkey(user_pk, &stream_event).is_err() {
+            if check_stream_user_pubkey(user_pk, &stream_event).is_err() {
                 return (
                     latest_cursor,
                     Err(EventProcessorError::UserIdMismatch {

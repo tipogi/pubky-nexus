@@ -77,9 +77,9 @@ Each call of a Consumer makes one Run. What a Run guarantees:
 - **An idle Homeserver is cheap.** It answers no Events, and the Checkpoint is the Cursor the
   Run started from.
 - **A hostile or broken Homeserver cannot move you backwards.** The Batch of an Events feed
-  must be a success, within the size cap, and carry a numeric Cursor that moves forward when
-  it has Events. The Batch of an Event stream must hold no more Events than asked for, only
-  those of the User pubkey asked for, with Cursors that only move forward. A Batch that breaks
+  must be a success, within the size cap, and carry a numeric Cursor that advances when it
+  has Events. The Batch of an Event stream must hold no more Events than asked for, only
+  those of the User pubkey asked for, with Cursors that advance. A Batch that breaks
   this is a Protocol violation: none of its Events reaches your Handler, and the Run reads
   nothing more from that Homeserver.
 - **Misconfiguration fails at build time:** an events limit of zero, or a path that does not
@@ -296,7 +296,7 @@ Retry queue or backoff implements directly:
 
 The rules a Consumer applies to a Homeserver's answer are public, as Protocol checks:
 `FeedBatch::closing_cursor` for an Events feed's Batch, and `check_stream_limit`,
-`check_stream_cursors` and `check_event_user_pubkey` for an Event stream's. Each returns the
+`check_stream_cursors` and `check_stream_user_pubkey` for an Event stream's. Each returns the
 `ProtocolViolation` it finds and does nothing else: it handles, logs, skips and stops nothing.
 A Consumer's reaction to a violation is fixed: a Feed consumer fails the Run, and a Stream
 consumer stops it. For another reaction, write your own `Run`: it calls the same checks and

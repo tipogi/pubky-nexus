@@ -142,10 +142,10 @@ impl CursorRejection {
                 Self::Stalled,
                 "batch carried events but no cursor line to advance the checkpoint".to_string(),
             ),
-            (ProtocolViolation::CursorNotAdvanced { requested, .. }, Some(raw_cursor)) => (
+            (ProtocolViolation::CursorNotAdvanced { previous, .. }, Some(raw_cursor)) => (
                 Self::Stalled,
                 format!(
-                    "batch carried events but cursor '{raw_cursor}' does not advance past the requested {requested}"
+                    "batch carried events but cursor '{raw_cursor}' does not advance past the requested {previous}"
                 ),
             ),
             (ProtocolViolation::CursorMovedWithoutEvents { requested, .. }, Some(raw_cursor)) => (

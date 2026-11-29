@@ -127,13 +127,14 @@ impl<'a> FeedBatch<'a> {
     /// after `requested`, the Cursor the Batch was read from. Call it before any Event of the
     /// Batch is handled, and store the Cursor it returns once they are.
     ///
-    /// The Batch's cursor line must be a number. With Events, it must move past `requested`;
+    /// The Batch's cursor line must be a number. With Events, it must advance past `requested`;
     /// without Events, it must be `requested` itself. A Batch with no Events and no cursor
     /// line, which is what an idle Homeserver sends, closes with `requested`.
     ///
-    /// Returns only `MissingCursor`, `MalformedCursor`, `CursorNotAdvanced` (with
-    /// `user_pubkey` `None`) or `CursorMovedWithoutEvents` of [`ProtocolViolation`]. It
-    /// only reports: what follows is the caller's.
+    /// Its error is always one of [`ProtocolViolation::MissingCursor`],
+    /// [`ProtocolViolation::MalformedCursor`], [`ProtocolViolation::CursorNotAdvanced`] (with
+    /// no User pubkey) and [`ProtocolViolation::CursorMovedWithoutEvents`]. It stops nothing:
+    /// the caller decides what follows.
     #[allow(
         clippy::result_large_err,
         reason = "`ProtocolViolation` is about 392 bytes, for the User pubkeys of its Event stream variants"
@@ -155,7 +156,7 @@ impl<'a> FeedBatch<'a> {
             (true, Some(got)) if got <= requested.id() => {
                 Err(ProtocolViolation::CursorNotAdvanced {
                     user_pubkey: None,
-                    requested: requested.id(),
+                    previous: requested.id(),
                     got,
                 })
             }
@@ -395,9 +396,9 @@ mod tests {
         assert_eq!(raw, format!("{}… (truncated)", &sent[..MAX_ERROR_BODY]));
     }
 
-    /// Events whose Cursor holds or goes back would have the next Read ask for them again.
+    /// Events whose Cursor does not advance would have the next Read ask for them again.
     #[test]
-    fn events_whose_cursor_does_not_move_past_the_requested_one_are_reported() {
+    fn events_whose_cursor_does_not_advance_past_the_requested_one_are_reported() {
         assert_eq!(
             closing_cursor(&["PUT pubky://a/pub/x", "cursor: 10"], 10),
             Err(not_advanced(None, 10, 10))

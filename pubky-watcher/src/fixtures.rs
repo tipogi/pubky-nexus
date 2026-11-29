@@ -1,5 +1,5 @@
 //! Test fixtures shared by the unit tests: random User pubkeys, the Stream events of one,
-//! and the Protocol violation of a Cursor that does not move forward.
+//! and the Protocol violation of a Cursor that does not advance.
 
 use pubky::{Keypair, PubkyResource, PublicKey};
 
@@ -16,16 +16,16 @@ pub(crate) fn event(user_pubkey: &PublicKey, cursor: u64) -> StreamEvent {
     StreamEvent::new(EventType::Put, &resource, cursor)
 }
 
-/// The `CursorNotAdvanced` a Protocol check reports for `got` after `requested`: with the
+/// The `CursorNotAdvanced` a Protocol check reports for `got` after `previous`: with the
 /// User pubkey of an Event stream, or `None` for an Events feed.
 pub(crate) fn not_advanced(
     user_pubkey: Option<&PublicKey>,
-    requested: u64,
+    previous: u64,
     got: u64,
 ) -> ProtocolViolation {
     ProtocolViolation::CursorNotAdvanced {
         user_pubkey: user_pubkey.cloned(),
-        requested,
+        previous,
         got,
     }
 }

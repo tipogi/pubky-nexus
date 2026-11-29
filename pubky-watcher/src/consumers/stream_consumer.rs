@@ -12,7 +12,7 @@ use super::{
 use crate::hooks::EventHandler;
 use crate::run::{Run, RunOutcome};
 use crate::{
-    check_event_user_pubkey, check_stream_cursors, check_stream_limit, HsError, HsErrorKind,
+    check_stream_cursors, check_stream_limit, check_stream_user_pubkey, HsError, HsErrorKind,
     ProtocolViolation, StreamEvent, StreamReader,
 };
 
@@ -204,8 +204,8 @@ where
     ///
     /// An Event stream's Batch is checked whole before any of its Events is handled, by the
     /// Protocol checks in this order: [`check_stream_limit`] (no more Events than asked for),
-    /// [`check_stream_cursors`] (Cursors that only move forward), then
-    /// [`check_event_user_pubkey`] on every Event (each its own User pubkey's). The first
+    /// [`check_stream_cursors`] (Cursors that advance), then
+    /// [`check_stream_user_pubkey`] on every Event (each its own User pubkey's). The first
     /// Protocol violation found ([`ProtocolViolation`]) is the one reported: none of the
     /// Batch's Events is handled, and the Run reads nothing more from that Homeserver.
     ///
@@ -341,7 +341,7 @@ where
         check_stream_limit(user_pubkey, config.events_limit, &events).map_err(stopped)?;
         check_stream_cursors(user_pubkey, cursor, &events).map_err(stopped)?;
         for event in &events {
-            check_event_user_pubkey(user_pubkey, event).map_err(stopped)?;
+            check_stream_user_pubkey(user_pubkey, event).map_err(stopped)?;
         }
 
         for event in &events {
@@ -662,7 +662,7 @@ mod tests {
 
         let expected = ProtocolViolation::CursorNotAdvanced {
             user_pubkey: Some(alice.clone()),
-            requested: 12,
+            previous: 12,
             got: 12,
         };
         assert!(
@@ -760,16 +760,16 @@ mod tests {
     }
 
     /// A Protocol violation stops the Run: a Batch with more Events than asked for, an Event
-    /// of another User pubkey, or a Cursor that does not move forward hands none of that
+    /// of another User pubkey, or a Cursor that does not advance hands none of that
     /// answer's Events to the Handler. The stop reason names the User pubkey whose Event
     /// stream broke the rules and is not also listed under `failures`, later users are not
     /// read, and the earlier users keep the Checkpoints they reached.
     #[tokio::test]
     async fn a_protocol_violation_stops_the_run_and_hands_none_of_its_events_to_the_handler() {
         let (alice, bob, carol, mallory) = (key(), key(), key(), key());
-        let not_advanced = |requested, got| ProtocolViolation::CursorNotAdvanced {
+        let not_advanced = |previous, got| ProtocolViolation::CursorNotAdvanced {
             user_pubkey: Some(bob.clone()),
-            requested,
+            previous,
             got,
         };
         for (events, expected) in [
@@ -783,9 +783,9 @@ mod tests {
             ),
             (
                 vec![event(&bob, 31), event(&mallory, 32)],
-                ProtocolViolation::ForeignEvent {
+                ProtocolViolation::UnexpectedUserPubkey {
                     user_pubkey: bob.clone(),
-                    event_user_pubkey: mallory.clone(),
+                    got: mallory.clone(),
                 },
             ),
             (vec![event(&bob, 30)], not_advanced(30, 30)),
@@ -837,7 +837,7 @@ mod tests {
     /// before whose Events they are, so an Event of another User pubkey followed by an
     /// out-of-order Cursor stops the Run on the Cursor. None of the Batch is handled.
     #[tokio::test]
-    async fn a_batch_with_a_foreign_event_and_an_out_of_order_cursor_stops_on_the_cursor() {
+    async fn an_unexpected_user_pubkey_and_an_out_of_order_cursor_stop_on_the_cursor() {
         let (bob, carol, mallory) = (key(), key(), key());
         let reader = Streams::new(vec![
             (&bob, vec![event(&mallory, 31), event(&bob, 30)]),
@@ -860,7 +860,7 @@ mod tests {
 
         let expected = ProtocolViolation::CursorNotAdvanced {
             user_pubkey: Some(bob.clone()),
-            requested: 31,
+            previous: 31,
             got: 30,
         };
         assert!(

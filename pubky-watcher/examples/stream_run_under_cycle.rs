@@ -4,10 +4,10 @@
 //!
 //! The Run applies the Protocol checks of an Event stream: [`check_stream_limit`] and
 //! [`check_stream_cursors`] on the whole Batch before it handles any Event, then
-//! [`check_event_user_pubkey`] on each Event before it hands it to the Handler. A Stream
+//! [`check_stream_user_pubkey`] on each Event before it hands it to the Handler. A Stream
 //! consumer stops the Run on a Protocol violation; this Run reacts in its own way:
 //!
-//! - **More Events than asked for, or a Cursor that does not move forward:** it handles none
+//! - **More Events than asked for, or a Cursor that does not advance:** it handles none
 //!   of the user's Batch, leaves their Cursor where it was, and goes on to the next user.
 //!   Today's [`WatcherClient`] cuts an Event stream at the limit, so with it
 //!   `check_stream_limit` finds no violation.
@@ -35,7 +35,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use pubky::{EventCursor, PublicKey};
 use pubky_watcher::{
-    check_event_user_pubkey, check_stream_cursors, check_stream_limit, Cycle, HsErrorKind, Run,
+    check_stream_cursors, check_stream_limit, check_stream_user_pubkey, Cycle, HsErrorKind, Run,
     RunOutcome, StreamEvent, StreamReader, WatcherClient, DEFAULT_STREAM_PATH,
 };
 use tokio::sync::{watch, Mutex};
@@ -126,7 +126,7 @@ impl Run<StreamEvent, BoxError> for PrintRun {
             for event in &events {
                 // Checked per Event, so that the Events before one of another User pubkey
                 // are handled and their Cursor kept.
-                if let Err(violation) = check_event_user_pubkey(&user_pubkey, event) {
+                if let Err(violation) = check_stream_user_pubkey(&user_pubkey, event) {
                     println!("{}: batch ended early: {violation}", user_pubkey.z32());
                     break;
                 }

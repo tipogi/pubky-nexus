@@ -101,7 +101,7 @@ where
     ///
     /// The Batch's Cursor is checked before any Event is handled, with the Protocol check
     /// [`FeedBatch::closing_cursor`]: it must be a number, a Batch with Events must close with
-    /// one that moves past `cursor`, and a Batch with no Events must not move it. A Protocol
+    /// one that advances past `cursor`, and a Batch with no Events must not move it. A Protocol
     /// violation fails the Run with [`WatcherError::Protocol`]. An idle Homeserver answers no Events, and the Cursor
     /// stays where it was. A Handler error fails the Run.
     pub async fn run(&self, cursor: EventCursor) -> Result<FeedOutcome, WatcherError<Err>> {
@@ -365,13 +365,13 @@ mod tests {
         }
     }
 
-    /// A Batch whose Cursor is missing, no number, does not move past the one read from, or
+    /// A Batch whose Cursor is missing, no number, does not advance past the one read from, or
     /// moves without Events fails the Run before any Event is handled.
     #[tokio::test]
     async fn a_batch_with_a_bad_cursor_fails_before_any_event() {
         let not_advanced = |got| ProtocolViolation::CursorNotAdvanced {
             user_pubkey: None,
-            requested: 10,
+            previous: 10,
             got,
         };
         for (lines, expected) in [
