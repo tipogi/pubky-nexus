@@ -2,8 +2,8 @@
 //!
 //! Implement [`EventHandler`] to give a Consumer ([`Watcher`](crate::Watcher)) its Handler.
 //! Implement [`FromEventLine`] when your own [`Run`](crate::Run) reads Event lines into your
-//! own Event type, and [`RetryableError`] with [`RetryQueue`] when it should hand a failed
-//! Event back for a Retry instead of failing the Run.
+//! own Event, and [`RetryableError`] with [`RetryQueue`] when it should hand a failed Event
+//! back for a Retry instead of failing the Run.
 
 /// How one Event line parsed.
 /// Returned by [`FromEventLine::from_event_line`].
@@ -27,7 +27,7 @@ pub enum EventLineOutcome<E> {
     },
 }
 
-/// Parses an Event line (`PUT <uri>` / `DEL <uri>`) into the Indexer's Event type. A line that
+/// Parses an Event line (`PUT <uri>` / `DEL <uri>`) into the Indexer's own Event. A line that
 /// cannot be parsed at all is an error; the Run logs it and moves on, since Event lines come
 /// from untrusted Homeservers.
 /// [`FeedEvent`](crate::FeedEvent) implements it.
@@ -48,6 +48,11 @@ pub trait FromEventLine: Sized {
 /// Run, so the Indexer starts the next one from the Checkpoint it last stored. On a Stream
 /// consumer it ends that User pubkey's Batch only, at the Checkpoint of the last Event
 /// handled.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not the Handler of `{E}` needed here",
+    note = "`Missing` means the builder was given no Handler: give it one with `.handler(..)` before `.build()`",
+    note = "any other type must implement `EventHandler<{E}, {Err}>`"
+)]
 #[async_trait::async_trait]
 pub trait EventHandler<E, Err>: Send + Sync {
     /// Handles `event`. An error is given back as

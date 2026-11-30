@@ -167,8 +167,10 @@ where
             .map_err(WatcherError::Handler)
     }
 
+    // Never called: `FeedConsumer::run` runs `read` on its own task, so that it can return
+    // the `FeedOutcome`. `FeedRun` is a `Run` only to hand each Event to the Handler in
+    // `Run::handle_event`'s span.
     async fn run_internal(self: Arc<Self>) -> Result<RunOutcome, WatcherError<Err>> {
-        self.read().await?;
         Ok(RunOutcome::Completed)
     }
 }
@@ -521,7 +523,7 @@ mod tests {
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
         let reader = Lines::new(&[]);
 
-        Watcher::feed(reader, hs_pubkey())
+        let _ = Watcher::feed(reader, hs_pubkey())
             .handler(leak(Recorder::default()))
             .events_limit(7)
             .shutdown(shutdown_rx.clone())

@@ -106,11 +106,38 @@ pub enum WatcherError<Err> {
 /// A builder whose Handler is not set yet.
 /// [`FeedConsumerBuilder::handler`] and [`StreamConsumerBuilder::handler`]
 /// replace it.
+///
+/// Calling `build` on a builder that still holds it does not compile:
+///
+/// ```compile_fail
+/// # use pubky_watcher::{Watcher, WatcherClient};
+/// # fn example(hs_pubkey: pubky::PublicKey) -> Result<(), Box<dyn std::error::Error>> {
+/// let consumer = Watcher::feed(WatcherClient::mainnet()?, hs_pubkey).build()?;
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug, Default)]
 pub struct Missing;
 
 /// How a Run of a [`FeedConsumer`] ended.
+///
+/// Bind it and store its Checkpoint, as the example on [`Watcher`] does. An Outcome left
+/// unused is a warning, as its Checkpoint is lost with it. With the warning denied, this does
+/// not compile:
+///
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// # use pubky_watcher::{FeedConsumer, WatcherError};
+/// # async fn example(
+/// #     consumer: FeedConsumer<String>,
+/// #     cursor: pubky::EventCursor,
+/// # ) -> Result<(), WatcherError<String>> {
+/// consumer.run(cursor).await?;
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use = "the Outcome holds the Checkpoint to store: the next Run starts from it"]
 pub struct FeedOutcome {
     /// The Checkpoint: the Cursor the Run returns, with every Event before it handled. It is
     /// the one an Indexer may store.

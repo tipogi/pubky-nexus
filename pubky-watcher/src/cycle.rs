@@ -121,7 +121,7 @@ pub fn turn_status_from_run<Err>(result: Result<(), RunError<Err>>) -> TurnStatu
 /// A Cycle: one round over the Homeservers an Indexer follows, one Turn each, one after the
 /// other, so that Runs never overlap.
 ///
-/// Generic over the Runs' Event type `E` and error type `Err`. Which Homeservers get a Turn,
+/// Generic over the Runs' Event `E` and error type `Err`. Which Homeservers get a Turn,
 /// in what order, how many Runs a Cycle makes and which Homeservers are skipped are hooks:
 /// [`Self::homeservers`], [`Self::run_limit`] and [`Self::should_skip`].
 ///

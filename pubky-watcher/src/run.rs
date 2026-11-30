@@ -3,7 +3,7 @@
 //! [`dispatch_retryable_error`].
 //!
 //! Implement it when the Consumers ([`Watcher`](crate::Watcher)) are not enough: your own
-//! Cursor store, your own Event type, Retry, or many Homeservers under a
+//! Cursor store, your own Event, Retry, or many Homeservers under a
 //! [`Cycle`](crate::Cycle).
 
 use std::fmt::{Debug, Display};
@@ -100,8 +100,8 @@ where
 /// implementation watches.
 ///
 /// An implementation is one Run: a Consumer makes one per call, and a
-/// [`Cycle`](crate::Cycle) builds one per Turn and uses it once. Generic over the Indexer's
-/// Event type `E` and error type `Err`.
+/// [`Cycle`](crate::Cycle) builds one per Turn and uses it once. Generic over its Event `E`
+/// and error type `Err`.
 #[async_trait::async_trait]
 pub trait Run<E, Err>: Send + Sync + 'static
 where

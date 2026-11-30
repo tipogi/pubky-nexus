@@ -202,8 +202,26 @@ impl<Err> Config<Err> {
 /// wrong with a user, with the Homeserver or in the Handler, so the Checkpoints are not lost:
 /// what went wrong is in [`Self::failures`] and [`Self::stopped`]. Only a Run that fails
 /// loses them, as [`StreamConsumer::run`] says under "Errors". `Err` is the Handler's error.
+///
+/// Bind it and store its Checkpoints, as the example on
+/// [`Watcher::stream`](super::Watcher::stream) does. An Outcome left unused is a warning, as
+/// its Checkpoints are lost with it. With the warning denied, this does not compile:
+///
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// # use pubky::{EventCursor, PublicKey};
+/// # use pubky_watcher::{StreamConsumer, WatcherError};
+/// # async fn example(
+/// #     consumer: StreamConsumer<String>,
+/// #     users: Vec<(PublicKey, EventCursor)>,
+/// # ) -> Result<(), WatcherError<String>> {
+/// consumer.run(users).await?;
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug)]
 #[non_exhaustive]
+#[must_use = "the Outcome holds one Checkpoint per User pubkey to store: the next Run starts from them"]
 pub struct StreamOutcome<Err> {
     /// One Checkpoint per User pubkey the Run was given, in the order given: the Cursor with
     /// every Event of that User pubkey before it handled. They are the ones an Indexer may
@@ -1039,7 +1057,7 @@ mod tests {
                 builder = builder.path(path);
             }
 
-            builder
+            let _ = builder
                 .shutdown(shutdown_rx)
                 .build()
                 .unwrap()
@@ -1682,7 +1700,7 @@ mod tests {
     #[tracing_test::traced_test]
     async fn a_long_panic_message_is_logged_cut_on_a_char_boundary() {
         // "€" is 3 bytes: 85 of them fit in 256 bytes, and the 86th would be cut through.
-        run_panicking_before_its_future(|| Box::new("€".repeat(100))).await;
+        let _ = run_panicking_before_its_future(|| Box::new("€".repeat(100))).await;
 
         logs_assert(|lines| {
             an_error_line_contains(lines, &"€".repeat(85))?;
@@ -1697,7 +1715,7 @@ mod tests {
     #[tokio::test]
     #[tracing_test::traced_test]
     async fn a_panic_with_no_text_is_logged_with_a_fixed_message() {
-        run_panicking_before_its_future(|| Box::new(7_u8)).await;
+        let _ = run_panicking_before_its_future(|| Box::new(7_u8)).await;
 
         logs_assert(|lines| an_error_line_contains(lines, "the panic carries no message"));
     }

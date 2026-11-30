@@ -24,7 +24,7 @@
 //!   reports the [`ProtocolViolation`] in a Homeserver's answer, and the caller chooses what
 //!   follows.
 //! - **[`Run`].** One pass over one Homeserver, for an Indexer that writes its own: its own
-//!   Cursor store, its own Event type ([`FromEventLine`]), a Budget.
+//!   Cursor store, its own Event ([`FromEventLine`]), a Budget.
 //! - **[`Cycle`].** One round over the Homeservers an Indexer follows, one Turn each, reported
 //!   in [`CycleStats`].
 //! - **The Retry hooks.** Opt-in, through [`RetryableError`], [`RetryQueue`] and
