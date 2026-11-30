@@ -188,7 +188,18 @@ impl EventHandler for DefaultEventHandler {
                 .await
             }
             EventType::Del => {
-                handle_del_event(event, self.files_path.as_path(), self.ingestor.clone()).await
+                match handle_del_event(event, self.files_path.as_path(), self.ingestor.clone())
+                    .await
+                {
+                    // Any version DEL removes the logical v1 post. A DEL of a post already gone
+                    // (another version's DEL, or a retry after the graph delete) or never
+                    // indexed has nothing to retract or delete: acknowledged, and, as for a
+                    // pubky.app post, its line is not stored.
+                    Err(EventProcessorError::SkipIndexing) if is_social_post(&event.target) => {
+                        return Ok(())
+                    }
+                    result => result,
+                }
             }
         }?;
 
@@ -329,10 +340,20 @@ pub async fn remove_if_taken_down(
     }
     let target = resolve_reference(uri).target;
     // Boxed: the delete handlers' futures would otherwise nest inside every PUT's.
-    match Box::pin(Moderation::remove_taken_down(target, files_path, ingestor)).await {
+    match Box::pin(Moderation::remove_taken_down(
+        target, uri, files_path, ingestor,
+    ))
+    .await
+    {
         Ok(()) | Err(EventProcessorError::SkipIndexing) => Ok(true),
         Err(e) => Err(e),
     }
+}
+
+/// Whether `target` is a `social/v1` post version file.
+fn is_social_post(target: &target::EventTarget) -> bool {
+    matches!(target, target::EventTarget::Social(_))
+        && matches!(translate_del(target), Ok(TranslatedDel::Post(_)))
 }
 
 /// Handles a DEL event: translate, dispatch to the matching handler. A file DEL of either epoch
@@ -349,7 +370,7 @@ pub async fn handle_del_event(
             user_id,
             followee_id,
         } => handlers::follow::del(user_id, followee_id).await,
-        TranslatedDel::Tag(key) => handlers::tag::del(key).await,
+        TranslatedDel::Tag(key) => handlers::tag::del_at(key, &event.uri).await,
         TranslatedDel::Bookmark(key) => handlers::bookmark::del(key).await,
         TranslatedDel::File(key) => handlers::file::del(key, files_path).await,
     }

@@ -3137,6 +3137,7 @@ dependencies = [
  "base32",
  "chrono",
  "deadpool-redis",
+ "futures",
  "http",
  "nexus-common",
  "opentelemetry",

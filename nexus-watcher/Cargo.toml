@@ -27,6 +27,7 @@ url = { workspace = true }
 [dev-dependencies]
 anyhow = { workspace = true }
 base32 = "0.5"
+futures = { workspace = true }
 http = "1"
 nexus-common = { path = "../nexus-common", features = ["test-utils"] }
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
