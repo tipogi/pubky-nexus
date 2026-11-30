@@ -681,7 +681,7 @@ mod tests {
     use pubky::{EventCursor, PublicKey};
     use tokio::sync::{watch, Notify};
 
-    use crate::fixtures::{event, key, leak, not_advanced};
+    use crate::fixtures::{an_error_line_contains, event, key, leak, not_advanced};
     use crate::{
         ConfigError, EventHandler, FeedConsumer, HsError, HsErrorKind, HsOp, ProtocolViolation,
         StopReason, StreamConsumer, StreamEvent, StreamOutcome, StreamReader, Watcher,
@@ -1666,15 +1666,6 @@ mod tests {
         (alice, users, reader, outcome)
     }
 
-    /// Whether one `ERROR` line of the captured logs contains `text`.
-    fn an_error_line_contains(lines: &[&str], text: &str) -> Result<(), String> {
-        lines
-            .iter()
-            .any(|line| line.contains(" ERROR ") && line.contains(text))
-            .then_some(())
-            .ok_or(format!("no error line contains {text:?}"))
-    }
-
     /// A Handler that panics before it returns its future stops the Run as one that panics
     /// while its future is polled: the Run returns `Ok`, `stopped` names that user with
     /// `Panicked`, every user keeps their Checkpoint, and the panic's message is logged.
@@ -1738,9 +1729,10 @@ mod tests {
     }
 
     /// A panic outside the Handler still fails the Run with `WatcherError::Panicked`: it is
-    /// not taken for a Stop reason.
+    /// not taken for a Stop reason. It is logged at `error` as a task that could not be joined.
     #[tokio::test]
-    async fn a_panic_outside_the_handler_fails_the_run() {
+    #[tracing_test::traced_test]
+    async fn a_panic_outside_the_handler_fails_the_run_and_is_logged_at_error() {
         let handler = recorder();
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
 
@@ -1754,6 +1746,7 @@ mod tests {
 
         assert!(matches!(result, Err(WatcherError::Panicked)), "{result:?}");
         assert!(handler.cursors.lock().unwrap().is_empty());
+        logs_assert(|lines| an_error_line_contains(lines, "Run's task could not be joined"));
     }
 
     /// A Handler error ends that user's Batch only: the Run lists the user with the Handler's

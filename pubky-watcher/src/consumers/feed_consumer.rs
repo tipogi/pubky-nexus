@@ -479,9 +479,11 @@ mod tests {
         assert!(reader.reads.lock().unwrap().is_empty());
     }
 
-    /// A failed Read or a failed Handler fails the Run.
+    /// A failed Read or a failed Handler fails the Run, and each failed Run is logged at
+    /// `error`.
     #[tokio::test]
-    async fn a_failed_read_or_handler_fails_the_run() {
+    #[tracing_test::traced_test]
+    async fn a_failed_read_or_handler_fails_the_run_and_is_logged_at_error() {
         let error = run(Down, leak(Recorder::default()), 10).await.unwrap_err();
         assert!(
             matches!(&error, WatcherError::Homeserver(e) if e.op == HsOp::ReadFeed),
@@ -499,6 +501,15 @@ mod tests {
             "{error:?}"
         );
         assert_eq!(error.to_string(), "handler failed on event 1");
+        logs_assert(|lines| {
+            let failed_runs = lines
+                .iter()
+                .filter(|line| line.contains(" ERROR ") && line.contains("Run failed"));
+            match failed_runs.count() {
+                2 => Ok(()),
+                n => Err(format!("expected 2 \"Run failed\" error lines, got {n}")),
+            }
+        });
     }
 
     /// A Handler panic fails a Feed consumer's Run with `WatcherError::Panicked`, so it

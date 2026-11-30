@@ -306,7 +306,7 @@ where
 {
     let homeserver = hs_pubkey.map(tracing::field::display);
     let span = tracing::info_span!(
-        "event_processor.run",
+        "watcher.run",
         service = %instance_name,
         homeserver,
     );
@@ -323,7 +323,7 @@ where
                 service = %instance_name,
                 homeserver,
                 running_for_secs = started.elapsed().as_secs(),
-                "Event processor run is slow; waiting for it to finish"
+                "Run is slow; waiting for it to end"
             ),
         }
     };
@@ -341,7 +341,7 @@ where
                 service = %instance_name,
                 homeserver,
                 error = ?je,
-                "Event processor JoinError"
+                "Run's task could not be joined"
             )
         })
         .map_err(|_| Panicked)?;
@@ -351,7 +351,7 @@ where
             service = %instance_name,
             homeserver,
             error = ?e,
-            "Event processor failed"
+            "Run failed"
         );
     }
     Ok(result)
@@ -419,7 +419,9 @@ mod tests {
         logs_assert(|lines| {
             let warned: Vec<_> = lines
                 .iter()
-                .filter(|line| line.contains(" WARN ") && line.contains("run is slow"))
+                .filter(|line| {
+                    line.contains(" WARN ") && line.contains("Run is slow; waiting for it to end")
+                })
                 .collect();
             for (line, secs) in warned.iter().zip([60, 120, 180, 240]) {
                 if !line.contains(&format!("running_for_secs={secs}")) {
@@ -430,6 +432,33 @@ mod tests {
                 4 => Ok(()),
                 n => Err(format!("expected 4 slow-run warnings, got {n}")),
             }
+        });
+    }
+
+    /// What a Run logs on its task is in the Run's span, `watcher.run`, which carries the
+    /// Run's label and its Homeserver.
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn a_run_logs_in_the_span_watcher_run() {
+        let result = run_on_own_task::<Infallible>(
+            "LoggingRun",
+            Some("homeserver"),
+            Duration::from_secs(60),
+            async {
+                tracing::info!("logged by the run");
+                Ok(RunOutcome::Completed)
+            },
+        )
+        .await;
+
+        assert!(result.is_ok());
+        let span = "watcher.run{service=LoggingRun homeserver=homeserver}";
+        logs_assert(|lines| {
+            lines
+                .iter()
+                .any(|line| line.contains(span) && line.contains("logged by the run"))
+                .then_some(())
+                .ok_or(format!("no line logged by the run is in the span {span}"))
         });
     }
 }

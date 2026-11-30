@@ -437,9 +437,9 @@ as it was first extracted:
 - `StreamOutcome` is `#[non_exhaustive]`: code outside the crate reads its fields, and can no
   longer build it with a struct literal or take it apart without `..`.
 - A Stream consumer logs a user's failed Batch, and a Homeserver failure or Protocol violation
-  that stops its Run, at `warn`, no longer at `error` as "Event processor failed": that line
-  is logged only for a Run that returns `Err`, and a Stream consumer's Run now returns `Ok`
-  for them. A Feed consumer's failed Run is still logged at `error`.
+  that stops its Run, at `warn`, no longer at `error` as "Run failed": that line is logged
+  only for a Run that returns `Err`, and a Stream consumer's Run now returns `Ok` for them. A
+  Feed consumer's failed Run is still logged at `error`.
 - A Handler panic no longer fails a Stream consumer's Run. `StreamConsumer::run` returns `Ok`
   with every Checkpoint where it failed with `WatcherError::Panicked`, and `stopped` names the
   user with the new `StopReason::Panicked`; that user stays at the last Event handled, and the
