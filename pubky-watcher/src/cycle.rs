@@ -1,8 +1,12 @@
 //! The [`Cycle`]: one round over the Homeservers an Indexer follows.
 //!
-//! Use a [`Cycle`] when one Indexer follows many Homeservers: each Cycle lists them and gives
-//! each its Turn, one after the other. A Homeserver in backoff is skipped; for any other, the
-//! Cycle builds its [`Run`] and runs it. How each Turn ended is reported in [`CycleStats`].
+//! Use a [`Cycle`] when one Indexer follows many Homeservers with its own [`Run`]: each Cycle
+//! lists them and gives each its Turn, one after the other. A Homeserver in backoff is
+//! skipped; for any other, the Cycle builds its [`Run`] and runs it. How each Turn ended is
+//! reported in [`CycleStats`].
+//!
+//! A Consumer ([`Watcher`](crate::Watcher)) does not run under a Cycle: an Indexer that
+//! follows many Homeservers with Consumers calls one per Homeserver, in its own loop.
 
 use std::fmt::{Debug, Display};
 use std::sync::Arc;
@@ -11,7 +15,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::watch::Receiver;
 use tracing::{debug, error, info};
 
-use super::run::{Run, RunError};
+use crate::run::{Run, RunError};
 
 /// How one Homeserver's Turn in a Cycle ended: how its Run went, or why it had none.
 /// Recorded in [`Turn::status`].
@@ -187,7 +191,7 @@ where
     /// # Cancel safety
     ///
     /// Dropping the returned future aborts the task of the Turn's Run in progress, and its
-    /// Checkpoints are lost: see [`run_on_own_task`](crate::run_on_own_task#cancel-safety).
+    /// Checkpoints are lost: see [`run_on_own_task`](crate::run::run_on_own_task#cancel-safety).
     /// Neither [`Self::record_turn`] for that Turn nor [`Self::after_cycle`] is called, so a
     /// backoff they keep is not updated. To end a Cycle and have both called, use
     /// [`Self::shutdown_rx`].

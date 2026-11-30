@@ -16,7 +16,10 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use pubky::{EventCursor, PublicKey};
-use pubky_watcher::{Cycle, FeedBatch, FeedEvent, FeedReader, Run, RunOutcome, WatcherClient};
+use pubky_watcher::cycle::Cycle;
+use pubky_watcher::protocol::FeedBatch;
+use pubky_watcher::run::{Run, RunOutcome};
+use pubky_watcher::{FeedEvent, FeedReader, WatcherClient};
 use tokio::sync::{watch, Mutex};
 
 /// This example's error: any error, boxed. An Indexer would use its own type.

@@ -16,14 +16,11 @@ use tracing::{debug, error, info, warn};
 use super::{
     run_consumer, validate_limit, ConfigError, Missing, WatcherError, DEFAULT_EVENTS_LIMIT,
 };
-use crate::hooks::EventHandler;
+use crate::protocol::{check_stream_cursors, check_stream_limit, check_stream_user_pubkey};
 use crate::run::{Run, RunOutcome};
 #[cfg(doc)]
 use crate::HsErrorKind;
-use crate::{
-    check_stream_cursors, check_stream_limit, check_stream_user_pubkey, HsError, ProtocolViolation,
-    StreamEvent, StreamReader,
-};
+use crate::{EventHandler, HsError, ProtocolViolation, StreamEvent, StreamReader};
 
 /// The path an Event stream is read under when the builder sets none: everything its User
 /// pubkey publishes.
@@ -400,7 +397,7 @@ where
     /// # Cancel safety
     ///
     /// Dropping the returned future aborts the Run's task, and its Checkpoints are lost: see
-    /// [`run_on_own_task`](crate::run_on_own_task#cancel-safety). To end a Run and keep its
+    /// [`run_on_own_task`](crate::run::run_on_own_task#cancel-safety). To end a Run and keep its
     /// Checkpoints, use the shutdown signal ([`StreamConsumerBuilder::shutdown`]).
     pub async fn run(
         &self,

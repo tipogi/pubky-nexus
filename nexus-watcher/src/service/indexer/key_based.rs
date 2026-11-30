@@ -13,10 +13,8 @@ use opentelemetry::metrics::Counter;
 use opentelemetry::{global, KeyValue};
 use pubky::{EventCursor, PublicKey};
 use pubky_social_specs::PubkyId;
-use pubky_watcher::{
-    check_stream_cursors, check_stream_user_pubkey, HsOp, ProtocolViolation, StreamEvent,
-    StreamReader,
-};
+use pubky_watcher::protocol::{check_stream_cursors, check_stream_user_pubkey};
+use pubky_watcher::{HsOp, ProtocolViolation, StreamEvent, StreamReader};
 use tokio::sync::watch::Receiver;
 use tracing::{debug, error, info, warn};
 

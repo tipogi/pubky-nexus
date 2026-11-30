@@ -1,9 +1,16 @@
-//! The Protocol checks of an Event stream (`/events-stream`), and the [`ProtocolViolation`]
-//! every Protocol check reports. The Events feed's is [`FeedBatch::closing_cursor`].
+//! The Protocol checks: the rules of an Events feed (`/events/`) and an Event stream
+//! (`/events-stream`), which the Consumers apply to a Homeserver's answer.
 //!
-//! Use them when you read an Event stream yourself, through
-//! [`StreamReader`](crate::StreamReader) in your own [`Run`](crate::Run). A Stream consumer
-//! ([`Watcher::stream`](crate::Watcher::stream)) calls them for you.
+//! Use them when you read a Homeserver yourself, in your own [`Run`](crate::run::Run). A
+//! Consumer ([`Watcher`](crate::Watcher)) calls them for you. Each reports the
+//! [`ProtocolViolation`] in the answer, and stops nothing: the caller decides what follows.
+//!
+//! - **An Events feed**, read through [`FeedReader`](crate::FeedReader): a `text/plain` body
+//!   with one Event line per Event (`PUT <uri>` / `DEL <uri>`), closed by a
+//!   `cursor: <value>` line. [`FeedBatch::split`] splits it into its Event lines and its
+//!   Cursor, and [`FeedBatch::closing_cursor`] is its Protocol check.
+//! - **An Event stream**, read through [`StreamReader`](crate::StreamReader):
+//!   [`check_stream_limit`], [`check_stream_cursors`] and [`check_stream_user_pubkey`].
 
 #![allow(
     clippy::result_large_err,
@@ -11,108 +18,99 @@
 )]
 
 use pubky::{EventCursor, PublicKey};
-use thiserror::Error;
 
-use crate::StreamEvent;
-#[cfg(doc)]
-use crate::{FeedBatch, StopReason, WatcherError};
+use crate::client::{format_error_body, MAX_ERROR_BODY};
+use crate::{ProtocolViolation, StreamEvent};
 
-/// A Protocol violation: an answer from a Homeserver that breaks the rules of its Events
-/// feed or Event stream, as a Protocol check finds it. The Protocol checks are
-/// [`FeedBatch::closing_cursor`], [`check_stream_limit`], [`check_stream_cursors`] and
-/// [`check_stream_user_pubkey`]; each stops nothing: the caller decides what follows.
+/// Prefix of the line closing an Events feed's Batch with the Cursor to resume from.
+/// [`FeedBatch::split`] reads it.
+pub const CURSOR_PREFIX: &str = "cursor: ";
+
+/// The Batch one read of an Events feed returns, split into its Event lines and the Cursor
+/// closing it.
 ///
-/// The Consumers handle none of the answer's Events and stop: see [`WatcherError::Protocol`]
-/// and [`StopReason::Protocol`].
-///
-/// A `ProtocolViolation` is about 392 bytes, for the User pubkeys it carries. Clippy's
-/// `result_large_err` warns on a function that returns a `Result` whose error is over 128
-/// bytes, so a function of your own that returns it, such as one that runs several Protocol
-/// checks in a row, needs `#[allow(clippy::result_large_err)]`.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-#[non_exhaustive]
-pub enum ProtocolViolation {
-    /// An Events feed's Batch had Events but no `cursor:` line.
-    /// Found by [`FeedBatch::closing_cursor`].
-    #[error("the events feed sent events without a cursor line")]
-    MissingCursor,
-    /// The Cursor closing an Events feed's Batch is not a number.
-    /// Found by [`FeedBatch::closing_cursor`].
-    #[error("the events feed sent a cursor that is no number: {raw:?}")]
-    MalformedCursor {
-        /// The Cursor as the Homeserver sent it, cut to its first 4 KiB.
-        /// Without its [`CURSOR_PREFIX`](crate::CURSOR_PREFIX).
-        raw: String,
-    },
-    /// Events came with a Cursor that does not advance: it holds or goes back from the one it
-    /// had to advance past, the one the Batch was read from or, on an Event stream, the
-    /// previous Event's.
-    /// Found by [`FeedBatch::closing_cursor`] and [`check_stream_cursors`].
-    #[error("{}", cursor_not_advanced(.user_pubkey.as_ref(), *.previous, *.got))]
-    CursorNotAdvanced {
-        /// The User pubkey whose Event stream it was, from [`check_stream_cursors`]; `None`
-        /// from [`FeedBatch::closing_cursor`].
-        user_pubkey: Option<PublicKey>,
-        /// The Cursor `got` had to advance past: the one the Batch was read from, or on an
-        /// Event stream, the previous Event's after the first Event.
-        previous: EventCursor,
-        /// The Cursor the Homeserver sent.
-        /// The Batch's Cursor on an Events feed, the Event's on an Event stream.
-        got: EventCursor,
-    },
-    /// An Events feed's Batch had no Events but moved the Cursor, which would skip whatever
-    /// lies between.
-    /// Found by [`FeedBatch::closing_cursor`].
-    #[error("the events feed sent no events but moved the cursor from {requested} to {got}")]
-    CursorMovedWithoutEvents {
-        /// The Cursor the Batch was read from.
-        requested: EventCursor,
-        /// The Cursor the Homeserver sent.
-        /// The Batch's cursor line ([`FeedBatch::cursor`]).
-        got: EventCursor,
-    },
-    /// An Event stream's Batch held more Events than were asked for.
-    /// Found by [`check_stream_limit`].
-    #[error(
-        "the event stream of {} sent {got} events, more than the {limit} requested",
-        .user_pubkey.z32()
-    )]
-    TooManyEvents {
-        /// The User pubkey whose Event stream it was.
-        user_pubkey: PublicKey,
-        /// The Events the Batch held.
-        got: usize,
-        /// The Events asked for: the `limit` given to [`check_stream_limit`].
-        limit: u16,
-    },
-    /// A User pubkey's Event stream held an Event of another User pubkey.
-    /// Found by [`check_stream_user_pubkey`].
-    #[error(
-        "the event stream of {} sent an event of {}",
-        .user_pubkey.z32(),
-        .got.z32()
-    )]
-    UnexpectedUserPubkey {
-        /// The User pubkey whose Event stream was read.
-        user_pubkey: PublicKey,
-        /// The User pubkey the Event carries ([`StreamEvent::user_pubkey`]).
-        got: PublicKey,
-    },
+/// The Homeserver sends the cursor line last, but that is positional convention
+/// rather than something we can rely on from an untrusted peer: the split is
+/// order-independent, and if a Batch carries several cursor lines the last one
+/// wins, being the position the Homeserver ends the Batch at.
+/// Built by [`FeedBatch::split`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeedBatch<'a> {
+    /// The Event lines, in the order the Homeserver sent them, for
+    /// [`FromEventLine::from_event_line`](crate::run::FromEventLine::from_event_line).
+    pub event_lines: Vec<&'a str>,
+    /// Raw, still unparsed value of the Batch's cursor line, if it carried one.
+    /// It is what follows [`CURSOR_PREFIX`].
+    pub cursor: Option<&'a str>,
 }
 
-fn cursor_not_advanced(
-    user_pubkey: Option<&PublicKey>,
-    previous: EventCursor,
-    got: EventCursor,
-) -> String {
-    match user_pubkey {
-        None => format!(
-            "the events feed sent events with cursor {got}, which does not advance past {previous}"
-        ),
-        Some(user_pubkey) => format!(
-            "the event stream of {} sent cursor {got}, which does not advance past {previous}",
-            user_pubkey.z32()
-        ),
+impl<'a> FeedBatch<'a> {
+    /// Splits the lines of an Events feed's response.
+    /// A line starting with [`CURSOR_PREFIX`] is a cursor line; any other is an Event line.
+    pub fn split(lines: &'a [String]) -> Self {
+        let mut event_lines = Vec::with_capacity(lines.len());
+        let mut cursor = None;
+
+        for line in lines {
+            match line.strip_prefix(CURSOR_PREFIX) {
+                Some(value) => cursor = Some(value),
+                None => event_lines.push(line.as_str()),
+            }
+        }
+
+        Self {
+            event_lines,
+            cursor,
+        }
+    }
+
+    /// Whether the Batch carried anything other than its cursor line: whether
+    /// [`Self::event_lines`] is non-empty.
+    ///
+    /// Deliberately counts *every* non-cursor line, including ones that later
+    /// parse as skipped or unrecognized: those still legitimately advance the
+    /// Cursor, so narrowing this to "lines that reached a Handler" would let a
+    /// non-advancing Cursor through and re-open the replay loop.
+    pub fn has_events(&self) -> bool {
+        !self.event_lines.is_empty()
+    }
+
+    /// The Protocol check of an Events feed's Batch: the Cursor that closes this Batch, read
+    /// after `requested`, the Cursor the Batch was read from. Call it before any Event of the
+    /// Batch is handled, and store the Cursor it returns once they are.
+    ///
+    /// The Batch's cursor line must be a number. With Events, it must advance past `requested`;
+    /// without Events, it must be `requested` itself. A Batch with no Events and no cursor
+    /// line, which is what an idle Homeserver sends, closes with `requested`.
+    ///
+    /// Its error is always one of [`ProtocolViolation::MissingCursor`],
+    /// [`ProtocolViolation::MalformedCursor`], [`ProtocolViolation::CursorNotAdvanced`] (with
+    /// no User pubkey) and [`ProtocolViolation::CursorMovedWithoutEvents`]. It stops nothing:
+    /// the caller decides what follows.
+    pub fn closing_cursor(&self, requested: EventCursor) -> Result<EventCursor, ProtocolViolation> {
+        let got = self
+            .cursor
+            .map(|raw| {
+                raw.parse::<EventCursor>()
+                    .map_err(|_| ProtocolViolation::MalformedCursor {
+                        raw: format_error_body(raw.as_bytes(), MAX_ERROR_BODY),
+                    })
+            })
+            .transpose()?;
+
+        match (self.has_events(), got) {
+            (false, None) => Ok(requested),
+            (true, None) => Err(ProtocolViolation::MissingCursor),
+            (true, Some(got)) if got <= requested => Err(ProtocolViolation::CursorNotAdvanced {
+                user_pubkey: None,
+                previous: requested,
+                got,
+            }),
+            (false, Some(got)) if got != requested => {
+                Err(ProtocolViolation::CursorMovedWithoutEvents { requested, got })
+            }
+            (_, Some(got)) => Ok(got),
+        }
     }
 }
 
@@ -196,36 +194,190 @@ pub fn check_stream_limit(
 mod tests {
     use pubky::EventCursor;
 
-    use super::{check_stream_cursors, check_stream_limit, check_stream_user_pubkey};
+    use super::{check_stream_cursors, check_stream_limit, check_stream_user_pubkey, FeedBatch};
+    use crate::client::MAX_ERROR_BODY;
     use crate::fixtures::{event, key, not_advanced};
     use crate::ProtocolViolation;
 
-    // --- ProtocolViolation ---
+    fn lines(raw: &[&str]) -> Vec<String> {
+        raw.iter().map(|l| l.to_string()).collect()
+    }
 
-    /// The message of a Protocol violation prints each Cursor as a plain number.
+    // --- FeedBatch::split ---
+
+    /// The usual shape: Event lines followed by the Cursor that closes the Batch.
     #[test]
-    fn messages_print_cursors_as_plain_numbers() {
-        let alice = key();
+    fn splits_events_from_the_trailing_cursor() {
+        let lines = lines(&["PUT pubky://a/pub/x", "DEL pubky://b/pub/y", "cursor: 42"]);
+        let batch = FeedBatch::split(&lines);
 
         assert_eq!(
-            not_advanced(None, 10, 3).to_string(),
-            "the events feed sent events with cursor 3, which does not advance past 10"
+            batch.event_lines,
+            vec!["PUT pubky://a/pub/x", "DEL pubky://b/pub/y"]
+        );
+        assert_eq!(batch.cursor, Some("42"));
+        assert!(batch.has_events());
+    }
+
+    /// An idle Homeserver: a Cursor and nothing else, which must not read as "had events".
+    #[test]
+    fn cursor_only_batch_has_no_events() {
+        let lines = lines(&["cursor: 42"]);
+        let batch = FeedBatch::split(&lines);
+
+        assert!(batch.event_lines.is_empty());
+        assert_eq!(batch.cursor, Some("42"));
+        assert!(!batch.has_events());
+    }
+
+    /// The Cursor is found wherever it sits, not only in last position.
+    #[test]
+    fn cursor_is_found_out_of_position() {
+        let lines = lines(&["cursor: 42", "PUT pubky://a/pub/x"]);
+        let batch = FeedBatch::split(&lines);
+
+        assert_eq!(batch.event_lines, vec!["PUT pubky://a/pub/x"]);
+        assert_eq!(batch.cursor, Some("42"));
+    }
+
+    /// Several cursor lines: the last one wins, being where the Batch ends.
+    #[test]
+    fn last_cursor_line_wins() {
+        let lines = lines(&["cursor: 41", "PUT pubky://a/pub/x", "cursor: 42"]);
+        let batch = FeedBatch::split(&lines);
+
+        assert_eq!(batch.event_lines, vec!["PUT pubky://a/pub/x"]);
+        assert_eq!(batch.cursor, Some("42"));
+    }
+
+    /// A Batch with no cursor line at all, which the caller rejects as stalled
+    /// when it carries Event lines: there is nothing to move the Checkpoint with.
+    #[test]
+    fn batch_without_cursor_line() {
+        let lines = lines(&["PUT pubky://a/pub/x"]);
+        let batch = FeedBatch::split(&lines);
+
+        assert_eq!(batch.event_lines, vec!["PUT pubky://a/pub/x"]);
+        assert_eq!(batch.cursor, None);
+        assert!(batch.has_events());
+    }
+
+    /// Lines that will later parse as skipped or unrecognized still count as
+    /// events: they legitimately advance the Cursor, so a Batch made only of
+    /// them must not be treated as an idle Homeserver's.
+    #[test]
+    fn unrecognized_lines_count_as_events() {
+        let lines = lines(&["garbage", "cursor: 42"]);
+        let batch = FeedBatch::split(&lines);
+
+        assert_eq!(batch.event_lines, vec!["garbage"]);
+        assert!(batch.has_events());
+    }
+
+    // --- FeedBatch::closing_cursor ---
+
+    /// The Protocol check of the Homeserver's answer `raw`, read after `requested`.
+    fn closing_cursor(raw: &[&str], requested: u64) -> Result<EventCursor, ProtocolViolation> {
+        let lines = lines(raw);
+        FeedBatch::split(&lines).closing_cursor(EventCursor::new(requested))
+    }
+
+    /// A Batch of Events closes with the Cursor its cursor line carries.
+    #[test]
+    fn a_batch_of_events_closes_with_its_cursor() {
+        assert_eq!(
+            closing_cursor(
+                &["PUT pubky://a/pub/x", "DEL pubky://a/pub/y", "cursor: 12"],
+                10
+            ),
+            Ok(EventCursor::new(12))
+        );
+    }
+
+    /// An idle Homeserver may repeat the Cursor it was read from, with no Events.
+    #[test]
+    fn an_idle_batch_repeating_the_cursor_closes_with_it() {
+        assert_eq!(
+            closing_cursor(&["cursor: 10"], 10),
+            Ok(EventCursor::new(10))
+        );
+    }
+
+    /// An idle Homeserver may send nothing at all: the Batch closes with the Cursor it was
+    /// read from.
+    #[test]
+    fn an_empty_answer_closes_with_the_requested_cursor() {
+        assert_eq!(closing_cursor(&[], 10), Ok(EventCursor::new(10)));
+    }
+
+    /// Events without a cursor line would have the next Read ask for the same Batch again.
+    #[test]
+    fn events_without_a_cursor_line_are_a_missing_cursor() {
+        assert_eq!(
+            closing_cursor(&["PUT pubky://a/pub/x"], 10),
+            Err(ProtocolViolation::MissingCursor)
+        );
+    }
+
+    /// A Cursor that is no number is reported with the text the Homeserver sent.
+    #[test]
+    fn a_cursor_that_is_no_number_is_malformed() {
+        for (raw, sent) in [
+            (vec!["PUT pubky://a/pub/x", "cursor: nope"], "nope"),
+            (vec!["PUT pubky://a/pub/x", "cursor: -1"], "-1"),
+            (vec!["cursor: 18446744073709551616"], "18446744073709551616"),
+            (vec!["cursor: "], ""),
+        ] {
+            assert_eq!(
+                closing_cursor(&raw, 10),
+                Err(ProtocolViolation::MalformedCursor { raw: sent.into() }),
+                "{raw:?}"
+            );
+        }
+    }
+
+    /// A cursor line far past 4 KiB is kept cut to its first 4 KiB, so that the violation
+    /// does not carry megabytes of the Homeserver's text into a log line.
+    #[test]
+    fn a_malformed_cursor_is_cut_to_the_cap() {
+        let sent = "9".repeat(MAX_ERROR_BODY * 256);
+        let line = format!("cursor: {sent}");
+
+        let Err(ProtocolViolation::MalformedCursor { raw }) =
+            closing_cursor(&["PUT pubky://a/pub/x", &line], 10)
+        else {
+            panic!("a cursor of {} digits is no u64", sent.len());
+        };
+        assert_eq!(raw, format!("{}… (truncated)", &sent[..MAX_ERROR_BODY]));
+    }
+
+    /// Events whose Cursor does not advance would have the next Read ask for them again.
+    #[test]
+    fn events_whose_cursor_does_not_advance_past_the_requested_one_are_reported() {
+        assert_eq!(
+            closing_cursor(&["PUT pubky://a/pub/x", "cursor: 10"], 10),
+            Err(not_advanced(None, 10, 10))
         );
         assert_eq!(
-            not_advanced(Some(&alice), 10, 3).to_string(),
-            format!(
-                "the event stream of {} sent cursor 3, which does not advance past 10",
-                alice.z32()
-            )
+            closing_cursor(&["PUT pubky://a/pub/x", "cursor: 3"], 10),
+            Err(not_advanced(None, 10, 3))
         );
-        assert_eq!(
-            ProtocolViolation::CursorMovedWithoutEvents {
-                requested: EventCursor::new(10),
-                got: EventCursor::new(11),
-            }
-            .to_string(),
-            "the events feed sent no events but moved the cursor from 10 to 11"
-        );
+    }
+
+    /// A Batch with no Events that moves the Cursor, forward or back, would skip whatever lies
+    /// between, or read it again.
+    #[test]
+    fn a_batch_without_events_that_moves_the_cursor_is_reported() {
+        for got in [11, 9] {
+            assert_eq!(
+                closing_cursor(&[&format!("cursor: {got}")], 10),
+                Err(ProtocolViolation::CursorMovedWithoutEvents {
+                    requested: EventCursor::new(10),
+                    got: EventCursor::new(got),
+                }),
+                "{got}"
+            );
+        }
     }
 
     // --- check_stream_cursors ---

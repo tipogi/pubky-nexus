@@ -6,7 +6,7 @@ use nexus_common::models::error::ModelError;
 use thiserror::Error;
 
 use crate::events::retry::RetryScheduler;
-use pubky_watcher::RetryableError;
+use pubky_watcher::retry::RetryableError;
 use pubky_watcher::{HsError, HsErrorKind, HsOp};
 
 /// A homeserver request that failed, by the class its answer falls in. A failure of the

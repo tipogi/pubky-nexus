@@ -9,10 +9,9 @@ use super::{
     run_consumer, validate_limit, ConfigError, FeedOutcome, Missing, WatcherError,
     DEFAULT_EVENTS_LIMIT,
 };
-use crate::feed::{FeedBatch, FeedEvent};
-use crate::hooks::{EventHandler, EventLineOutcome, FromEventLine};
-use crate::run::{Run, RunOutcome};
-use crate::FeedReader;
+use crate::protocol::FeedBatch;
+use crate::run::{EventLineOutcome, FromEventLine, Run, RunOutcome};
+use crate::{EventHandler, FeedEvent, FeedReader};
 
 /// Builds a [`FeedConsumer`]: see [`Watcher::feed`](super::Watcher::feed). It sets the
 /// Handler ([`Self::handler`]), the events limit ([`Self::events_limit`]) and the shutdown
@@ -124,7 +123,7 @@ where
     /// # Cancel safety
     ///
     /// Dropping the returned future aborts the Run's task, and its Checkpoint is lost: see
-    /// [`run_on_own_task`](crate::run_on_own_task#cancel-safety). To end a Run and keep its
+    /// [`run_on_own_task`](crate::run::run_on_own_task#cancel-safety). To end a Run and keep its
     /// Checkpoint, use the shutdown signal ([`FeedConsumerBuilder::shutdown`]).
     pub async fn run(&self, cursor: EventCursor) -> Result<FeedOutcome, WatcherError<Err>> {
         let run = Arc::new(FeedRun {

@@ -97,8 +97,8 @@ pub enum WatcherError<Err> {
     },
     /// The Run's task panicked; the panic is logged, not returned, and the Run's Checkpoints
     /// are lost. A [`StreamConsumer`]'s Run fails with it only for a panic outside the
-    /// Handler: see [`StopReason::Panicked`]. An Indexer's own [`Run`](crate::Run) reports a
-    /// panic with [`RunError::Panicked`](crate::RunError::Panicked).
+    /// Handler: see [`StopReason::Panicked`]. An Indexer's own [`Run`](crate::run::Run)
+    /// reports a panic with [`RunError::Panicked`](crate::run::RunError::Panicked).
     #[error("the watcher run panicked")]
     Panicked,
 }
@@ -251,7 +251,7 @@ impl Watcher {
 }
 
 /// Runs `read`, a Run of the Consumer `instance_name` on `hs_pubkey`, on its own task, as
-/// [`run_on_own_task`](crate::run_on_own_task) does an Indexer's own, and returns its
+/// [`run_on_own_task`](crate::run::run_on_own_task) does an Indexer's own, and returns its
 /// outcome. A panic is [`WatcherError::Panicked`].
 async fn run_consumer<T, Err>(
     instance_name: &'static str,

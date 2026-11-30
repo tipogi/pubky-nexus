@@ -26,10 +26,10 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use pubky::{EventCursor, PublicKey};
-use pubky_watcher::{
-    check_stream_cursors, check_stream_limit, check_stream_user_pubkey, Cycle, Run, RunOutcome,
-    StreamEvent, StreamReader, WatcherClient, DEFAULT_STREAM_PATH,
-};
+use pubky_watcher::cycle::Cycle;
+use pubky_watcher::protocol::{check_stream_cursors, check_stream_limit, check_stream_user_pubkey};
+use pubky_watcher::run::{Run, RunOutcome};
+use pubky_watcher::{StreamEvent, StreamReader, WatcherClient, DEFAULT_STREAM_PATH};
 use tokio::sync::{watch, Mutex};
 
 /// This example's error: any error, boxed. An Indexer would use its own type.

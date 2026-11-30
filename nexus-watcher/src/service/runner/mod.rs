@@ -10,7 +10,7 @@ pub use key_based_hs_backoff::HomeserverBackoff;
 pub use key_based_user_backoff::UserNotFoundBackoff;
 pub use key_based_user_resume::UserResumePoints;
 
-pub use pubky_watcher::{turn_status_from_run, Cycle};
+pub use pubky_watcher::cycle::{turn_status_from_run, Cycle};
 
 #[cfg(test)]
 mod tests {
