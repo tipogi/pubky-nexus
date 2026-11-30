@@ -55,10 +55,10 @@ pub enum ProtocolViolation {
         user_pubkey: Option<PublicKey>,
         /// The Cursor `got` had to advance past: the one the Batch was read from, or on an
         /// Event stream, the previous Event's after the first Event.
-        previous: u64,
+        previous: EventCursor,
         /// The Cursor the Homeserver sent.
         /// The Batch's Cursor on an Events feed, the Event's on an Event stream.
-        got: u64,
+        got: EventCursor,
     },
     /// An Events feed's Batch had no Events but moved the Cursor, which would skip whatever
     /// lies between.
@@ -66,10 +66,10 @@ pub enum ProtocolViolation {
     #[error("the events feed sent no events but moved the cursor from {requested} to {got}")]
     CursorMovedWithoutEvents {
         /// The Cursor the Batch was read from.
-        requested: u64,
+        requested: EventCursor,
         /// The Cursor the Homeserver sent.
         /// The Batch's cursor line ([`FeedBatch::cursor`]).
-        got: u64,
+        got: EventCursor,
     },
     /// An Event stream's Batch held more Events than were asked for.
     /// Found by [`check_stream_limit`].
@@ -100,7 +100,11 @@ pub enum ProtocolViolation {
     },
 }
 
-fn cursor_not_advanced(user_pubkey: Option<&PublicKey>, previous: u64, got: u64) -> String {
+fn cursor_not_advanced(
+    user_pubkey: Option<&PublicKey>,
+    previous: EventCursor,
+    got: EventCursor,
+) -> String {
     match user_pubkey {
         None => format!(
             "the events feed sent events with cursor {got}, which does not advance past {previous}"
@@ -129,7 +133,7 @@ pub fn check_stream_cursors(
     events: &[StreamEvent],
 ) -> Result<(), ProtocolViolation> {
     // The Cursor the next Event must advance past: `requested`, then each Event's in turn.
-    let mut previous = requested.id();
+    let mut previous = requested;
     for event in events {
         if event.cursor <= previous {
             return Err(ProtocolViolation::CursorNotAdvanced {
@@ -195,6 +199,34 @@ mod tests {
     use super::{check_stream_cursors, check_stream_limit, check_stream_user_pubkey};
     use crate::fixtures::{event, key, not_advanced};
     use crate::ProtocolViolation;
+
+    // --- ProtocolViolation ---
+
+    /// The message of a Protocol violation prints each Cursor as a plain number.
+    #[test]
+    fn messages_print_cursors_as_plain_numbers() {
+        let alice = key();
+
+        assert_eq!(
+            not_advanced(None, 10, 3).to_string(),
+            "the events feed sent events with cursor 3, which does not advance past 10"
+        );
+        assert_eq!(
+            not_advanced(Some(&alice), 10, 3).to_string(),
+            format!(
+                "the event stream of {} sent cursor 3, which does not advance past 10",
+                alice.z32()
+            )
+        );
+        assert_eq!(
+            ProtocolViolation::CursorMovedWithoutEvents {
+                requested: EventCursor::new(10),
+                got: EventCursor::new(11),
+            }
+            .to_string(),
+            "the events feed sent no events but moved the cursor from 10 to 11"
+        );
+    }
 
     // --- check_stream_cursors ---
 

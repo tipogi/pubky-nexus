@@ -190,7 +190,7 @@ where
         );
         let lines = config
             .reader
-            .read_feed(&config.hs_pubkey, self.cursor.id(), config.events_limit)
+            .read_feed(&config.hs_pubkey, self.cursor, config.events_limit)
             .await?;
         if lines.is_empty() {
             debug!("No new events");
@@ -234,7 +234,7 @@ mod tests {
     use pubky::{EventCursor, Keypair, PublicKey};
     use tokio::sync::watch;
 
-    use crate::fixtures::leak;
+    use crate::fixtures::{leak, not_advanced};
     use crate::{
         ConfigError, EventHandler, EventType, FeedEvent, FeedReader, HsError, HsErrorKind, HsOp,
         ProtocolViolation, Watcher, WatcherError,
@@ -270,10 +270,10 @@ mod tests {
         async fn read_feed(
             &self,
             _hs_pubkey: &PublicKey,
-            cursor: u64,
+            cursor: EventCursor,
             limit: u16,
         ) -> Result<Vec<String>, HsError> {
-            self.reads.lock().unwrap().push((cursor, limit));
+            self.reads.lock().unwrap().push((cursor.id(), limit));
             Ok(self.lines.clone())
         }
     }
@@ -286,7 +286,7 @@ mod tests {
         async fn read_feed(
             &self,
             hs_pubkey: &PublicKey,
-            _cursor: u64,
+            _cursor: EventCursor,
             _limit: u16,
         ) -> Result<Vec<String>, HsError> {
             Err(HsError::new(
@@ -394,11 +394,6 @@ mod tests {
     /// moves without Events fails the Run before any Event is handled.
     #[tokio::test]
     async fn a_batch_with_a_bad_cursor_fails_before_any_event() {
-        let not_advanced = |got| ProtocolViolation::CursorNotAdvanced {
-            user_pubkey: None,
-            previous: 10,
-            got,
-        };
         for (lines, expected) in [
             (
                 vec!["PUT pubky://a/pub/x"],
@@ -408,13 +403,19 @@ mod tests {
                 vec!["PUT pubky://a/pub/x", "cursor: nope"],
                 ProtocolViolation::MalformedCursor { raw: "nope".into() },
             ),
-            (vec!["PUT pubky://a/pub/x", "cursor: 10"], not_advanced(10)),
-            (vec!["PUT pubky://a/pub/x", "cursor: 9"], not_advanced(9)),
+            (
+                vec!["PUT pubky://a/pub/x", "cursor: 10"],
+                not_advanced(None, 10, 10),
+            ),
+            (
+                vec!["PUT pubky://a/pub/x", "cursor: 9"],
+                not_advanced(None, 10, 9),
+            ),
             (
                 vec!["cursor: 11"],
                 ProtocolViolation::CursorMovedWithoutEvents {
-                    requested: 10,
-                    got: 11,
+                    requested: EventCursor::new(10),
+                    got: EventCursor::new(11),
                 },
             ),
         ] {

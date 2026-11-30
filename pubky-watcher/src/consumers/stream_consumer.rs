@@ -448,7 +448,7 @@ where
                 error!(
                     homeserver = %self.config.hs_pubkey_z32,
                     user = %event.user_pubkey().z32(),
-                    cursor = event.cursor,
+                    cursor = event.cursor.id(),
                     panic = ?panic_message(&*payload),
                     "The handler panicked; the run stops"
                 );
@@ -538,7 +538,7 @@ where
         let read = config.reader.read_stream(
             &config.hs_pubkey,
             user_pubkey,
-            cursor.id(),
+            cursor,
             config.events_limit,
             &config.path,
         );
@@ -563,7 +563,7 @@ where
                     HandlerFailure::Error(error) => BatchEnd::Failed(WatcherError::Handler(error)),
                     HandlerFailure::Panicked => BatchEnd::Stopped(StopReason::Panicked),
                 })?;
-            *checkpoint = EventCursor::new(event.cursor);
+            *checkpoint = event.cursor;
             *handled_events += 1;
         }
 
@@ -663,7 +663,7 @@ mod tests {
     use pubky::{EventCursor, PublicKey};
     use tokio::sync::{watch, Notify};
 
-    use crate::fixtures::{event, key, leak};
+    use crate::fixtures::{event, key, leak, not_advanced};
     use crate::{
         ConfigError, EventHandler, FeedConsumer, HsError, HsErrorKind, HsOp, ProtocolViolation,
         StopReason, StreamConsumer, StreamEvent, StreamOutcome, StreamReader, Watcher,
@@ -734,13 +734,13 @@ mod tests {
             &self,
             hs_pubkey: &PublicKey,
             user_pubkey: &PublicKey,
-            cursor: u64,
+            cursor: EventCursor,
             limit: u16,
             path: &str,
         ) -> Result<Vec<StreamEvent>, HsError> {
             self.requests.lock().unwrap().push((
                 user_pubkey.clone(),
-                cursor,
+                cursor.id(),
                 limit,
                 path.to_string(),
             ));
@@ -769,19 +769,20 @@ mod tests {
     #[async_trait::async_trait]
     impl EventHandler<StreamEvent, String> for &'static Recorder {
         async fn handle(&self, event: &StreamEvent) -> Result<(), String> {
-            if self.panic_at_cursor == Some(event.cursor) {
-                panic!("the handler panicked at cursor {}", event.cursor);
+            let cursor = event.cursor.id();
+            if self.panic_at_cursor == Some(cursor) {
+                panic!("the handler panicked at cursor {cursor}");
             }
             {
                 let mut cursors = self.cursors.lock().unwrap();
-                cursors.push(event.cursor);
+                cursors.push(cursor);
                 if let Some((after, shutdown)) = &self.shutdown_after_events {
                     if cursors.len() == *after {
                         shutdown.send(true).unwrap();
                     }
                 }
             }
-            if self.wait_at_cursor == Some(event.cursor) {
+            if self.wait_at_cursor == Some(cursor) {
                 self.waiting.notify_one();
                 self.gate.notified().await;
             }
@@ -914,11 +915,7 @@ mod tests {
             .unwrap();
         let second = consumer.run(first.checkpoints).await.unwrap();
 
-        let expected = ProtocolViolation::CursorNotAdvanced {
-            user_pubkey: Some(alice.clone()),
-            previous: 12,
-            got: 12,
-        };
+        let expected = not_advanced(Some(&alice), 12, 12);
         assert!(
             matches!(
                 &second.stopped,
@@ -1065,11 +1062,6 @@ mod tests {
     #[tokio::test]
     async fn a_protocol_violation_stops_the_run_and_hands_none_of_its_events_to_the_handler() {
         let (alice, bob, carol, mallory) = (key(), key(), key(), key());
-        let not_advanced = |previous, got| ProtocolViolation::CursorNotAdvanced {
-            user_pubkey: Some(bob.clone()),
-            previous,
-            got,
-        };
         for (events, expected) in [
             (
                 vec![event(&bob, 31), event(&bob, 32), event(&bob, 33)],
@@ -1086,8 +1078,11 @@ mod tests {
                     got: mallory.clone(),
                 },
             ),
-            (vec![event(&bob, 30)], not_advanced(30, 30)),
-            (vec![event(&bob, 32), event(&bob, 31)], not_advanced(32, 31)),
+            (vec![event(&bob, 30)], not_advanced(Some(&bob), 30, 30)),
+            (
+                vec![event(&bob, 32), event(&bob, 31)],
+                not_advanced(Some(&bob), 32, 31),
+            ),
         ] {
             let reader = Streams::new(vec![
                 (&alice, vec![event(&alice, 11), event(&alice, 12)]),
@@ -1161,11 +1156,7 @@ mod tests {
             .await
             .unwrap();
 
-        let expected = ProtocolViolation::CursorNotAdvanced {
-            user_pubkey: Some(bob.clone()),
-            previous: 31,
-            got: 30,
-        };
+        let expected = not_advanced(Some(&bob), 31, 30);
         assert!(
             matches!(
                 &outcome.stopped,
@@ -1287,7 +1278,7 @@ mod tests {
             &self,
             _hs_pubkey: &PublicKey,
             user_pubkey: &PublicKey,
-            _cursor: u64,
+            _cursor: EventCursor,
             _limit: u16,
             _path: &str,
         ) -> Result<Vec<StreamEvent>, HsError> {
@@ -1486,7 +1477,7 @@ mod tests {
             &self,
             hs_pubkey: &PublicKey,
             _user_pubkey: &PublicKey,
-            _cursor: u64,
+            _cursor: EventCursor,
             _limit: u16,
             _path: &str,
         ) -> Result<Vec<StreamEvent>, HsError> {
@@ -1518,10 +1509,11 @@ mod tests {
     #[async_trait::async_trait]
     impl EventHandler<StreamEvent, FailedAt> for &'static FailingAt {
         async fn handle(&self, event: &StreamEvent) -> Result<(), FailedAt> {
-            if event.cursor == self.fail_at {
-                return Err(FailedAt(event.cursor));
+            let cursor = event.cursor.id();
+            if cursor == self.fail_at {
+                return Err(FailedAt(cursor));
             }
-            self.cursors.lock().unwrap().push(event.cursor);
+            self.cursors.lock().unwrap().push(cursor);
             Ok(())
         }
     }
@@ -1719,7 +1711,7 @@ mod tests {
             &self,
             _hs_pubkey: &PublicKey,
             _user_pubkey: &PublicKey,
-            _cursor: u64,
+            _cursor: EventCursor,
             _limit: u16,
             _path: &str,
         ) -> Result<Vec<StreamEvent>, HsError> {
@@ -2175,7 +2167,7 @@ mod tests {
             &self,
             hs_pubkey: &PublicKey,
             user_pubkey: &PublicKey,
-            cursor: u64,
+            cursor: EventCursor,
             limit: u16,
             path: &str,
         ) -> Result<Vec<StreamEvent>, HsError> {

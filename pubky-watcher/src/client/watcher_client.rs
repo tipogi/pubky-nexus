@@ -35,8 +35,8 @@ pub struct StreamEvent {
     /// Whether the Event wrote or deleted the Resource ([`EventType`]).
     pub event_type: EventType,
     /// The Event's own Cursor: its position in the Event stream, after which the next Read
-    /// resumes. Store it as an [`EventCursor`](pubky::EventCursor).
-    pub cursor: u64,
+    /// resumes.
+    pub cursor: EventCursor,
     user_pubkey: PublicKey,
     uri: String,
 }
@@ -44,7 +44,7 @@ pub struct StreamEvent {
 impl StreamEvent {
     /// The Event `event_type` on `resource` at `cursor`; [`Self::user_pubkey`] is the User
     /// pubkey that owns the Resource.
-    pub fn new(event_type: EventType, resource: &PubkyResource, cursor: u64) -> Self {
+    pub fn new(event_type: EventType, resource: &PubkyResource, cursor: EventCursor) -> Self {
         Self {
             event_type,
             cursor,
@@ -67,7 +67,7 @@ impl StreamEvent {
 
 impl From<pubky::Event> for StreamEvent {
     fn from(event: pubky::Event) -> Self {
-        Self::new(event.event_type.into(), &event.resource, event.cursor.id())
+        Self::new(event.event_type.into(), &event.resource, event.cursor)
     }
 }
 
@@ -85,7 +85,7 @@ pub trait FeedReader: Send + Sync + 'static {
     async fn read_feed(
         &self,
         hs_pubkey: &PublicKey,
-        cursor: u64,
+        cursor: EventCursor,
         limit: u16,
     ) -> Result<Vec<String>, HsError>;
 }
@@ -106,7 +106,7 @@ pub trait StreamReader: Send + Sync + 'static {
         &self,
         hs_pubkey: &PublicKey,
         user_pubkey: &PublicKey,
-        cursor: u64,
+        cursor: EventCursor,
         limit: u16,
         path: &str,
     ) -> Result<Vec<StreamEvent>, HsError>;
@@ -307,7 +307,7 @@ impl WatcherClient {
         &self,
         hs_pubkey: &PublicKey,
         user_pubkey: &PublicKey,
-        cursor: u64,
+        cursor: EventCursor,
         limit: u16,
         path: &str,
     ) -> Result<Vec<StreamEvent>, HsErrorKind> {
@@ -316,7 +316,7 @@ impl WatcherClient {
         let mut stream = self
             .pubky
             .event_stream_for(hs_pubkey)
-            .add_users(vec![(user_pubkey, Some(EventCursor::new(cursor)))])
+            .add_users(vec![(user_pubkey, Some(cursor))])
             .map_err(HsErrorKind::from_sdk)?
             .limit(limit)
             .path(path)
@@ -395,7 +395,7 @@ impl FeedReader for WatcherClient {
     async fn read_feed(
         &self,
         hs_pubkey: &PublicKey,
-        cursor: u64,
+        cursor: EventCursor,
         limit: u16,
     ) -> Result<Vec<String>, HsError> {
         // TODO: move to `request_async`, which falls back to the Homeserver's ICANN domain
@@ -415,7 +415,7 @@ impl StreamReader for WatcherClient {
         &self,
         hs_pubkey: &PublicKey,
         user_pubkey: &PublicKey,
-        cursor: u64,
+        cursor: EventCursor,
         limit: u16,
         path: &str,
     ) -> Result<Vec<StreamEvent>, HsError> {
@@ -533,7 +533,7 @@ where
 
 /// The URL of `hs_pubkey`'s Events feed (`/events/`), from `cursor` on, for at most `limit`
 /// Events.
-fn events_url(hs_pubkey: &PublicKey, cursor: u64, limit: u16) -> String {
+fn events_url(hs_pubkey: &PublicKey, cursor: EventCursor, limit: u16) -> String {
     format!(
         "https://{}/events/?cursor={cursor}&limit={limit}",
         hs_pubkey.z32()
@@ -657,7 +657,7 @@ mod tests {
     #[test]
     fn events_url_carries_the_cursor_and_limit() {
         assert_eq!(
-            events_url(&hs_pubkey(), 42, 17),
+            events_url(&hs_pubkey(), EventCursor::new(42), 17),
             format!("https://{HS_PUBKEY}/events/?cursor=42&limit=17")
         );
     }
@@ -825,7 +825,7 @@ mod tests {
         .expect("the read must end at the limit")
         .unwrap();
 
-        let cursors: Vec<u64> = events.iter().map(|event| event.cursor).collect();
+        let cursors: Vec<u64> = events.iter().map(|event| event.cursor.id()).collect();
         assert_eq!(cursors, [1, 2]);
         assert!(!logs_contain("more than the requested limit"));
     }
@@ -858,7 +858,7 @@ mod tests {
             .await
             .unwrap();
 
-        let cursors: Vec<u64> = events.iter().map(|event| event.cursor).collect();
+        let cursors: Vec<u64> = events.iter().map(|event| event.cursor.id()).collect();
         assert_eq!(cursors, [1, 2]);
         assert!(logs_contain("more than the requested limit"));
     }

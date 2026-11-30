@@ -32,7 +32,7 @@ struct PrintRun {
     hs_pubkey: PublicKey,
     hs_pubkey_z32: String,
     reader: Arc<dyn FeedReader>,
-    cursor: Arc<Mutex<u64>>,
+    cursor: Arc<Mutex<EventCursor>>,
 }
 
 #[async_trait]
@@ -59,7 +59,7 @@ impl Run<FeedEvent, BoxError> for PrintRun {
         let batch = FeedBatch::split(&lines);
         // Checked before any Event is handled, so that a Batch with a Protocol violation
         // reaches no Handler and leaves the stored Cursor where it was.
-        let next = batch.closing_cursor(EventCursor::new(cursor))?.id();
+        let next = batch.closing_cursor(cursor)?;
         if !batch.has_events() {
             println!("No new events");
         }
@@ -79,7 +79,7 @@ impl Run<FeedEvent, BoxError> for PrintRun {
 /// A Cycle over the staging Homeserver only: one Turn, one [`PrintRun`].
 struct StagingCycle {
     reader: Arc<dyn FeedReader>,
-    cursor: Arc<Mutex<u64>>,
+    cursor: Arc<Mutex<EventCursor>>,
     shutdown_rx: watch::Receiver<bool>,
 }
 
@@ -113,7 +113,7 @@ async fn main() -> Result<(), BoxError> {
     let (_shutdown_tx, shutdown_rx) = watch::channel(false);
     let cycle = StagingCycle {
         reader: Arc::new(WatcherClient::mainnet()?),
-        cursor: Arc::new(Mutex::new(0)),
+        cursor: Arc::new(Mutex::new(EventCursor::new(0))),
         shutdown_rx,
     };
 

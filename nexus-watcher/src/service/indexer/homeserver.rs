@@ -328,6 +328,12 @@ impl HsEventProcessor {
         }
     }
 
+    /// The cursor this run reads from: the homeserver's stored one, read from Redis when
+    /// `self` was built, in the type the crate's Reads and Protocol check take.
+    fn stored_cursor(&self) -> EventCursor {
+        EventCursor::new(self.homeserver.cursor)
+    }
+
     /// Polls new events from the homeserver, from the current cursor on.
     ///
     /// Returns the event lines and the cursor line closing them, or no lines
@@ -339,7 +345,7 @@ impl HsEventProcessor {
         let hs = homeserver_public_key(&self.homeserver.id, HsOp::ReadFeed)?;
         let lines = self
             .client
-            .read_feed(&hs, self.homeserver.cursor, self.limit)
+            .read_feed(&hs, self.stored_cursor(), self.limit)
             .await
             .inspect_err(|e| {
                 if matches!(e.kind, HsErrorKind::TooLarge { .. }) {
@@ -437,7 +443,7 @@ impl HsEventProcessor {
             }
         }
 
-        match batch.closing_cursor(EventCursor::new(self.homeserver.cursor)) {
+        match batch.closing_cursor(self.stored_cursor()) {
             Ok(cursor) => Ok(Some(Homeserver {
                 id: self.homeserver.id.clone(),
                 cursor: cursor.id(),

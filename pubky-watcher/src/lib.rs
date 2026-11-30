@@ -31,8 +31,9 @@
 //!   [`dispatch_retryable_error`]: the crate sorts a Handler's failure into a Missing
 //!   dependency or a Transient failure, and the Indexer owns the queue and its limits.
 //!
-//! The Client takes a Homeserver pubkey and a User pubkey as a [`pubky::PublicKey`]. The crate
-//! brings no database, no metrics and no configuration with it.
+//! The Client takes a Homeserver pubkey and a User pubkey as a [`pubky::PublicKey`], and every
+//! Cursor in the crate is a [`pubky::EventCursor`]: both are types of the SDK. The crate brings
+//! no database, no metrics and no configuration with it.
 
 #![warn(missing_docs)]
 

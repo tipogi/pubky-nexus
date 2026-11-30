@@ -21,7 +21,7 @@ use nexus_watcher::service::indexer::{KeyBasedEventProcessor, Run, RunError};
 use nexus_watcher::service::runner::{UserNotFoundBackoff, UserResumePoints};
 use nexus_watcher::service::stats::TurnStatus;
 use nexus_watcher::service::{Cycle, KeyBasedEventProcessorRunner, KEY_BASED_RUN_BUDGET};
-use pubky::{Keypair, PubkyResource, PublicKey};
+use pubky::{EventCursor, Keypair, PubkyResource, PublicKey};
 use pubky_social_specs::PubkyId;
 use pubky_watcher::{
     EventType, FeedReader, HsError, HsErrorKind, ResourceReader, StreamEvent, StreamReader,
@@ -1075,7 +1075,7 @@ impl FeedReader for MappingChangesDuringFetch {
     async fn read_feed(
         &self,
         hs: &PublicKey,
-        cursor: u64,
+        cursor: EventCursor,
         limit: u16,
     ) -> Result<Vec<String>, HsError> {
         self.inner.read_feed(hs, cursor, limit).await
@@ -1088,7 +1088,7 @@ impl StreamReader for MappingChangesDuringFetch {
         &self,
         hs: &PublicKey,
         user: &PublicKey,
-        cursor: u64,
+        cursor: EventCursor,
         limit: u16,
         path: &str,
     ) -> Result<Vec<StreamEvent>, HsError> {
@@ -1236,7 +1236,7 @@ fn stream_event(cursor: u64, user_id: &str, path: &str) -> Result<StreamEvent, D
     Ok(StreamEvent::new(
         EventType::Del,
         &PubkyResource::new(user_pk, path)?,
-        cursor,
+        EventCursor::new(cursor),
     ))
 }
 

@@ -91,7 +91,7 @@ impl Run<StreamEvent, BoxError> for PrintRun {
                 .read_stream(
                     &self.hs_pubkey,
                     user_pubkey,
-                    cursor.id(),
+                    *cursor,
                     EVENTS_PER_USER,
                     DEFAULT_STREAM_PATH,
                 )
@@ -123,9 +123,9 @@ impl Run<StreamEvent, BoxError> for PrintRun {
                     break;
                 }
                 self.handle_event(event).await?;
-                *cursor = EventCursor::new(event.cursor);
+                *cursor = event.cursor;
             }
-            println!("{}: cursor {}", user_pubkey.z32(), cursor.id());
+            println!("{}: cursor {cursor}", user_pubkey.z32());
         }
         Ok(RunOutcome::Completed)
     }

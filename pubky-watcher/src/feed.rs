@@ -143,7 +143,7 @@ impl<'a> FeedBatch<'a> {
         let got = self
             .cursor
             .map(|raw| {
-                raw.parse::<u64>()
+                raw.parse::<EventCursor>()
                     .map_err(|_| ProtocolViolation::MalformedCursor {
                         raw: format_error_body(raw.as_bytes(), MAX_ERROR_BODY),
                     })
@@ -153,20 +153,15 @@ impl<'a> FeedBatch<'a> {
         match (self.has_events(), got) {
             (false, None) => Ok(requested),
             (true, None) => Err(ProtocolViolation::MissingCursor),
-            (true, Some(got)) if got <= requested.id() => {
-                Err(ProtocolViolation::CursorNotAdvanced {
-                    user_pubkey: None,
-                    previous: requested.id(),
-                    got,
-                })
+            (true, Some(got)) if got <= requested => Err(ProtocolViolation::CursorNotAdvanced {
+                user_pubkey: None,
+                previous: requested,
+                got,
+            }),
+            (false, Some(got)) if got != requested => {
+                Err(ProtocolViolation::CursorMovedWithoutEvents { requested, got })
             }
-            (false, Some(got)) if got != requested.id() => {
-                Err(ProtocolViolation::CursorMovedWithoutEvents {
-                    requested: requested.id(),
-                    got,
-                })
-            }
-            (_, Some(got)) => Ok(EventCursor::new(got)),
+            (_, Some(got)) => Ok(got),
         }
     }
 }
@@ -416,7 +411,10 @@ mod tests {
         for got in [11, 9] {
             assert_eq!(
                 closing_cursor(&[&format!("cursor: {got}")], 10),
-                Err(ProtocolViolation::CursorMovedWithoutEvents { requested: 10, got }),
+                Err(ProtocolViolation::CursorMovedWithoutEvents {
+                    requested: EventCursor::new(10),
+                    got: EventCursor::new(got),
+                }),
                 "{got}"
             );
         }
