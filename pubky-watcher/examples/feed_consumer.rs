@@ -10,6 +10,28 @@
 //! ```
 //!
 //! The crate logs with `tracing`. This example prints instead of installing a subscriber.
+//!
+//! # Catching up
+//!
+//! A Run reads one Batch, so an Indexer that is behind makes one Run after the other, as
+//! `main` does: **run again while the Checkpoint moves.** A Run that handled everything it
+//! read moves its Checkpoint exactly when its Batch had Events. A Checkpoint that moved may
+//! have more Events after it; one that stayed means the Homeserver had none, and the Indexer
+//! has caught up.
+//!
+//! - **A Run stopped by its shutdown signal** returns the Cursor it was given, so the same
+//!   test ends the loop.
+//! - **A Run that failed** returned no Checkpoint: the Cursor it was given is still the one
+//!   to run from.
+//! - **A Run that failed with `WatcherError::Homeserver` or `WatcherError::Protocol`** was
+//!   stopped by the Homeserver. Do not run again at once: back the Homeserver off, which is
+//!   to wait before its next Run, for as long as the Indexer chooses. The crate does not do
+//!   it: a Consumer keeps nothing from one Run to the next, so a loop that runs again at once
+//!   sends Read after Read to a Homeserver that is down. `main` ends at any failed Run.
+//!
+//! Compare Cursors; `handled_events` is not the test. It can be zero while the Checkpoint
+//! moved (a Batch whose Event lines are no Event), and more than zero while the Checkpoint
+//! stayed (a Run shut down inside its Batch).
 
 use async_trait::async_trait;
 use pubky::{EventCursor, PubkyResource, PublicKey};
@@ -66,6 +88,7 @@ async fn main() -> Result<(), BoxError> {
         let outcome = consumer.run(checkpoint).await?;
         // An Indexer would store `outcome.checkpoint` here. Run again while it moves.
         if outcome.checkpoint == checkpoint {
+            // Caught up, or, in an Indexer with a shutdown signal, shutting down.
             println!("caught up");
             break;
         }

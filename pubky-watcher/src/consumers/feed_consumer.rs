@@ -117,8 +117,14 @@ where
     /// The Batch's Cursor is checked before any Event is handled, with the Protocol check
     /// [`FeedBatch::closing_cursor`]: it must be a number, a Batch with Events must close with
     /// one that advances past `cursor`, and a Batch with no Events must not move it. A Protocol
-    /// violation fails the Run with [`WatcherError::Protocol`]. An idle Homeserver answers no Events, and the Cursor
-    /// stays where it was. A Handler error fails the Run.
+    /// violation fails the Run with [`WatcherError::Protocol`]. An Events feed that answers
+    /// with a failed status, or with a Batch over the size cap, is no Protocol violation: the
+    /// Read fails with an [`HsError`](crate::HsError), and the Run with
+    /// [`WatcherError::Homeserver`]. An idle Homeserver answers no Events, and the Cursor stays
+    /// where it was. A Handler error fails the Run.
+    ///
+    /// The loop that catches up, one Run after the other, and when to back the Homeserver off
+    /// instead, are in the crate's `feed_consumer` example (`examples/feed_consumer.rs`).
     ///
     /// # Cancel safety
     ///

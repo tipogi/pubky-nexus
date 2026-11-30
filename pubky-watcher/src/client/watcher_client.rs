@@ -132,6 +132,8 @@ pub trait ResourceReader: Send + Sync + 'static {
 /// The Client: the four Reads over the Pubky SDK, [`FeedReader`], [`StreamReader`],
 /// [`ResourceReader`] and [`PkdnsLookup`]. It never writes. Cloning it shares the SDK
 /// underneath.
+///
+/// An Indexer's test fakes only the Read it exercises, by implementing that Read's trait.
 #[derive(Clone)]
 pub struct WatcherClient {
     pubky: Arc<Pubky>,

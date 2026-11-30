@@ -216,6 +216,23 @@ impl<Err> Config<Err> {
 /// # Ok(())
 /// # }
 /// ```
+///
+/// # Which failure belongs to whom
+///
+/// A failure that belongs to one user ends that user's Batch, and the next user is read. One
+/// that belongs to the Homeserver stops the Run at that user, as does a Handler panic. The
+/// Indexer's own limits, a spent Budget and the shutdown signal, stop the Run too, and are
+/// not failures.
+///
+/// | What happened | Belongs to | The Run | Where it is | That user's Checkpoint |
+/// |---|---|---|---|---|
+/// | The Homeserver refused the user's Read ([`HsError::homeserver_unavailable`] is `false`) | the user | ends their Batch | [`Self::failures`], as [`WatcherError::Homeserver`] | the Cursor they were given |
+/// | The Handler failed on one of the user's Events | the user | ends their Batch | [`Self::failures`], as [`WatcherError::Handler`] | the last Event handled |
+/// | The Handler panicked on one of the user's Events | the Indexer | stops | [`Self::stopped`], as [`StopReason::Panicked`] | the last Event handled |
+/// | The Homeserver is unavailable ([`HsError::homeserver_unavailable`] is `true`) | the Homeserver | stops | [`Self::stopped`], as [`StopReason::Homeserver`] | the Cursor they were given |
+/// | A Protocol violation, of any kind | the Homeserver | stops | [`Self::stopped`], as [`StopReason::Protocol`] | the Cursor they were given |
+/// | The Run's Budget ran out after the user, and users were left | the Indexer | stops | [`Self::stopped`], as [`StopReason::BudgetSpent`] | after their Batch; if it ended early, as the row of the failure that ended it says |
+/// | The shutdown signal | the Indexer | stops | [`Self::stopped`], as [`StopReason::Shutdown`] | the last Event handled; the Cursor they were given if their Read was dropped |
 #[derive(Debug)]
 #[non_exhaustive]
 #[must_use = "the Outcome holds one Checkpoint per User pubkey to store: the next Run starts from them"]
@@ -226,27 +243,26 @@ pub struct StreamOutcome<Err> {
     /// [`Self::next_users`], the same Checkpoints rotated past the user a stopped Run names.
     ///
     /// A Checkpoint moves after each Event the Handler handled, and never past an Event it
-    /// did not handle. A user listed in [`Self::failures`] for a Handler error stays at the
-    /// last Event handled, as does the user a Handler panic, the shutdown signal or a spent
-    /// Budget stopped the Run at ([`Self::stopped`]). A user whose Read failed, whose answer
-    /// was a Protocol violation, whose Read the shutdown signal dropped, or who was not read
-    /// because the Run stopped before them, keeps the Cursor they were given.
+    /// did not handle, as [`EventHandler::handle`] says under "A Consumer never skips an
+    /// Event". Where each failure and each stop leaves that user's Checkpoint is the last
+    /// column of ["Which failure belongs to whom"](Self#which-failure-belongs-to-whom). A
+    /// user who was not read because the Run stopped before them keeps the Cursor they were
+    /// given.
     ///
     /// The one thing a Checkpoint moves past unhandled is a stream event the SDK cannot read
     /// (no valid path or Cursor line, a type other than `PUT` or `DEL`, a `PUT` without a valid
-    /// content hash): the SDK drops it before the Consumer sees it, and the Checkpoint moves
-    /// past it with the next Event of that user's Batch. A Batch made only of such events
-    /// holds no Event, so that user's Checkpoint stays, and they look caught up.
+    /// content hash): the SDK drops it before the Consumer sees it, and logs it at `error`
+    /// ("Failed to parse SSE event, skipping"). The Checkpoint moves past it with the next
+    /// Event of that user's Batch. A Batch made only of such events holds no Event, so that
+    /// user's Checkpoint stays: they are in neither [`Self::failures`] nor [`Self::stopped`],
+    /// and look caught up on every Run.
     pub checkpoints: Vec<(PublicKey, EventCursor)>,
     /// Each User pubkey whose Batch ended early while the Run went on to the next user, with
-    /// the error that ended it, in the order read. Only two variants of [`WatcherError`]
-    /// appear here:
-    ///
-    /// - [`WatcherError::Homeserver`]: the Homeserver refused the Read of that user's Event
-    ///   stream, with an [`HsErrorKind`] of `NotFound`, `Rejected` (every status, `408`
-    ///   included), `TooLarge`, `Malformed` or `Sdk`.
-    /// - [`WatcherError::Handler`]: the Handler failed on one of that user's Events, with the
-    ///   Handler's own error.
+    /// the error that ended it, in the order read: the failures that belong to the user in
+    /// ["Which failure belongs to whom"](Self#which-failure-belongs-to-whom). Only two
+    /// variants of [`WatcherError`] appear here: [`WatcherError::Homeserver`], with an
+    /// [`HsErrorKind`] of `NotFound`, `Rejected` (every status, `408` included), `TooLarge`,
+    /// `Malformed` or `Sdk`, and [`WatcherError::Handler`], with the Handler's own error.
     ///
     /// The failure that stops a Run is in [`Self::stopped`] only, never here. A spent Budget
     /// is not a failure: the user it stops the Run at ([`StopReason::BudgetSpent`]) is also
@@ -300,14 +316,18 @@ pub enum StopReason {
     /// Indexer's own stop, and says nothing about the Homeserver.
     ///
     /// The Run sees it before each user, before each Event, and while a Read is in flight. A
-    /// Read in flight is dropped, and the user [`StreamOutcome::stopped`] names keeps the
-    /// Cursor they were given. A Handler call is never cut short: that user's Checkpoint is
-    /// the last Event handled.
+    /// Read in flight is dropped, not waited for, and the user [`StreamOutcome::stopped`]
+    /// names keeps the Cursor they were given. A Handler call is never cut short: that user's
+    /// Checkpoint is the last Event handled.
     Shutdown,
     /// The Homeserver could not be read, with the [`HsError`] of the Read that failed. Its
     /// [`HsErrorKind`] is `Timeout`, `Transport`, `ServerError` or `RateLimited`; the Client
     /// has already retried a rate-limited Read before it returns that kind. Any other kind
     /// ends one user's Batch and is listed in [`StreamOutcome::failures`].
+    ///
+    /// The Run does not go on to the next user: each of these kinds says the Homeserver
+    /// itself is unavailable ([`HsError::homeserver_unavailable`]), and each further user
+    /// would send it one more Read.
     Homeserver(HsError),
     /// The Homeserver's answer was a Protocol violation, as the [`ProtocolViolation`] says:
     /// none of its Events is handled, and the Run reads nothing more from that Homeserver.
@@ -353,25 +373,11 @@ where
     ///
     /// The Run returns `Ok` with every Checkpoint whatever went wrong with a user, with the
     /// Homeserver or in the Handler, so a plain `?` keeps them; only a Run that fails loses
-    /// them (see "Errors"). What went wrong is in the [`StreamOutcome`]:
-    ///
-    /// - **A failure that belongs to one user ends that user's Batch only**, and the next
-    ///   user is read: a Read the Homeserver refused, or a Handler error. Each such user is
-    ///   listed in [`StreamOutcome::failures`].
-    /// - **A failure that belongs to the Homeserver stops the Run**, and the users after it
-    ///   are not read: a Homeserver that cannot be read, or a Protocol violation.
-    ///   [`StreamOutcome::stopped`] names the user the Run stopped at and says why, as a
-    ///   [`StopReason`], as it does for the shutdown signal
-    ///   ([`StreamConsumerBuilder::shutdown`]).
-    /// - **A Handler panic stops the Run** at that user, with [`StopReason::Panicked`]. The
-    ///   user's Checkpoint is the last Event handled before the panic, and the users after
-    ///   them are not read. Only a panic that unwinds is caught: see
-    ///   [`StopReason::Panicked`].
-    /// - **A spent Budget stops the Run** after the user just read, with
-    ///   [`StopReason::BudgetSpent`], when users are left
-    ///   ([`StreamConsumerBuilder::budget`]; a Run has none unless it is set).
-    /// - **The shutdown signal stops the Run**, with [`StopReason::Shutdown`], also while a
-    ///   Read is in flight: the Read is dropped, and the Run does not wait for it.
+    /// them (see "Errors"). What went wrong is in the [`StreamOutcome`]: what ended one user's
+    /// Batch in [`StreamOutcome::failures`], and what stopped the Run, with the user it
+    /// stopped at, in [`StreamOutcome::stopped`].
+    /// ["Which failure belongs to whom"](StreamOutcome#which-failure-belongs-to-whom) says
+    /// which is which, and where each leaves that user's Checkpoint.
     ///
     /// An Event stream's Batch is checked whole before any of its Events is handled, by the
     /// Protocol checks in this order: [`check_stream_limit`] (no more Events than asked for),
@@ -382,6 +388,10 @@ where
     ///
     /// A Run with no users is a normal Run: it returns `Ok` with nothing read, nothing
     /// handled and no [`StreamOutcome::stopped`].
+    ///
+    /// The loop that catches up, one Run after the other, and when to back off a Homeserver
+    /// that stopped a Run, are in the crate's `stream_consumer` example
+    /// (`examples/stream_consumer.rs`).
     ///
     /// # Errors
     ///
