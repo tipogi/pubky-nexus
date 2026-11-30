@@ -119,8 +119,8 @@ pub struct FeedOutcome {
     /// The Events handed to the Handler.
     /// Each went to the Handler's [`EventHandler::handle`](crate::EventHandler::handle).
     pub handled_events: usize,
-    /// Whether the Run handled everything it read. A Run stopped by the shutdown signal given
-    /// to [`FeedConsumerBuilder::build`] returns `false`, with the Cursor it started from as
+    /// Whether the Run handled everything it read. A Run stopped by the shutdown signal
+    /// ([`FeedConsumerBuilder::shutdown`]) returns `false`, with the Cursor it started from as
     /// its Checkpoint, so the next Run reads the Batch again.
     pub completed: bool,
 }
@@ -150,7 +150,6 @@ impl FeedOutcome {
 /// ```no_run
 /// # use pubky::{EventCursor, PublicKey};
 /// # use pubky_watcher::{EventHandler, FeedEvent, Watcher, WatcherClient};
-/// # use tokio::sync::watch::Receiver;
 /// # struct MyHandler;
 /// # #[async_trait::async_trait]
 /// # impl EventHandler<FeedEvent, String> for MyHandler {
@@ -161,11 +160,10 @@ impl FeedOutcome {
 /// # async fn example(
 /// #     hs_pubkey: PublicKey,
 /// #     cursor: EventCursor,
-/// #     shutdown_rx: Receiver<bool>,
 /// # ) -> Result<(), Box<dyn std::error::Error>> {
 /// let consumer = Watcher::feed(WatcherClient::mainnet()?, hs_pubkey)
 ///     .handler(MyHandler)
-///     .build(shutdown_rx)?;
+///     .build()?;
 /// let outcome = consumer.run(cursor).await?;
 /// // store outcome.checkpoint
 /// # Ok(())
@@ -207,10 +205,11 @@ impl Watcher {
     /// # ) -> Result<(), Box<dyn std::error::Error>> {
     /// let consumer = Watcher::stream(WatcherClient::mainnet()?, hs_pubkey)
     ///     .handler(MyHandler)
-    ///     .build(shutdown_rx)?;
+    ///     .shutdown(shutdown_rx) // optional: without it, a Run never stops for shutdown
+    ///     .build()?;
     /// let outcome = consumer.run(users).await?;
-    /// // store outcome.checkpoints: they are the next Run's users as they are when
-    /// // outcome.stopped is None, and rotated past the user it names otherwise
+    /// // store outcome.checkpoints, and give the next Run outcome.next_users():
+    /// // the same Checkpoints, rotated past the user a stopped Run names
     /// // outcome.failures: the users whose Batch ended early;
     /// // outcome.stopped: the user the Run stopped at, and why
     /// # Ok(())

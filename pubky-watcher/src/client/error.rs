@@ -54,6 +54,43 @@ impl HsError {
             kind,
         }
     }
+
+    /// Whether the Homeserver is unavailable: a Read of its Events feed or of an Event stream
+    /// on it timed out ([`HsErrorKind::Timeout`]), could not reach it or read its answer
+    /// ([`HsErrorKind::Transport`]), or was answered with a `5xx`
+    /// ([`HsErrorKind::ServerError`]) or a `429` ([`HsErrorKind::RateLimited`]); the Client
+    /// has already retried a rate-limited Read of an Event stream before it returns that
+    /// kind. Its next Read would likely fail the same way.
+    ///
+    /// `false` means only this Read failed: the Homeserver answered and refused it
+    /// (`NotFound`, `Rejected`, `408` included), its answer was over the cap (`TooLarge`), or
+    /// it could not be made (`Malformed`, `Sdk`). Other Reads of the Homeserver may still
+    /// succeed. A failed Read of a Resource or a blob is always `false`, whatever its kind: it
+    /// went to the Homeserver its User pubkey's Homeserver record names, which that user can
+    /// point at any host, so it says nothing about a Homeserver the Indexer follows.
+    ///
+    /// A Stream consumer sorts a failed Read of an Event stream by it: an unavailable
+    /// Homeserver stops the Run
+    /// ([`StopReason::Homeserver`](crate::StopReason::Homeserver)), any other failure ends
+    /// that user's Batch ([`StreamOutcome::failures`](crate::StreamOutcome::failures)). A Run
+    /// of your own can sort its failed Reads the same way.
+    pub fn homeserver_unavailable(&self) -> bool {
+        match self.op {
+            HsOp::ReadResource | HsOp::ReadBlob => false,
+            // No catch-all arm: a kind added later does not compile until it is sorted here.
+            HsOp::ReadFeed | HsOp::ReadStream => match self.kind {
+                HsErrorKind::Timeout
+                | HsErrorKind::Transport(_)
+                | HsErrorKind::ServerError(..)
+                | HsErrorKind::RateLimited(_) => true,
+                HsErrorKind::NotFound(_)
+                | HsErrorKind::Rejected(..)
+                | HsErrorKind::TooLarge { .. }
+                | HsErrorKind::Malformed(_)
+                | HsErrorKind::Sdk(_) => false,
+            },
+        }
+    }
 }
 
 /// Which Read a Homeserver was asked for.
@@ -282,6 +319,44 @@ mod tests {
             status: None,
         }));
         assert!(matches!(refresh, HsErrorKind::Malformed(_)), "{refresh:?}");
+    }
+
+    /// A failed Read of an Events feed or an Event stream says the Homeserver is unavailable
+    /// when it timed out, could not reach it, or got a `5xx` or a `429`, and not when the
+    /// Homeserver refused it. A failed Read of a Resource or a blob never says so.
+    #[test]
+    fn a_failed_read_says_whether_the_homeserver_is_unavailable() {
+        let key = pubky::Keypair::random().public_key();
+        let refused_kinds = [
+            HsErrorKind::NotFound(String::new()),
+            HsErrorKind::Rejected(400, String::new()),
+            HsErrorKind::Rejected(408, String::new()),
+            HsErrorKind::TooLarge { got: 2, max: 1 },
+            HsErrorKind::Malformed(String::new()),
+            HsErrorKind::Sdk(String::new()),
+        ];
+        let unavailable_kinds = [
+            HsErrorKind::Timeout,
+            HsErrorKind::Transport(String::new()),
+            HsErrorKind::ServerError(503, String::new()),
+            HsErrorKind::RateLimited(String::new()),
+        ];
+        let unavailable =
+            |op, kind: &HsErrorKind| HsError::new(&key, op, kind.clone()).homeserver_unavailable();
+
+        for op in [HsOp::ReadFeed, HsOp::ReadStream] {
+            for kind in &refused_kinds {
+                assert!(!unavailable(op, kind), "{op:?} {kind:?}");
+            }
+            for kind in &unavailable_kinds {
+                assert!(unavailable(op, kind), "{op:?} {kind:?}");
+            }
+        }
+        for op in [HsOp::ReadResource, HsOp::ReadBlob] {
+            for kind in refused_kinds.iter().chain(&unavailable_kinds) {
+                assert!(!unavailable(op, kind), "{op:?} {kind:?}");
+            }
+        }
     }
 
     #[test]

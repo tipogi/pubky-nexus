@@ -1,9 +1,9 @@
-//! A Feed consumer: five Runs over one Homeserver's Events feed, built with
+//! A Feed consumer: up to five Runs over one Homeserver's Events feed, built with
 //! [`Watcher::feed`].
 //!
 //! Reads the public staging Homeserver, prints each Event, and reads each `PUT`'s Resource.
-//! Each Run returns the Checkpoint to start the next one from; an Indexer would store it.
-//! From the workspace root:
+//! Each Run returns the Checkpoint to start the next one from; an Indexer would store it. The
+//! example runs again while the Checkpoint moves. From the workspace root:
 //!
 //! ```bash
 //! cargo run -p pubky-watcher --example feed_consumer
@@ -14,7 +14,6 @@
 use async_trait::async_trait;
 use pubky::{EventCursor, PubkyResource, PublicKey};
 use pubky_watcher::{EventHandler, EventType, FeedEvent, ResourceReader, Watcher, WatcherClient};
-use tokio::sync::watch;
 
 /// This example's error: any error, boxed. An Indexer would use its own type.
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -53,19 +52,23 @@ impl EventHandler<FeedEvent, BoxError> for ResourcePrintingHandler {
 
 #[tokio::main]
 async fn main() -> Result<(), BoxError> {
-    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
     let hs_pubkey = PublicKey::try_from_z32(STAGING_HOMESERVER)?;
     let client = WatcherClient::mainnet()?;
 
     let consumer = Watcher::feed(client.clone(), hs_pubkey)
         .handler(ResourcePrintingHandler { client })
         .events_limit(EVENTS_PER_RUN)
-        .build(shutdown_rx)?;
+        .build()?;
 
     let mut checkpoint = EventCursor::new(0);
     for n in 1..=RUNS {
         println!("Run {n}/{RUNS}, from cursor {}", checkpoint.id());
         let outcome = consumer.run(checkpoint).await?;
+        // An Indexer would store `outcome.checkpoint` here. Run again while it moves.
+        if outcome.checkpoint == checkpoint {
+            println!("caught up");
+            break;
+        }
         checkpoint = outcome.checkpoint;
     }
 

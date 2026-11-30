@@ -2,7 +2,7 @@ use std::fmt::{Debug, Display};
 use std::sync::Arc;
 
 use pubky::{EventCursor, PublicKey};
-use tokio::sync::watch::Receiver;
+use tokio::sync::watch::{self, Receiver};
 use tracing::{debug, warn};
 
 use super::{
@@ -14,12 +14,15 @@ use crate::hooks::{EventHandler, EventLineOutcome, FromEventLine};
 use crate::run::{Run, RunOutcome};
 use crate::FeedReader;
 
-/// Builds a [`FeedConsumer`]: see [`Watcher::feed`](super::Watcher::feed).
+/// Builds a [`FeedConsumer`]: see [`Watcher::feed`](super::Watcher::feed). It sets the
+/// Handler ([`Self::handler`]), the events limit ([`Self::events_limit`]) and the shutdown
+/// signal ([`Self::shutdown`]).
 pub struct FeedConsumerBuilder<H> {
     hs_pubkey: PublicKey,
     handler: H,
     events_limit: u16,
     reader: Arc<dyn FeedReader>,
+    shutdown_rx: Receiver<bool>,
 }
 
 impl FeedConsumerBuilder<Missing> {
@@ -32,6 +35,8 @@ impl FeedConsumerBuilder<Missing> {
             handler: Missing,
             events_limit: DEFAULT_EVENTS_LIMIT,
             reader: Arc::new(client),
+            // Its sender is dropped at once, so it never turns `true`.
+            shutdown_rx: watch::channel(false).1,
         }
     }
 }
@@ -52,13 +57,24 @@ impl<H> FeedConsumerBuilder<H> {
             handler,
             events_limit: self.events_limit,
             reader: self.reader,
+            shutdown_rx: self.shutdown_rx,
         }
     }
 
-    /// Builds the Feed consumer, which stops reading once `shutdown_rx` turns `true`. Fails
-    /// on an events limit of zero.
+    /// The shutdown signal: once `shutdown_rx` turns `true`, a Run stops before its Read or
+    /// its next Event, and returns a [`FeedOutcome`](crate::FeedOutcome) with
+    /// `completed = false` and the Cursor it started from as its Checkpoint. A Handler call is
+    /// never cut short, and a Read in flight is waited for. Without it, a Run never stops
+    /// early: end it by dropping its future, which loses its Checkpoint (see
+    /// [`FeedConsumer::run`]).
+    pub fn shutdown(mut self, shutdown_rx: Receiver<bool>) -> Self {
+        self.shutdown_rx = shutdown_rx;
+        self
+    }
+
+    /// Builds the Feed consumer. Fails on an events limit of zero.
     /// The error is a [`ConfigError`].
-    pub fn build<Err>(self, shutdown_rx: Receiver<bool>) -> Result<FeedConsumer<Err>, ConfigError>
+    pub fn build<Err>(self) -> Result<FeedConsumer<Err>, ConfigError>
     where
         H: EventHandler<FeedEvent, Err> + 'static,
         Err: Display + Debug + Send + Sync + 'static,
@@ -71,7 +87,7 @@ impl<H> FeedConsumerBuilder<H> {
                 handler: Arc::new(self.handler),
                 events_limit: self.events_limit,
                 reader: self.reader,
-                shutdown_rx,
+                shutdown_rx: self.shutdown_rx,
             }),
         })
     }
@@ -109,7 +125,7 @@ where
     ///
     /// Dropping the returned future aborts the Run's task, and its Checkpoint is lost: see
     /// [`run_on_own_task`](crate::run_on_own_task#cancel-safety). To end a Run and keep its
-    /// Checkpoint, use the shutdown signal given to [`FeedConsumerBuilder::build`].
+    /// Checkpoint, use the shutdown signal ([`FeedConsumerBuilder::shutdown`]).
     pub async fn run(&self, cursor: EventCursor) -> Result<FeedOutcome, WatcherError<Err>> {
         let run = Arc::new(FeedRun {
             config: self.config.clone(),
@@ -323,10 +339,9 @@ mod tests {
         handler: &'static Recorder,
         cursor: u64,
     ) -> Result<crate::FeedOutcome, WatcherError<HandlerFailed>> {
-        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
         Watcher::feed(reader, hs_pubkey())
             .handler(handler)
-            .build(shutdown_rx)
+            .build()
             .expect("a valid configuration")
             .run(EventCursor::new(cursor))
             .await
@@ -428,7 +443,8 @@ mod tests {
 
         let outcome = Watcher::feed(reader, hs_pubkey())
             .handler(handler)
-            .build(shutdown_rx)
+            .shutdown(shutdown_rx)
+            .build()
             .unwrap()
             .run(EventCursor::new(10))
             .await
@@ -448,7 +464,8 @@ mod tests {
 
         let outcome = Watcher::feed(reader, hs_pubkey())
             .handler(leak(Recorder::default()))
-            .build(shutdown_rx)
+            .shutdown(shutdown_rx)
+            .build()
             .unwrap()
             .run(EventCursor::new(10))
             .await
@@ -506,7 +523,8 @@ mod tests {
         Watcher::feed(reader, hs_pubkey())
             .handler(leak(Recorder::default()))
             .events_limit(7)
-            .build(shutdown_rx.clone())
+            .shutdown(shutdown_rx.clone())
+            .build()
             .unwrap()
             .run(EventCursor::new(3))
             .await
@@ -516,7 +534,8 @@ mod tests {
         let zero = Watcher::feed(Lines::new(&[]), hs_pubkey())
             .handler(leak(Recorder::default()))
             .events_limit(0)
-            .build::<HandlerFailed>(shutdown_rx);
+            .shutdown(shutdown_rx)
+            .build::<HandlerFailed>();
         assert_eq!(zero.err(), Some(ConfigError::ZeroEventsLimit));
     }
 }

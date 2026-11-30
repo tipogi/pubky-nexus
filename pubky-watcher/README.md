@@ -39,7 +39,7 @@ impl EventHandler<FeedEvent, PrintError> for Print {
 
 let consumer = Watcher::feed(WatcherClient::mainnet()?, hs_pubkey)
     .handler(Print)
-    .build(shutdown_rx)?;
+    .build()?;
 
 let outcome = consumer.run(EventCursor::new(stored_cursor)).await?;
 // Store `outcome.checkpoint`, and start the next Run from it.
@@ -55,15 +55,16 @@ is built once, and each Run is given its users, as pairs of User pubkey and Curs
 let consumer = Watcher::stream(WatcherClient::mainnet()?, hs_pubkey)
     .handler(Print) // an `EventHandler<StreamEvent, PrintError>` here
     .budget(Duration::from_secs(8 * 60)) // optional: no Budget unless set
-    .build(shutdown_rx)?;
+    .shutdown(shutdown_rx) // optional: a `watch::Receiver<bool>`; no shutdown unless set
+    .build()?;
 
 // `users` is a `Vec<(PublicKey, EventCursor)>`, from your Cursor store.
 let outcome = consumer.run(users).await?;
 // Store `outcome.checkpoints`: one pair per user given, in the order given.
 // `outcome.failures` lists the users whose Batch ended early, and `outcome.stopped` names
-// the user the Run stopped at, and why, if it stopped before reading every user. The
-// Checkpoints are the next Run's users: as they are when `outcome.stopped` is `None`, and
-// rotated past the user it names otherwise (see "Catching up").
+// the user the Run stopped at, and why, if it stopped before reading every user. Give the
+// next Run `outcome.next_users()`: the same Checkpoints, rotated past the user a stopped Run
+// names (see "Catching up").
 ```
 
 A user listed twice fails the Run before any Read, with `WatcherError::DuplicateUser`. A Run
@@ -73,8 +74,9 @@ Each call of a Consumer makes one Run. What a Run guarantees:
 
 - **It returns a Checkpoint.** Every Event before it was handled, so it is the Cursor to
   store. A Stream consumer returns one per User pubkey.
-- **Shutdown loses nothing.** A Run stopped by its shutdown signal returns `Ok` and a
-  Checkpoint that may still be stored: a Feed consumer's with `completed = false`, a Stream
+- **Shutdown loses nothing.** A Consumer given a shutdown signal (`.shutdown(shutdown_rx)`,
+  a `tokio::sync::watch::Receiver<bool>`; none unless set) stops its Run once the signal turns
+  `true`. A Run stopped that way returns `Ok` and a Checkpoint that may still be stored: a Feed consumer's with `completed = false`, a Stream
   consumer's with `stopped` set to the user it stopped at and `StopReason::Shutdown`. A
   Stream consumer also sees the signal while a Read is in flight: it drops the Read and does
   not wait for it. A Handler call is never cut short.
@@ -139,10 +141,10 @@ Which failure belongs to whom:
 
 | Situation | Belongs to | What the Run does | Where that user's Checkpoint is |
 |---|---|---|---|
-| The Homeserver refuses the user's Read: `HsErrorKind` `NotFound`, `Rejected` (every status, `408` included), `TooLarge`, `Malformed`, `Sdk` | the user | Ends that user's Batch, reads the next user | The Cursor they were given |
+| The Homeserver refuses the user's Read (`HsError::homeserver_unavailable()` is `false`): `HsErrorKind` `NotFound`, `Rejected` (every status, `408` included), `TooLarge`, `Malformed`, `Sdk` | the user | Ends that user's Batch, reads the next user | The Cursor they were given |
 | Your Handler fails on one of the user's Events | the user | Ends that user's Batch, reads the next user | The last Event handled |
 | Your Handler panics on one of the user's Events (caught only when panics unwind: under `panic = "abort"` the process ends) | the Indexer | Stops; the panic is logged at `error` with the Event's Cursor and its message, cut to 256 bytes | The last Event handled |
-| The Homeserver cannot be read: `HsErrorKind` `Timeout`, `Transport`, `ServerError`, `RateLimited` (the Client has already retried a rate-limited Read) | the Homeserver | Stops | The Cursor they were given |
+| The Homeserver is unavailable (`HsError::homeserver_unavailable()` is `true`): `HsErrorKind` `Timeout`, `Transport`, `ServerError`, `RateLimited` (the Client has already retried a rate-limited Read) | the Homeserver | Stops | The Cursor they were given |
 | A Protocol violation, of any kind | the Homeserver | Stops; none of that answer's Events is handled | The Cursor they were given |
 | The Run's Budget runs out after the user, and users are left | the Indexer | Stops | After their Batch; if it ended early, as the row of the failure that ended it says (that user is also in `failures`) |
 | The shutdown signal | the Indexer | Stops; a Read in flight is dropped | The last Event handled; the Cursor they were given if their Read was dropped |
@@ -169,8 +171,8 @@ that user looks caught up on every Run (see "A Consumer never skips an Event").
   it was given is still the one to run from.
 - **A Stream consumer has one Checkpoint per user.** Run again while any user's Checkpoint
   moved and the Run did not stop: `outcome.checkpoints` differ from the users given, and
-  `outcome.stopped` is `None`. A Run that spent its Budget has users left: rotate the
-  Checkpoints and run again, while a Checkpoint moves. Store the Checkpoints of every Run, a
+  `outcome.stopped` is `None`. A Run that spent its Budget has users left: run again from
+  `outcome.next_users()`, while a Checkpoint moves. Store the Checkpoints of every Run, a
   stopped one's too.
 
 ```rust,ignore
@@ -189,14 +191,15 @@ loop {
 loop {
     let outcome = consumer.run(users.clone()).await?;
     let moved = outcome.checkpoints != users;
-    users = outcome.checkpoints; // store them, whatever `stopped` says
-    let Some((user_pubkey, reason)) = outcome.stopped else {
+    // Store `outcome.checkpoints`, whatever `stopped` says. The next Run reads the same
+    // Checkpoints, rotated past the user a stopped Run names.
+    users = outcome.next_users();
+    let Some((_, reason)) = outcome.stopped else {
         if moved {
             continue; // there may be more: run again
         }
         break; // caught up
     };
-    start_after(&mut users, &user_pubkey); // after every stop
     match reason {
         StopReason::BudgetSpent if moved => {} // users are left: run again
         StopReason::Homeserver(_) | StopReason::Protocol(_) => {
@@ -211,8 +214,7 @@ loop {
 }
 ```
 
-The `stream_consumer` example runs this loop, `start_after` included (see
-[`examples/`](examples/README.md)).
+The `stream_consumer` example runs this loop (see [`examples/`](examples/README.md)).
 
 Compare Cursors; `handled_events` is not the test. On a Feed consumer it can be zero while the
 Checkpoint moved (a Batch whose lines are no Event), and more than zero while the Checkpoint
@@ -237,17 +239,8 @@ sends Read after Read to a Homeserver that is down. An `HsError` carries the kin
 times inside that Read, so a Run that stopped as rate limited has already used those retries.
 
 **Start the next Run from the user after the one named.** A Stream consumer's `stopped`
-names the User pubkey the Run stopped at. Rotate the Checkpoints so that this user goes last:
-
-```rust,ignore
-// `users` holds the Checkpoints of the Run that stopped at `user_pubkey`. The same function
-// is in `examples/stream_consumer.rs`, where it is compiled.
-fn start_after(users: &mut [(PublicKey, EventCursor)], user_pubkey: &PublicKey) {
-    if let Some(i) = users.iter().position(|(user, _)| user == user_pubkey) {
-        users.rotate_left(i + 1);
-    }
-}
-```
+names the User pubkey the Run stopped at. `outcome.next_users()` returns the Checkpoints
+rotated so that this user goes last: give them to the next Run.
 
 Without it, a user whose Read fails with a `5xx` on every Run stops every Run at the same
 place, and the users after them are never read. With it, the next Run reads them first.
@@ -257,7 +250,7 @@ answers `503`:
 ```text
 run([A@10, B@20, C@30]) -> Ok(StreamOutcome {
     checkpoints: [A@15, B@20, C@30],
-    stopped: Some((B, Homeserver(..))),        // next Run: [C@30, A@15, B@20]
+    stopped: Some((B, Homeserver(..))),        // next_users(): [C@30, A@15, B@20]
     ..
 })
 ```
@@ -266,8 +259,9 @@ A `5xx` still stops the Run rather than moving on to the next user: it usually m
 Homeserver itself is struggling, and each further user would send it one more Read.
 
 `StopReason::Shutdown` and `StopReason::BudgetSpent` are your own limits and
-`StopReason::Panicked` your Handler's: there is nothing to back off. Rotate the Checkpoints
-after a `BudgetSpent` too, so that the next Run reads the users this one did not reach first.
+`StopReason::Panicked` your Handler's: there is nothing to back off. Run from
+`next_users()` after a `BudgetSpent` too, so that the next Run reads the users this one did not
+reach first.
 A Consumer does not run under a `Cycle`: a `Cycle` runs your own `Run`, one per Homeserver.
 An Indexer that follows many Homeservers that way learns how each Turn went from the
 `record_turn` hook, and skips the Homeservers in its backoff with the `should_skip` hook (see
@@ -467,6 +461,10 @@ as it was first extracted:
   handed the rest of its Batch. A Run that ends on its own is not affected.
 - `BuildError` is removed: `Cycle` has an associated `type Error`, returned by `build_run`,
   `homeservers` and `run`.
+- `FeedConsumerBuilder::build` and `StreamConsumerBuilder::build` take no argument. The
+  shutdown signal is set with the new, optional `shutdown(shutdown_rx)` on either builder; a
+  Consumer built without one never stops a Run for shutdown, as one given a signal whose
+  sender is gone already did.
 - `HsErrorKind::from_sdk` and `HsErrorKind::from_reqwest` are no longer public, and
   `HsErrorKind::from_status` takes the status as a `u16` instead of `reqwest::StatusCode`, so
   no public signature names a `reqwest` type.

@@ -1,28 +1,20 @@
 //! An Indexer's own [`Run`] over Event streams, under a [`Cycle`]: three Cycles over one
 //! Homeserver, each giving it one Turn, in which the Run reads one Batch of the Event stream
-//! of each of three User pubkeys.
+//! of each of three User pubkeys. It keeps its Cursors in memory.
 //!
-//! The Run applies the Protocol checks of an Event stream: [`check_stream_limit`] and
-//! [`check_stream_cursors`] on the whole Batch before it handles any Event, then
-//! [`check_stream_user_pubkey`] on each Event before it hands it to the Handler. A Stream
-//! consumer stops the Run on a Protocol violation; this Run reacts in its own way:
+//! Where a Stream consumer stops the Run on a Protocol violation, this one goes on to the
+//! next user, with that user's Cursor left before the violation:
 //!
-//! - **More Events than asked for, or a Cursor that does not advance:** it handles none
-//!   of the user's Batch, leaves their Cursor where it was, and goes on to the next user.
-//!   Today's [`WatcherClient`] cuts an Event stream at the limit, so with it
-//!   `check_stream_limit` finds no violation.
-//! - **An Event of another User pubkey:** it handles the user's Events before it, moves
-//!   their Cursor past them, and goes on to the next user.
+//! - **More Events than asked for, or a Cursor that does not advance**
+//!   ([`check_stream_limit`], [`check_stream_cursors`]): none of the Batch is handled.
+//!   Today's [`WatcherClient`] cuts an Event stream at the limit, so the first never fires.
+//! - **An Event of another User pubkey** ([`check_stream_user_pubkey`]): the Events before
+//!   it are handled.
 //!
-//! On each violation the user's Cursor stays before it, so every later Turn stops at the
-//! same place for as long as the Homeserver sends it. What becomes of such a user is the
-//! Indexer's choice.
-//!
-//! A failed Read is sorted by its [`HsErrorKind`], as a Stream consumer sorts it: a Read the
-//! Homeserver refused ends that user's Batch, their Cursor kept, and the Run goes on with the
-//! next user; a Homeserver that cannot be read fails the Run. The Run looks at the Cycle's
-//! shutdown signal before each user's Read, and keeps its Cursors in memory. From the
-//! workspace root:
+//! Every later Turn stops at the same place while the Homeserver sends it; what becomes of
+//! such a user is the Indexer's choice. A failed Read ends that user's Batch, as in a Stream
+//! consumer, unless the Homeserver is unavailable, which fails the Run. The Run looks at the
+//! Cycle's shutdown signal before each user's Read. From the workspace root:
 //!
 //! ```bash
 //! cargo run -p pubky-watcher --example stream_run_under_cycle
@@ -35,8 +27,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use pubky::{EventCursor, PublicKey};
 use pubky_watcher::{
-    check_stream_cursors, check_stream_limit, check_stream_user_pubkey, Cycle, HsErrorKind, Run,
-    RunOutcome, StreamEvent, StreamReader, WatcherClient, DEFAULT_STREAM_PATH,
+    check_stream_cursors, check_stream_limit, check_stream_user_pubkey, Cycle, Run, RunOutcome,
+    StreamEvent, StreamReader, WatcherClient, DEFAULT_STREAM_PATH,
 };
 use tokio::sync::{watch, Mutex};
 
@@ -85,10 +77,10 @@ impl Run<StreamEvent, BoxError> for PrintRun {
     }
 
     async fn run_internal(self: Arc<Self>) -> Result<RunOutcome, BoxError> {
-        // Copied out, so that the Cursor store is not locked while the Event streams are read.
-        let users = self.cursors.lock().await.clone();
-        for (user_pubkey, mut cursor) in users {
-            // The users read so far keep the Cursors stored for them.
+        // Locked for the whole Run: the Cycle makes one Run at a time.
+        let mut cursors = self.cursors.lock().await;
+        for (user_pubkey, cursor) in cursors.iter_mut() {
+            // The users read so far keep their moved Cursors.
             if *self.shutdown_rx.borrow() {
                 println!("Shutdown: the run stops");
                 break;
@@ -98,7 +90,7 @@ impl Run<StreamEvent, BoxError> for PrintRun {
                 .reader
                 .read_stream(
                     &self.hs_pubkey,
-                    &user_pubkey,
+                    user_pubkey,
                     cursor.id(),
                     EVENTS_PER_USER,
                     DEFAULT_STREAM_PATH,
@@ -106,18 +98,18 @@ impl Run<StreamEvent, BoxError> for PrintRun {
                 .await;
             let events = match read {
                 Ok(events) => events,
-                Err(error) if is_one_users_failure(&error.kind) => {
+                Err(error) if error.homeserver_unavailable() => return Err(error.into()),
+                Err(error) => {
                     println!("{}: read failed: {error}", user_pubkey.z32());
                     continue;
                 }
-                Err(error) => return Err(error.into()),
             };
 
             // Checked on the whole Batch before any Event is handled, so that a Batch with a
             // Protocol violation reaches no Handler and leaves the user's Cursor where it was.
-            let violation = check_stream_limit(&user_pubkey, EVENTS_PER_USER, &events)
+            let violation = check_stream_limit(user_pubkey, EVENTS_PER_USER, &events)
                 .err()
-                .or_else(|| check_stream_cursors(&user_pubkey, cursor, &events).err());
+                .or_else(|| check_stream_cursors(user_pubkey, *cursor, &events).err());
             if let Some(violation) = violation {
                 println!("{}: batch skipped: {violation}", user_pubkey.z32());
                 continue;
@@ -126,43 +118,16 @@ impl Run<StreamEvent, BoxError> for PrintRun {
             for event in &events {
                 // Checked per Event, so that the Events before one of another User pubkey
                 // are handled and their Cursor kept.
-                if let Err(violation) = check_stream_user_pubkey(&user_pubkey, event) {
+                if let Err(violation) = check_stream_user_pubkey(user_pubkey, event) {
                     println!("{}: batch ended early: {violation}", user_pubkey.z32());
                     break;
                 }
                 self.handle_event(event).await?;
-                cursor = EventCursor::new(event.cursor);
+                *cursor = EventCursor::new(event.cursor);
             }
-            // Looked up by User pubkey: another task may have changed the store meanwhile.
-            let mut cursors = self.cursors.lock().await;
-            let stored = cursors
-                .iter_mut()
-                .find(|(stored, _)| *stored == user_pubkey);
-            if let Some((_, stored_cursor)) = stored {
-                *stored_cursor = cursor;
-                println!("{}: cursor {}", user_pubkey.z32(), cursor.id());
-            }
+            println!("{}: cursor {}", user_pubkey.z32(), cursor.id());
         }
         Ok(RunOutcome::Completed)
-    }
-}
-
-/// Whether a failed Read of a user's Event stream is that user's failure, as a Stream
-/// consumer sorts it: a Read the Homeserver refused ends that user's Batch, and a Homeserver
-/// that cannot be read stops the Run. The `match` has no catch-all arm, so a kind added later
-/// does not compile until it is sorted here.
-fn is_one_users_failure(kind: &HsErrorKind) -> bool {
-    match kind {
-        HsErrorKind::NotFound(_)
-        | HsErrorKind::Rejected(..)
-        | HsErrorKind::TooLarge { .. }
-        | HsErrorKind::Malformed(_)
-        | HsErrorKind::Sdk(_) => true,
-        // The Client has already retried a rate-limited Read before it returns that kind.
-        HsErrorKind::Timeout
-        | HsErrorKind::Transport(_)
-        | HsErrorKind::ServerError(..)
-        | HsErrorKind::RateLimited(_) => false,
     }
 }
 
