@@ -32,7 +32,7 @@ struct PrintError;
 #[async_trait::async_trait]
 impl EventHandler<FeedEvent, PrintError> for Print {
     async fn handle(&self, event: &FeedEvent) -> Result<(), PrintError> {
-        println!("{} {}", event.event_type, event.uri);
+        println!("{} {}", event.event_type, event.uri());
         Ok(())
     }
 }

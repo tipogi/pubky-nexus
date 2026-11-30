@@ -27,10 +27,28 @@ pub const CURSOR_PREFIX: &str = "cursor: ";
 pub struct FeedEvent {
     /// `PUT` or `DEL`, as an [`EventType`].
     pub event_type: EventType,
-    /// The Resource's `pubky://` URI, as the Event line carries it.
+    /// The URI of the Event line it was parsed from, or the one [`Self::new`] was given,
+    /// unchanged.
+    uri: String,
+}
+
+impl FeedEvent {
+    /// The Event `event_type` on the Resource at `uri`. The URI is kept as given, unchecked:
+    /// [`Self::uri`] returns it unchanged, `pubky://` URI or not.
+    pub fn new(event_type: EventType, uri: impl Into<String>) -> Self {
+        Self {
+            event_type,
+            uri: uri.into(),
+        }
+    }
+
+    /// The Resource's `pubky://` URI, as the Homeserver sent it, on an Event parsed from an
+    /// Event line; on one built with [`Self::new`], the URI it was given, unchecked.
     /// A `PUT`'s Resource is read with
     /// [`ResourceReader::read_resource`](crate::ResourceReader::read_resource).
-    pub uri: String,
+    pub fn uri(&self) -> &str {
+        &self.uri
+    }
 }
 
 /// Parsing never fails: an empty line is [`EventLineOutcome::Skipped`], and a line that is
@@ -67,10 +85,7 @@ impl FromEventLine for FeedEvent {
             });
         }
 
-        Ok(EventLineOutcome::Parsed(Self {
-            event_type,
-            uri: uri.to_string(),
-        }))
+        Ok(EventLineOutcome::Parsed(Self::new(event_type, uri)))
     }
 }
 
@@ -189,16 +204,25 @@ mod tests {
         )
     }
 
+    // --- FeedEvent::new ---
+
+    /// A Feed event built without a Homeserver, as in an Indexer's Handler test, gives back
+    /// the Event type and the URI it was built with.
+    #[test]
+    fn a_built_feed_event_returns_its_event_type_and_uri() {
+        let event = FeedEvent::new(EventType::Del, "pubky://a/pub/x");
+
+        assert_eq!(event.event_type, EventType::Del);
+        assert_eq!(event.uri(), "pubky://a/pub/x");
+    }
+
     // --- FeedEvent::from_event_line ---
 
     #[test]
     fn put_and_del_lines_parse() {
         assert_eq!(
             parsed("PUT pubky://a/pub/x"),
-            FeedEvent {
-                event_type: EventType::Put,
-                uri: "pubky://a/pub/x".into()
-            }
+            FeedEvent::new(EventType::Put, "pubky://a/pub/x")
         );
         assert_eq!(parsed("DEL pubky://a/pub/x").event_type, EventType::Del);
     }
@@ -208,7 +232,7 @@ mod tests {
     #[test]
     fn the_uri_runs_from_the_first_space_to_the_end() {
         assert_eq!(
-            parsed("PUT pubky://a/pub/files/my holiday photo.jpg").uri,
+            parsed("PUT pubky://a/pub/files/my holiday photo.jpg").uri(),
             "pubky://a/pub/files/my holiday photo.jpg"
         );
     }

@@ -360,7 +360,7 @@ mod tests {
         assert!(outcome.completed);
         let events = handler.events.lock().unwrap();
         assert_eq!(events[0].event_type, EventType::Put);
-        assert_eq!(events[1].uri, "pubky://a/pub/y");
+        assert_eq!(events[1].uri(), "pubky://a/pub/y");
     }
 
     /// Unrecognized lines are skipped, and still let the Checkpoint move.

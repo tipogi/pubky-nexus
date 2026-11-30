@@ -32,12 +32,12 @@ struct ResourcePrintingHandler {
 #[async_trait]
 impl EventHandler<FeedEvent, BoxError> for ResourcePrintingHandler {
     async fn handle(&self, event: &FeedEvent) -> Result<(), BoxError> {
-        println!("{} {}", event.event_type, event.uri);
+        println!("{} {}", event.event_type, event.uri());
         if event.event_type != EventType::Put {
             return Ok(());
         }
 
-        let resource: PubkyResource = event.uri.parse()?;
+        let resource: PubkyResource = event.uri().parse()?;
         match self.client.read_resource(&resource).await {
             Ok(body) => {
                 let shown = &body[..body.len().min(PRINTED_BYTES)];

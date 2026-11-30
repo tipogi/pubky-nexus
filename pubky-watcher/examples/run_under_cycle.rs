@@ -46,7 +46,7 @@ impl Run<FeedEvent, BoxError> for PrintRun {
     }
 
     async fn handle(&self, event: &FeedEvent) -> Result<(), BoxError> {
-        println!("{} {}", event.event_type, event.uri);
+        println!("{} {}", event.event_type, event.uri());
         Ok(())
     }
 
