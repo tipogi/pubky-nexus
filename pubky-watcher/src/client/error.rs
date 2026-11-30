@@ -32,8 +32,9 @@ impl ClientError {
 /// A failed Read of a Homeserver, made through [`WatcherClient`](super::WatcherClient) or
 /// another implementation of the Client's Read traits.
 ///
-/// An Indexer chooses its own Retry policy, and how long to back a Homeserver off, by the
-/// [`kind`](Self::kind) of the failure.
+/// An Indexer chooses its own Retry policy by the [`kind`](Self::kind) of the failure. To
+/// back a Homeserver off, it asks [`Self::homeserver_unavailable`] first, which looks at
+/// which Read failed before the `kind`, and chooses how long by the `kind` only then.
 #[derive(Debug, Clone, thiserror::Error)]
 #[error("{op:?} {hs}: {kind}")]
 pub struct HsError {

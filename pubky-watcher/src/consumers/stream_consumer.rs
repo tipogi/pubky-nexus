@@ -1690,7 +1690,7 @@ mod tests {
         assert_eq!(outcome.checkpoints, users);
         assert_eq!(outcome.handled_events, 0);
         assert_eq!(reader.reads(), [(alice, 10)]);
-        logs_assert(|lines| an_error_line_contains(lines, "the handler panicked early"));
+        logs_assert(|lines| an_error_line_contains(lines, &["the handler panicked early"]));
     }
 
     /// A panic's message is logged as its first 256 bytes at most, cut on a char boundary.
@@ -1701,7 +1701,7 @@ mod tests {
         let _ = run_panicking_before_its_future(|| Box::new("€".repeat(100))).await;
 
         logs_assert(|lines| {
-            an_error_line_contains(lines, &"€".repeat(85))?;
+            an_error_line_contains(lines, &[&"€".repeat(85)])?;
             match lines.iter().find(|line| line.contains(&"€".repeat(86))) {
                 Some(line) => Err(format!("the message is not cut: {line}")),
                 None => Ok(()),
@@ -1715,7 +1715,7 @@ mod tests {
     async fn a_panic_with_no_text_is_logged_with_a_fixed_message() {
         let _ = run_panicking_before_its_future(|| Box::new(7_u8)).await;
 
-        logs_assert(|lines| an_error_line_contains(lines, "the panic carries no message"));
+        logs_assert(|lines| an_error_line_contains(lines, &["the panic carries no message"]));
     }
 
     /// Panics on every Read of an Event stream, as a bug outside the Handler would.
@@ -1736,14 +1736,16 @@ mod tests {
     }
 
     /// A panic outside the Handler still fails the Run with `WatcherError::Panicked`: it is
-    /// not taken for a Stop reason. It is logged at `error` as a task that could not be joined.
+    /// not taken for a Stop reason. It is logged at `error` as a task that could not be
+    /// joined, with the Homeserver and the error.
     #[tokio::test]
     #[tracing_test::traced_test]
     async fn a_panic_outside_the_handler_fails_the_run_and_is_logged_at_error() {
         let handler = recorder();
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
 
-        let result = Watcher::stream(PanickingReader, key())
+        let hs_pubkey = key();
+        let result = Watcher::stream(PanickingReader, hs_pubkey.clone())
             .handler(handler)
             .shutdown(shutdown_rx)
             .build()
@@ -1753,7 +1755,13 @@ mod tests {
 
         assert!(matches!(result, Err(WatcherError::Panicked)), "{result:?}");
         assert!(handler.cursors.lock().unwrap().is_empty());
-        logs_assert(|lines| an_error_line_contains(lines, "Run's task could not be joined"));
+        let homeserver = format!("homeserver={}", hs_pubkey.z32());
+        logs_assert(|lines| {
+            an_error_line_contains(
+                lines,
+                &["Run's task could not be joined", &homeserver, " error="],
+            )
+        });
     }
 
     /// A Handler error ends that user's Batch only: the Run lists the user with the Handler's

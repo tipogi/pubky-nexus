@@ -30,10 +30,14 @@ impl FeedEvent {
         }
     }
 
-    /// The Resource's `pubky://` URI, as the Homeserver sent it, on an Event parsed from an
-    /// Event line; on one built with [`Self::new`], the URI it was given, unchecked.
-    /// A `PUT`'s Resource is read with
-    /// [`ResourceReader::read_resource`](crate::ResourceReader::read_resource).
+    /// The URI the Event names its Resource by: the text the Homeserver sent, on an Event
+    /// parsed from an Event line; the URI [`Self::new`] was given, on one built with it.
+    ///
+    /// It is unchecked either way. The parser of an Event line rejects only a blank URI: it
+    /// checks neither the `pubky://` scheme nor the User pubkey the URI names. Parse it
+    /// before use, as a [`pubky::PubkyResource`]: that is what
+    /// [`ResourceReader::read_resource`](crate::ResourceReader::read_resource) takes to read
+    /// a `PUT`'s Resource.
     pub fn uri(&self) -> &str {
         &self.uri
     }
@@ -109,6 +113,15 @@ mod tests {
         assert_eq!(event.uri(), "pubky://a/pub/x");
     }
 
+    /// `new` checks nothing: a blank URI and one that is no `pubky://` URI come back as
+    /// given.
+    #[test]
+    fn a_built_feed_event_keeps_a_blank_or_non_pubky_uri_unchanged() {
+        for uri in [" ", "", "http://10.0.0.1/x"] {
+            assert_eq!(FeedEvent::new(EventType::Put, uri).uri(), uri, "{uri:?}");
+        }
+    }
+
     // --- FeedEvent::from_event_line ---
 
     #[test]
@@ -128,6 +141,17 @@ mod tests {
             parsed("PUT pubky://a/pub/files/my holiday photo.jpg").uri(),
             "pubky://a/pub/files/my holiday photo.jpg"
         );
+    }
+
+    /// The parser checks neither the scheme nor the user of a URI: an Event line whose URI is
+    /// no `pubky://` URI is an Event, with the text the Homeserver sent.
+    #[test]
+    fn a_uri_that_is_no_pubky_uri_parses_unchanged() {
+        assert_eq!(
+            parsed("PUT http://10.0.0.1/x"),
+            FeedEvent::new(EventType::Put, "http://10.0.0.1/x")
+        );
+        assert_eq!(parsed("DEL x").uri(), "x");
     }
 
     #[test]

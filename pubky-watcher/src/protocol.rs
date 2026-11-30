@@ -319,7 +319,8 @@ mod tests {
         );
     }
 
-    /// A Cursor that is no number is reported with the text the Homeserver sent.
+    /// A Cursor that is no number is reported with the text the Homeserver sent. A space
+    /// before or after the digits, and digits that are not ASCII, make it no number.
     #[test]
     fn a_cursor_that_is_no_number_is_malformed() {
         for (raw, sent) in [
@@ -327,6 +328,9 @@ mod tests {
             (vec!["PUT pubky://a/pub/x", "cursor: -1"], "-1"),
             (vec!["cursor: 18446744073709551616"], "18446744073709551616"),
             (vec!["cursor: "], ""),
+            (vec!["PUT pubky://a/pub/x", "cursor:  12"], " 12"),
+            (vec!["PUT pubky://a/pub/x", "cursor: 12 "], "12 "),
+            (vec!["PUT pubky://a/pub/x", "cursor: ١٢"], "١٢"),
         ] {
             assert_eq!(
                 closing_cursor(&raw, 10),
@@ -334,6 +338,16 @@ mod tests {
                 "{raw:?}"
             );
         }
+    }
+
+    /// A cursor line is parsed by the SDK's `EventCursor`, which takes a leading `+`: the
+    /// Batch closes with Cursor 12. A change of that parser fails here.
+    #[test]
+    fn a_cursor_with_a_leading_plus_sign_is_a_number() {
+        assert_eq!(
+            closing_cursor(&["PUT pubky://a/pub/x", "cursor: +12"], 10),
+            Ok(EventCursor::new(12))
+        );
     }
 
     /// A cursor line far past 4 KiB is kept cut to its first 4 KiB, so that the violation

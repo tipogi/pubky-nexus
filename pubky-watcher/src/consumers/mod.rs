@@ -137,6 +137,7 @@ pub struct Missing;
 /// # }
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 #[must_use = "the Outcome holds the Checkpoint to store: the next Run starts from it"]
 pub struct FeedOutcome {
     /// The Checkpoint: the Cursor the Run returns, with every Event before it handled. It is

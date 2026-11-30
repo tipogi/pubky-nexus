@@ -14,10 +14,15 @@
 //! # Catching up
 //!
 //! A Run reads one Batch, so an Indexer that is behind makes one Run after the other, as
-//! `main` does: **run again while the Checkpoint moves.** A Run that handled everything it
-//! read moves its Checkpoint exactly when its Batch had Events. A Checkpoint that moved may
-//! have more Events after it; one that stayed means the Homeserver had none, and the Indexer
-//! has caught up.
+//! `main` does: **run again while the Checkpoint moves, up to a bound of Runs.** A Run that
+//! handled everything it read moves its Checkpoint exactly when its Batch had Events. A
+//! Checkpoint that moved may have more Events after it; one that stayed means the Homeserver
+//! had none, and the Indexer has caught up.
+//!
+//! The bound is part of the loop. Without it the loop ends only when the Homeserver has no
+//! more Events, and a Homeserver that always answers with more keeps the Checkpoint moving
+//! on every Run. An Indexer bounds the Runs per Homeserver per round, as `RUNS` does here,
+//! and then goes on to its next Homeserver.
 //!
 //! - **A Run stopped by its shutdown signal** returns the Cursor it was given, so the same
 //!   test ends the loop.
@@ -59,7 +64,16 @@ impl EventHandler<FeedEvent, BoxError> for ResourcePrintingHandler {
             return Ok(());
         }
 
-        let resource: PubkyResource = event.uri().parse()?;
+        // The Homeserver sent the URI, and nothing has checked it. One that is no Resource's
+        // URI can never be handled, so `Ok` moves past the Event: an error would fail this Run,
+        // and every Run after it, at the same Batch.
+        let resource: PubkyResource = match event.uri().parse() {
+            Ok(resource) => resource,
+            Err(error) => {
+                println!("  not the URI of a Resource: {error}");
+                return Ok(());
+            }
+        };
         match self.client.read_resource(&resource).await {
             Ok(body) => {
                 let shown = &body[..body.len().min(PRINTED_BYTES)];
@@ -84,7 +98,7 @@ async fn main() -> Result<(), BoxError> {
 
     let mut checkpoint = EventCursor::new(0);
     for n in 1..=RUNS {
-        println!("Run {n}/{RUNS}, from cursor {}", checkpoint.id());
+        println!("Run {n}/{RUNS}, from cursor {checkpoint}");
         let outcome = consumer.run(checkpoint).await?;
         // An Indexer would store `outcome.checkpoint` here. Run again while it moves.
         if outcome.checkpoint == checkpoint {
@@ -95,6 +109,6 @@ async fn main() -> Result<(), BoxError> {
         checkpoint = outcome.checkpoint;
     }
 
-    println!("checkpoint: {}", checkpoint.id());
+    println!("checkpoint: {checkpoint}");
     Ok(())
 }

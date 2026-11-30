@@ -8,10 +8,8 @@
 //! into a Missing dependency or a Transient failure; the queue, its timing and its limits are
 //! the Indexer's.
 //!
-//! A Consumer ([`Watcher`](crate::Watcher)) has no Retry queue. When its Handler fails on an
-//! Event, a Feed consumer's Run fails, and the next one reads the Batch again from the
-//! Checkpoint the Indexer last stored. A Stream consumer ends that User pubkey's Batch at the
-//! Checkpoint of the last Event handled, so the next Run starts at the Event that failed.
+//! A Consumer ([`Watcher`](crate::Watcher)) has no Retry queue: what it does when its Handler
+//! fails on an Event is in the docs of [`EventHandler::handle`](crate::EventHandler::handle).
 
 use tracing::{debug, warn};
 
@@ -94,5 +92,162 @@ where
     } else {
         warn!(error = %error, "Transient error, queuing event for retry");
         queue.queue_transient_failure(event).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fmt;
+    use std::sync::Mutex;
+
+    use super::{dispatch_retryable_error, RetryQueue, RetryableError};
+    use crate::{EventType, FeedEvent};
+
+    /// A Handler's failure of each kind `dispatch_retryable_error` sorts, and the failure of
+    /// the Retry queue itself.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Failure {
+        StopNow,
+        NotWorthARetry,
+        MissingDependency,
+        Transient,
+        QueueDown,
+    }
+
+    impl fmt::Display for Failure {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "{self:?}")
+        }
+    }
+
+    impl RetryableError for Failure {
+        fn should_not_retry_now(&self) -> bool {
+            matches!(self, Self::StopNow)
+        }
+
+        fn is_missing_dependency(&self) -> bool {
+            matches!(self, Self::MissingDependency)
+        }
+
+        /// `StopNow` is not worth a Retry either, so it tells which check comes first.
+        fn should_enqueue_for_retry(&self) -> bool {
+            matches!(self, Self::MissingDependency | Self::Transient)
+        }
+    }
+
+    /// The method of the Retry queue an Event was queued with.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum QueuedAs {
+        MissingDependency,
+        TransientFailure,
+    }
+
+    /// A Retry queue that records what it is given, or fails when it is `down`.
+    #[derive(Default)]
+    struct Queue {
+        queued: Mutex<Vec<(QueuedAs, FeedEvent)>>,
+        down: bool,
+    }
+
+    impl Queue {
+        fn queue(&self, queued_as: QueuedAs, event: &FeedEvent) -> Result<(), Failure> {
+            if self.down {
+                return Err(Failure::QueueDown);
+            }
+            self.queued.lock().unwrap().push((queued_as, event.clone()));
+            Ok(())
+        }
+
+        fn queued(&self) -> Vec<(QueuedAs, FeedEvent)> {
+            self.queued.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl RetryQueue<FeedEvent, Failure> for Queue {
+        async fn queue_missing_dependency(&self, event: &FeedEvent) -> Result<(), Failure> {
+            self.queue(QueuedAs::MissingDependency, event)
+        }
+
+        async fn queue_transient_failure(&self, event: &FeedEvent) -> Result<(), Failure> {
+            self.queue(QueuedAs::TransientFailure, event)
+        }
+    }
+
+    fn event() -> FeedEvent {
+        FeedEvent::new(EventType::Put, "pubky://a/pub/x")
+    }
+
+    /// An error that should not be retried now is returned, so the caller stops its Batch,
+    /// and the Event is not queued. That check comes first: the error is not worth a Retry
+    /// either, and is not dropped as one.
+    #[tokio::test]
+    async fn an_error_that_should_not_be_retried_now_is_returned() {
+        let queue = Queue::default();
+
+        let result = dispatch_retryable_error(&event(), Failure::StopNow, Some(&queue)).await;
+
+        assert_eq!(result, Err(Failure::StopNow));
+        assert_eq!(queue.queued(), []);
+    }
+
+    /// An Event whose failure is not worth a Retry is dropped: it does not reach the Retry
+    /// queue, and the caller goes on with its Batch.
+    #[tokio::test]
+    async fn an_event_not_worth_a_retry_is_dropped() {
+        let queue = Queue::default();
+
+        let result =
+            dispatch_retryable_error(&event(), Failure::NotWorthARetry, Some(&queue)).await;
+
+        assert_eq!(result, Ok(()));
+        assert_eq!(queue.queued(), []);
+    }
+
+    /// Without a Retry queue, an Event worth a Retry is dropped, and the caller goes on with
+    /// its Batch.
+    #[tokio::test]
+    async fn without_a_queue_an_event_worth_a_retry_is_dropped() {
+        for failure in [Failure::MissingDependency, Failure::Transient] {
+            let result = dispatch_retryable_error(&event(), failure, None).await;
+
+            assert_eq!(result, Ok(()), "{failure}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_missing_dependency_is_queued_as_one() {
+        let queue = Queue::default();
+
+        let result =
+            dispatch_retryable_error(&event(), Failure::MissingDependency, Some(&queue)).await;
+
+        assert_eq!(result, Ok(()));
+        assert_eq!(queue.queued(), [(QueuedAs::MissingDependency, event())]);
+    }
+
+    #[tokio::test]
+    async fn a_transient_failure_is_queued_as_one() {
+        let queue = Queue::default();
+
+        let result = dispatch_retryable_error(&event(), Failure::Transient, Some(&queue)).await;
+
+        assert_eq!(result, Ok(()));
+        assert_eq!(queue.queued(), [(QueuedAs::TransientFailure, event())]);
+    }
+
+    /// A Retry queue that fails has its own error returned, in place of the Handler's.
+    #[tokio::test]
+    async fn the_error_of_a_queue_that_fails_is_returned() {
+        let queue = Queue {
+            down: true,
+            ..Queue::default()
+        };
+
+        for failure in [Failure::MissingDependency, Failure::Transient] {
+            let result = dispatch_retryable_error(&event(), failure, Some(&queue)).await;
+
+            assert_eq!(result, Err(Failure::QueueDown), "{failure}");
+        }
     }
 }

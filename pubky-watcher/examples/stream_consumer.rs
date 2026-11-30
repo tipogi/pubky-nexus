@@ -15,7 +15,8 @@
 //!
 //! A Run reads one Batch per user, so an Indexer that is behind makes one Run after the
 //! other, as `main` does: **run again while a Checkpoint moves and the Run did not stop**
-//! (`outcome.checkpoints` differ from the users given, and `outcome.stopped` is `None`).
+//! (`outcome.checkpoints` differ from the users given, and `outcome.stopped` is `None`),
+//! **up to a bound of Runs**.
 //! When nothing failed and nothing stopped the Run, a user's Checkpoint moves exactly when
 //! their Batch had Events. A Checkpoint that moved may have more Events after it; one that
 //! stayed means the Homeserver had none for that user, who has caught up. Store the
@@ -44,8 +45,13 @@
 //!   Indexer's own signal, or its Handler's panic. There is nothing to back off: end the
 //!   loop.
 //!
-//! `main` runs this loop. Its bound of three Runs (`RUNS`) is the demo's: the rules above
-//! end an Indexer's loop without it.
+//! # The bound of Runs
+//!
+//! `main` runs this loop for at most three Runs (`RUNS`). The bound is part of the loop.
+//! Without it the loop ends only when the Homeserver has no more Events for these users, and
+//! a Homeserver that always answers with more keeps a Checkpoint moving on every Run. An
+//! Indexer bounds the Runs per Homeserver per round, as `RUNS` does here, and then goes on
+//! to its next Homeserver.
 
 use std::time::Duration;
 
@@ -139,7 +145,7 @@ async fn main() -> Result<(), BoxError> {
     }
 
     for (user_pubkey, checkpoint) in &users {
-        println!("{}: checkpoint {}", user_pubkey.z32(), checkpoint.id());
+        println!("{}: checkpoint {checkpoint}", user_pubkey.z32());
     }
     Ok(())
 }

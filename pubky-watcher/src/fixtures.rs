@@ -37,12 +37,12 @@ pub(crate) fn not_advanced(
     }
 }
 
-/// Checks that one `ERROR` line of the captured logs contains `text`, for `logs_assert`: the
-/// `Err` says that none does.
-pub(crate) fn an_error_line_contains(lines: &[&str], text: &str) -> Result<(), String> {
+/// Checks that one `ERROR` line of the captured logs contains every one of `texts` (its
+/// message, a `field=value`), for `logs_assert`: the `Err` says that none does.
+pub(crate) fn an_error_line_contains(lines: &[&str], texts: &[&str]) -> Result<(), String> {
     lines
         .iter()
-        .any(|line| line.contains(" ERROR ") && line.contains(text))
+        .any(|line| line.contains(" ERROR ") && texts.iter().all(|text| line.contains(text)))
         .then_some(())
-        .ok_or(format!("no error line contains {text:?}"))
+        .ok_or(format!("no error line contains all of {texts:?}"))
 }

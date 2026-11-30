@@ -433,22 +433,31 @@ mod tests {
     }
 
     /// What a Run logs on its task is in the Run's span, `watcher.run`, which carries the
-    /// Run's label and its Homeserver.
+    /// Run's label and its Homeserver. The span is at `info`, so an Indexer that logs at
+    /// `info` keeps both on every line of a Run.
     #[tokio::test]
     #[tracing_test::traced_test]
     async fn a_run_logs_in_the_span_watcher_run() {
+        let (span_tx, span_rx) = oneshot::channel();
+
         let result = run_on_own_task::<Infallible>(
             "LoggingRun",
             Some("homeserver"),
             Duration::from_secs(60),
             async {
                 tracing::info!("logged by the run");
+                let span = tracing::Span::current();
+                let _ = span_tx.send(span.metadata().map(|span| (span.name(), *span.level())));
                 Ok(RunOutcome::Completed)
             },
         )
         .await;
 
         assert!(result.is_ok());
+        assert_eq!(
+            span_rx.await.unwrap(),
+            Some(("watcher.run", tracing::Level::INFO))
+        );
         let span = "watcher.run{service=LoggingRun homeserver=homeserver}";
         logs_assert(|lines| {
             lines
