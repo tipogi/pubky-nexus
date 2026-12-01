@@ -15,8 +15,8 @@ use nexus_watcher::events::retry::event::RetryEvent;
 use nexus_watcher::events::retry::{
     IndexKey, InitialBackoff, RedisRetryStore, RetryScheduler, RetryStore,
 };
+use nexus_watcher::events::Event;
 use nexus_watcher::events::{DefaultEventHandler, EventHandler};
-use nexus_watcher::events::{Event, ParseResult};
 use nexus_watcher::service::Cycle;
 use nexus_watcher::service::HsEventProcessorRunner;
 use nexus_watcher::service::KeyBasedEventProcessorRunner;
@@ -35,6 +35,7 @@ use pubky_social_specs::{
     PubkyId, PubkySocialFollow, PubkySocialPost, PubkySocialTag, PubkySocialUser, Root,
 };
 use pubky_testnet::Testnet;
+use pubky_watcher::run::{EventLineOutcome, FromEventLine};
 use pubky_watcher::WatcherClient;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -514,9 +515,9 @@ pub async fn retrieve_and_handle_event_line(
     homeserver_id: &PubkyId,
     event_handler: Arc<dyn EventHandler>,
 ) -> Result<(), EventProcessorError> {
-    match Event::parse_event(event_line)? {
-        ParseResult::Parsed(event) => event_handler.handle(&event, homeserver_id).await,
-        ParseResult::Skipped(_) | ParseResult::UnrecognizedUri { .. } => Ok(()),
+    match Event::from_event_line(event_line)? {
+        EventLineOutcome::Parsed(event) => event_handler.handle(&event, homeserver_id).await,
+        EventLineOutcome::Skipped | EventLineOutcome::Unrecognized { .. } => Ok(()),
     }
 }
 

@@ -10,7 +10,7 @@ use nexus_common::utils::test_utils::{default_ingestor_tests, random_pk, random_
 use nexus_common::WatcherConfig;
 use nexus_watcher::errors::{EventProcessorError, HsRequestError};
 use nexus_watcher::events::retry::{IndexKey, InitialBackoff, RetryScheduler, RetryStore};
-use nexus_watcher::events::{DefaultEventHandler, Event, EventHandler, ParseResult};
+use nexus_watcher::events::{DefaultEventHandler, Event, EventHandler};
 use nexus_watcher::service::{HsEventProcessor, Run, RunError};
 use pubky::Keypair;
 use pubky_social_specs::legacy_v0::traits::{HashId, TimestampId};
@@ -18,6 +18,7 @@ use pubky_social_specs::legacy_v0::{
     blob_uri_builder, file_uri_builder, post_uri_builder, PubkyAppBlob, PubkyAppFile, PubkyAppUser,
 };
 use pubky_social_specs::PubkyId;
+use pubky_watcher::run::{EventLineOutcome, FromEventLine};
 use pubky_watcher::HsErrorKind;
 use tokio::sync::watch;
 
@@ -1136,7 +1137,8 @@ async fn test_handler_from_config_resolves_homeservers_through_its_client() -> R
     config.stack.files_path = files.path().to_path_buf();
     let handler = DefaultEventHandler::from_config(&config, client.clone(), client);
 
-    let ParseResult::Parsed(event) = Event::parse_event(&format!("PUT {file_uri}"))? else {
+    let EventLineOutcome::Parsed(event) = Event::from_event_line(&format!("PUT {file_uri}"))?
+    else {
         panic!("the file event should parse");
     };
     let err = handler

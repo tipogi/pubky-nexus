@@ -32,7 +32,6 @@ use nexus_watcher::events::retry::{
     IndexKey, InitialBackoff, RedisRetryStore, RetryEvent, RetryProcessor, RetryScheduler,
     RetryStore, RETRY_MANAGER_EVENTS_INDEX, RETRY_MANAGER_PREFIX,
 };
-use nexus_watcher::events::EventType;
 use nexus_watcher::events::{handlers, DefaultEventHandler, EventHandler};
 use nexus_watcher::service::{HsEventProcessor, Run, RunOutcome};
 use pubky_social_specs::legacy_v0::traits::{HashId as _, TimestampId};
@@ -47,6 +46,7 @@ use pubky_social_specs::{
     tag_uri_builder as v1_tag_uri_builder, PubkyId, PubkySocialPost, PubkySocialPostKind,
     PubkySocialTag, PubkySocialUser, Root,
 };
+use pubky_watcher::EventType;
 use pubky_watcher::HsErrorKind;
 use std::sync::Arc;
 use tokio::sync::watch;
