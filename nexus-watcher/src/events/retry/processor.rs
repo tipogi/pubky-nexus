@@ -346,7 +346,7 @@ enum Unretryable {
     SkippedByDesign(SkipReason),
     /// Its address is not one Nexus recognises, for the reason given.
     UnrecognizedUri(String),
-    /// Its event type and URI don't make an event line.
+    /// Its URI names a `pubky.app` resource Nexus does not know.
     CorruptedLine,
     /// Its origin homeserver is no public key, so the event line can't be stored with it.
     OriginNotAKey,
@@ -382,7 +382,7 @@ fn event_line(retry_event: &RetryEvent) -> String {
 /// The event a queued entry asks to retry and the homeserver it was read from, whose key the
 /// event line is stored with, or why the entry can't be retried.
 fn retry_target(retry_event: &RetryEvent) -> Result<(Event, PubkyId), Unretryable> {
-    let event = match Event::parse_event(&event_line(retry_event)) {
+    let event = match Event::from_parts(retry_event.event_type, retry_event.event_uri.clone()) {
         Ok(ParseResult::Parsed(event)) => event,
         Ok(ParseResult::Skipped(reason)) => return Err(Unretryable::SkippedByDesign(reason)),
         Ok(ParseResult::UnrecognizedUri { reason, .. }) => {
@@ -457,16 +457,16 @@ mod tests {
     use super::*;
     use crate::events::gate::flip_profile_uri;
     use crate::events::retry::store::InMemoryRetryStore;
-    use crate::events::EventType;
     use nexus_common::db::{exec_single_row, queries};
     use nexus_common::models::user::{Epoch, UserDetails};
     use nexus_common::types::DynError;
     use nexus_common::utils::test_utils::random_pubky_id;
     use nexus_common::{StackConfig, StackManager};
+    use pubky_watcher::EventType;
     use tokio::sync::watch;
 
     /// Valid post URI (z32 user id + pubky.app post path) so
-    /// `Event::parse_event` yields `ParseResult::Parsed` without any stack.
+    /// `Event::from_parts` yields `ParseResult::Parsed` without any stack.
     const URI: &str =
         "pubky://uo7jgkykft4885n8cruizwy6khw71mnu5pq3ay9i8pw1ymcn85ko/pub/pubky.app/posts/clobberpst";
     /// Origin homeserver of the test entries: a valid key, or the processor removes the entry.

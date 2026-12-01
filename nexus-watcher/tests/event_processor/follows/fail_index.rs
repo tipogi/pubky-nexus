@@ -36,7 +36,7 @@ async fn test_homeserver_follow_cannot_complete() -> Result<()> {
         .create_follow(&follower_kp, &shadow_followee_id)
         .await?;
 
-    // Full URI required by Event::parse_event
+    // Full URI required by Event::from_event_line
     let follow_event = format!(
         "PUT {}",
         follow_uri_builder(follower_id.clone(), shadow_followee_id.clone())

@@ -9,7 +9,7 @@ pub mod target;
 mod translation;
 
 pub use classify::SkipReason;
-pub use event::{Event, EventType, ParseResult};
+pub use event::{Event, ParseResult};
 pub use target::EventTarget;
 
 use crate::errors::{EventProcessorError, HsRequestError};
@@ -20,7 +20,7 @@ use nexus_common::WatcherConfig;
 use opentelemetry::{global, metrics::Counter};
 use pubky::PubkyResource;
 use pubky_social_specs::PubkyId;
-use pubky_watcher::{HsOp, ResourceReader};
+use pubky_watcher::{EventType, HsOp, ResourceReader};
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, LazyLock},

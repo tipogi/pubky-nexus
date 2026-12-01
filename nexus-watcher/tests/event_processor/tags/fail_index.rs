@@ -50,7 +50,7 @@ async fn test_homeserver_tag_cannot_add_while_index() -> Result<()> {
 
     test.put(&shadow_user_kp, &tag_path, &tag).await?;
 
-    // Full URI required by Event::parse_event
+    // Full URI required by Event::from_event_line
     let tag_event = format!("PUT pubky://{shadow_user_id}/pub/pubky.app/tags/{tag_id}");
 
     let event_handler = test.event_processor_runner.event_handler.clone();
