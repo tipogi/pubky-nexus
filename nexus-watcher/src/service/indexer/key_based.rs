@@ -13,10 +13,8 @@ use opentelemetry::metrics::Counter;
 use opentelemetry::{global, KeyValue};
 use pubky::{EventCursor, PublicKey};
 use pubky_social_specs::PubkyId;
-use pubky_watcher::{
-    check_stream_cursors, check_stream_user_pubkey, HsOp, ProtocolViolation, StreamEvent,
-    StreamReader,
-};
+use pubky_watcher::protocol::{check_stream_cursors, check_stream_user_pubkey};
+use pubky_watcher::{HsOp, ProtocolViolation, StreamEvent, StreamReader};
 use tokio::sync::watch::Receiver;
 use tracing::{debug, error, info, warn};
 
@@ -252,7 +250,7 @@ impl KeyBasedEventProcessor {
         let hs_id: &str = self.homeserver_id.as_ref();
         let stream_events = self
             .client
-            .read_stream(hs_pk, user_pk, cursor.id(), self.limit, USER_EVENTS_PATH)
+            .read_stream(hs_pk, user_pk, cursor, self.limit, USER_EVENTS_PATH)
             .await?;
 
         let user_id = user_pk.z32();
@@ -278,7 +276,7 @@ impl KeyBasedEventProcessor {
             .await;
 
         if let Some(cursor_val) = latest_cursor {
-            if let Err(write_err) = UserHsCursor::write(&user_id, hs_id, cursor_val).await {
+            if let Err(write_err) = UserHsCursor::write(&user_id, hs_id, cursor_val.id()).await {
                 error!(
                     %user_id, %cursor_val, ?write_err,
                     "Best-effort cursor persist failed; events may be re-processed on next run",
@@ -306,7 +304,7 @@ impl KeyBasedEventProcessor {
         persisted_cursor: EventCursor,
         stream_events: Vec<StreamEvent>,
         deadline: Instant,
-    ) -> (Option<u64>, Result<(), EventProcessorError>) {
+    ) -> (Option<EventCursor>, Result<(), EventProcessorError>) {
         let user_id = user_pk.z32();
         if *self.shutdown_rx.borrow() {
             debug!(%user_id, "Shutdown detected; exiting event loop");
@@ -315,13 +313,15 @@ impl KeyBasedEventProcessor {
 
         if let Err(violation) = check_stream_cursors(user_pk, persisted_cursor, &stream_events) {
             let (cursor_floor, cursor) = match violation {
-                ProtocolViolation::CursorNotAdvanced { previous, got, .. } => (previous, got),
+                ProtocolViolation::CursorNotAdvanced { previous, got, .. } => {
+                    (previous.id(), got.id())
+                }
                 // Never reached: `check_stream_cursors` returns no other violation.
                 _ => (
                     persisted_cursor.id(),
                     stream_events
                         .first()
-                        .map_or(persisted_cursor.id(), |event| event.cursor),
+                        .map_or(persisted_cursor.id(), |event| event.cursor.id()),
                 ),
             };
             OUT_OF_ORDER_CURSOR_EXTERNAL_HS.add(1, &[KeyValue::new("hs_id", hs_id.to_string())]);
@@ -336,15 +336,13 @@ impl KeyBasedEventProcessor {
             );
         }
 
-        let mut latest_cursor: Option<u64> = None;
+        let mut latest_cursor: Option<EventCursor> = None;
 
         for stream_event in stream_events {
             if *self.shutdown_rx.borrow() {
                 debug!(%user_id, "Shutdown detected; exiting event loop");
                 break;
             }
-
-            let cursor_id = stream_event.cursor;
 
             // External homeservers must not index another user's URI.
             // Check the Event's User pubkey before [Event::from_stream_event],
@@ -371,7 +369,7 @@ impl KeyBasedEventProcessor {
                 Err(e) => {
                     error!(
                         %user_id,
-                        %cursor_id,
+                        cursor_id = %stream_event.cursor,
                         error = %e,
                         "Skipping unparseable stream event"
                     );
@@ -381,7 +379,7 @@ impl KeyBasedEventProcessor {
             // Advance after successful handling, unsupported resources, or
             // logged parse errors. UserIdMismatch and handler errors return
             // before this point, so their cursor is not persisted.
-            latest_cursor = Some(cursor_id);
+            latest_cursor = Some(stream_event.cursor);
 
             // Checked after an event, not before, so every fetched batch makes progress even
             // when the fetch alone spent the budget.

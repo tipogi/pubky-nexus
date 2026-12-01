@@ -3,15 +3,21 @@
 //! [`dispatch_retryable_error`].
 //!
 //! Implement it when the Consumers ([`Watcher`](crate::Watcher)) are not enough: your own
-//! Cursor store, your own Event type, Retry, or many Homeservers under a
-//! [`Cycle`](crate::Cycle).
+//! Cursor store, your own Event, Retry, or many Homeservers under a
+//! [`Cycle`](crate::cycle::Cycle). Implement [`FromEventLine`] when your Run reads the Event
+//! lines of an Events feed into your own Event.
+//!
+//! What else your own Run names is in the modules next to this one: the Protocol checks it
+//! applies to a Homeserver's answer in [`protocol`](crate::protocol), the Retry hooks in
+//! [`retry`](crate::retry), and the Cycle in [`cycle`](crate::cycle).
 
 use std::fmt::{Debug, Display};
 use std::{future::Future, sync::Arc, time::Duration};
 
-use tracing::{debug, error, trace, warn, Instrument};
+use tracing::{error, trace, warn, Instrument};
 
-use super::hooks::{EventLineOutcome, FromEventLine, RetryQueue, RetryableError};
+#[cfg(doc)]
+use crate::retry::dispatch_retryable_error;
 
 /// How long a Run may take before it is logged as slow, unless it sets its own
 /// ([`Run::slow_run_threshold`]).
@@ -54,45 +60,36 @@ impl<Err> RunError<Err> {
     }
 }
 
-/// Sorts `error`, a Handler's failure on `event`, with [`RetryableError`], and hands the
-/// Event to `queue` when it is worth a Retry.
-///
-/// - An error that should not be retried now is returned, so the caller stops its Batch.
-/// - One not worth a Retry is dropped.
-/// - Otherwise the Event is queued on `queue`, as a Missing dependency or as a Transient
-///   failure. Without a queue it is dropped.
-///
-/// Opt-in: call it from an overridden [`Run::handle_error`]. The default
-/// `handle_error` fails fast without requiring [`RetryableError`].
-pub async fn dispatch_retryable_error<E, Err>(
-    event: &E,
-    error: Err,
-    queue: Option<&dyn RetryQueue<E, Err>>,
-) -> Result<(), Err>
-where
-    E: Sync,
-    Err: RetryableError,
-{
-    if error.should_not_retry_now() {
-        warn!(error = %error, "Got should-not-retry-now error, stopping batch");
-        return Err(error);
-    }
+/// How one Event line parsed.
+/// Returned by [`FromEventLine::from_event_line`].
+#[derive(Debug)]
+pub enum EventLineOutcome<E> {
+    /// A line the Indexer handles.
+    /// Handed to [`Run::handle_event`].
+    Parsed(E),
+    /// A well-formed line the Indexer ignores.
+    /// Dropped silently by [`Run::handle_event_line`].
+    Skipped,
+    /// A line naming a Resource the Indexer does not recognise.
+    /// Logged and skipped by [`Run::handle_event_line`].
+    Unrecognized {
+        /// Why the Resource was not recognised, for the log.
+        /// Logged by [`Run::handle_event_line`].
+        reason: String,
+    },
+}
 
-    if !error.should_enqueue_for_retry() {
-        debug!(error = %error, "Error not worth retrying, skipping event");
-        return Ok(());
-    }
+/// Parses an Event line (`PUT <uri>` / `DEL <uri>`) into the Indexer's own Event. A line that
+/// cannot be parsed at all is an error; the Run logs it and moves on, since Event lines come
+/// from untrusted Homeservers.
+/// [`FeedEvent`](crate::FeedEvent) implements it.
+pub trait FromEventLine: Sized {
+    /// Why a line could not be parsed at all. Logged by [`Run::handle_event_line`], never
+    /// returned to the caller.
+    type Error: std::fmt::Display;
 
-    let Some(queue) = queue else {
-        return Ok(());
-    };
-
-    if error.is_missing_dependency() {
-        queue.queue_missing_dependency(event).await
-    } else {
-        warn!(error = %error, "Transient error, queuing event for retry");
-        queue.queue_transient_failure(event).await
-    }
+    /// Parses `line`, one of a Batch's [`FeedBatch::event_lines`](crate::protocol::FeedBatch).
+    fn from_event_line(line: &str) -> Result<EventLineOutcome<Self>, Self::Error>;
 }
 
 /// A Run: one pass over one Homeserver, in which Events are read from a Cursor and each is
@@ -100,8 +97,8 @@ where
 /// implementation watches.
 ///
 /// An implementation is one Run: a Consumer makes one per call, and a
-/// [`Cycle`](crate::Cycle) builds one per Turn and uses it once. Generic over the Indexer's
-/// Event type `E` and error type `Err`.
+/// [`Cycle`](crate::cycle::Cycle) builds one per Turn and uses it once. Generic over its Event
+/// `E` and error type `Err`.
 #[async_trait::async_trait]
 pub trait Run<E, Err>: Send + Sync + 'static
 where
@@ -306,7 +303,7 @@ where
 {
     let homeserver = hs_pubkey.map(tracing::field::display);
     let span = tracing::info_span!(
-        "event_processor.run",
+        "watcher.run",
         service = %instance_name,
         homeserver,
     );
@@ -323,7 +320,7 @@ where
                 service = %instance_name,
                 homeserver,
                 running_for_secs = started.elapsed().as_secs(),
-                "Event processor run is slow; waiting for it to finish"
+                "Run is slow; waiting for it to end"
             ),
         }
     };
@@ -341,7 +338,7 @@ where
                 service = %instance_name,
                 homeserver,
                 error = ?je,
-                "Event processor JoinError"
+                "Run's task could not be joined"
             )
         })
         .map_err(|_| Panicked)?;
@@ -351,7 +348,7 @@ where
             service = %instance_name,
             homeserver,
             error = ?e,
-            "Event processor failed"
+            "Run failed"
         );
     }
     Ok(result)
@@ -419,7 +416,9 @@ mod tests {
         logs_assert(|lines| {
             let warned: Vec<_> = lines
                 .iter()
-                .filter(|line| line.contains(" WARN ") && line.contains("run is slow"))
+                .filter(|line| {
+                    line.contains(" WARN ") && line.contains("Run is slow; waiting for it to end")
+                })
                 .collect();
             for (line, secs) in warned.iter().zip([60, 120, 180, 240]) {
                 if !line.contains(&format!("running_for_secs={secs}")) {
@@ -430,6 +429,42 @@ mod tests {
                 4 => Ok(()),
                 n => Err(format!("expected 4 slow-run warnings, got {n}")),
             }
+        });
+    }
+
+    /// What a Run logs on its task is in the Run's span, `watcher.run`, which carries the
+    /// Run's label and its Homeserver. The span is at `info`, so an Indexer that logs at
+    /// `info` keeps both on every line of a Run.
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn a_run_logs_in_the_span_watcher_run() {
+        let (span_tx, span_rx) = oneshot::channel();
+
+        let result = run_on_own_task::<Infallible>(
+            "LoggingRun",
+            Some("homeserver"),
+            Duration::from_secs(60),
+            async {
+                tracing::info!("logged by the run");
+                let span = tracing::Span::current();
+                let _ = span_tx.send(span.metadata().map(|span| (span.name(), *span.level())));
+                Ok(RunOutcome::Completed)
+            },
+        )
+        .await;
+
+        assert!(result.is_ok());
+        assert_eq!(
+            span_rx.await.unwrap(),
+            Some(("watcher.run", tracing::Level::INFO))
+        );
+        let span = "watcher.run{service=LoggingRun homeserver=homeserver}";
+        logs_assert(|lines| {
+            lines
+                .iter()
+                .any(|line| line.contains(span) && line.contains("logged by the run"))
+                .then_some(())
+                .ok_or(format!("no line logged by the run is in the span {span}"))
         });
     }
 }

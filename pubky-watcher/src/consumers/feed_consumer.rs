@@ -9,10 +9,9 @@ use super::{
     run_consumer, validate_limit, ConfigError, FeedOutcome, Missing, WatcherError,
     DEFAULT_EVENTS_LIMIT,
 };
-use crate::feed::{FeedBatch, FeedEvent};
-use crate::hooks::{EventHandler, EventLineOutcome, FromEventLine};
-use crate::run::{Run, RunOutcome};
-use crate::FeedReader;
+use crate::protocol::FeedBatch;
+use crate::run::{EventLineOutcome, FromEventLine, Run, RunOutcome};
+use crate::{EventHandler, FeedEvent, FeedReader};
 
 /// Builds a [`FeedConsumer`]: see [`Watcher::feed`](super::Watcher::feed). It sets the
 /// Handler ([`Self::handler`]), the events limit ([`Self::events_limit`]) and the shutdown
@@ -118,13 +117,19 @@ where
     /// The Batch's Cursor is checked before any Event is handled, with the Protocol check
     /// [`FeedBatch::closing_cursor`]: it must be a number, a Batch with Events must close with
     /// one that advances past `cursor`, and a Batch with no Events must not move it. A Protocol
-    /// violation fails the Run with [`WatcherError::Protocol`]. An idle Homeserver answers no Events, and the Cursor
-    /// stays where it was. A Handler error fails the Run.
+    /// violation fails the Run with [`WatcherError::Protocol`]. An Events feed that answers
+    /// with a failed status, or with a Batch over the size cap, is no Protocol violation: the
+    /// Read fails with an [`HsError`](crate::HsError), and the Run with
+    /// [`WatcherError::Homeserver`]. An idle Homeserver answers no Events, and the Cursor stays
+    /// where it was. A Handler error fails the Run.
+    ///
+    /// The loop that catches up, one Run after the other, and when to back the Homeserver off
+    /// instead, are in the crate's `feed_consumer` example (`examples/feed_consumer.rs`).
     ///
     /// # Cancel safety
     ///
     /// Dropping the returned future aborts the Run's task, and its Checkpoint is lost: see
-    /// [`run_on_own_task`](crate::run_on_own_task#cancel-safety). To end a Run and keep its
+    /// [`run_on_own_task`](crate::run::run_on_own_task#cancel-safety). To end a Run and keep its
     /// Checkpoint, use the shutdown signal ([`FeedConsumerBuilder::shutdown`]).
     pub async fn run(&self, cursor: EventCursor) -> Result<FeedOutcome, WatcherError<Err>> {
         let run = Arc::new(FeedRun {
@@ -167,8 +172,10 @@ where
             .map_err(WatcherError::Handler)
     }
 
+    // Never called: `FeedConsumer::run` runs `read` on its own task, so that it can return
+    // the `FeedOutcome`. `FeedRun` is a `Run` only to hand each Event to the Handler in
+    // `Run::handle_event`'s span.
     async fn run_internal(self: Arc<Self>) -> Result<RunOutcome, WatcherError<Err>> {
-        self.read().await?;
         Ok(RunOutcome::Completed)
     }
 }
@@ -190,7 +197,7 @@ where
         );
         let lines = config
             .reader
-            .read_feed(&config.hs_pubkey, self.cursor.id(), config.events_limit)
+            .read_feed(&config.hs_pubkey, self.cursor, config.events_limit)
             .await?;
         if lines.is_empty() {
             debug!("No new events");
@@ -234,7 +241,7 @@ mod tests {
     use pubky::{EventCursor, Keypair, PublicKey};
     use tokio::sync::watch;
 
-    use crate::fixtures::leak;
+    use crate::fixtures::{leak, not_advanced};
     use crate::{
         ConfigError, EventHandler, EventType, FeedEvent, FeedReader, HsError, HsErrorKind, HsOp,
         ProtocolViolation, Watcher, WatcherError,
@@ -270,10 +277,10 @@ mod tests {
         async fn read_feed(
             &self,
             _hs_pubkey: &PublicKey,
-            cursor: u64,
+            cursor: EventCursor,
             limit: u16,
         ) -> Result<Vec<String>, HsError> {
-            self.reads.lock().unwrap().push((cursor, limit));
+            self.reads.lock().unwrap().push((cursor.id(), limit));
             Ok(self.lines.clone())
         }
     }
@@ -286,7 +293,7 @@ mod tests {
         async fn read_feed(
             &self,
             hs_pubkey: &PublicKey,
-            _cursor: u64,
+            _cursor: EventCursor,
             _limit: u16,
         ) -> Result<Vec<String>, HsError> {
             Err(HsError::new(
@@ -360,7 +367,7 @@ mod tests {
         assert!(outcome.completed);
         let events = handler.events.lock().unwrap();
         assert_eq!(events[0].event_type, EventType::Put);
-        assert_eq!(events[1].uri, "pubky://a/pub/y");
+        assert_eq!(events[1].uri(), "pubky://a/pub/y");
     }
 
     /// Unrecognized lines are skipped, and still let the Checkpoint move.
@@ -394,11 +401,6 @@ mod tests {
     /// moves without Events fails the Run before any Event is handled.
     #[tokio::test]
     async fn a_batch_with_a_bad_cursor_fails_before_any_event() {
-        let not_advanced = |got| ProtocolViolation::CursorNotAdvanced {
-            user_pubkey: None,
-            previous: 10,
-            got,
-        };
         for (lines, expected) in [
             (
                 vec!["PUT pubky://a/pub/x"],
@@ -408,13 +410,19 @@ mod tests {
                 vec!["PUT pubky://a/pub/x", "cursor: nope"],
                 ProtocolViolation::MalformedCursor { raw: "nope".into() },
             ),
-            (vec!["PUT pubky://a/pub/x", "cursor: 10"], not_advanced(10)),
-            (vec!["PUT pubky://a/pub/x", "cursor: 9"], not_advanced(9)),
+            (
+                vec!["PUT pubky://a/pub/x", "cursor: 10"],
+                not_advanced(None, 10, 10),
+            ),
+            (
+                vec!["PUT pubky://a/pub/x", "cursor: 9"],
+                not_advanced(None, 10, 9),
+            ),
             (
                 vec!["cursor: 11"],
                 ProtocolViolation::CursorMovedWithoutEvents {
-                    requested: 10,
-                    got: 11,
+                    requested: EventCursor::new(10),
+                    got: EventCursor::new(11),
                 },
             ),
         ] {
@@ -476,9 +484,11 @@ mod tests {
         assert!(reader.reads.lock().unwrap().is_empty());
     }
 
-    /// A failed Read or a failed Handler fails the Run.
+    /// A failed Read or a failed Handler fails the Run, and each failed Run is logged at
+    /// `error`, with its Homeserver and its error.
     #[tokio::test]
-    async fn a_failed_read_or_handler_fails_the_run() {
+    #[tracing_test::traced_test]
+    async fn a_failed_read_or_handler_fails_the_run_and_is_logged_at_error() {
         let error = run(Down, leak(Recorder::default()), 10).await.unwrap_err();
         assert!(
             matches!(&error, WatcherError::Homeserver(e) if e.op == HsOp::ReadFeed),
@@ -496,6 +506,20 @@ mod tests {
             "{error:?}"
         );
         assert_eq!(error.to_string(), "handler failed on event 1");
+        logs_assert(|lines| {
+            let failed_runs = lines.iter().filter(|line| {
+                line.contains(" ERROR ")
+                    && ["Run failed", " homeserver=", " error="]
+                        .iter()
+                        .all(|text| line.contains(text))
+            });
+            match failed_runs.count() {
+                2 => Ok(()),
+                n => Err(format!(
+                    "expected 2 \"Run failed\" error lines with a homeserver and an error, got {n}"
+                )),
+            }
+        });
     }
 
     /// A Handler panic fails a Feed consumer's Run with `WatcherError::Panicked`, so it
@@ -520,7 +544,7 @@ mod tests {
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
         let reader = Lines::new(&[]);
 
-        Watcher::feed(reader, hs_pubkey())
+        let _ = Watcher::feed(reader, hs_pubkey())
             .handler(leak(Recorder::default()))
             .events_limit(7)
             .shutdown(shutdown_rx.clone())

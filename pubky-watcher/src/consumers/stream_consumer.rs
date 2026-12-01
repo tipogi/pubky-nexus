@@ -16,14 +16,11 @@ use tracing::{debug, error, info, warn};
 use super::{
     run_consumer, validate_limit, ConfigError, Missing, WatcherError, DEFAULT_EVENTS_LIMIT,
 };
-use crate::hooks::EventHandler;
+use crate::protocol::{check_stream_cursors, check_stream_limit, check_stream_user_pubkey};
 use crate::run::{Run, RunOutcome};
 #[cfg(doc)]
 use crate::HsErrorKind;
-use crate::{
-    check_stream_cursors, check_stream_limit, check_stream_user_pubkey, HsError, ProtocolViolation,
-    StreamEvent, StreamReader,
-};
+use crate::{EventHandler, HsError, ProtocolViolation, StreamEvent, StreamReader};
 
 /// The path an Event stream is read under when the builder sets none: everything its User
 /// pubkey publishes.
@@ -202,8 +199,43 @@ impl<Err> Config<Err> {
 /// wrong with a user, with the Homeserver or in the Handler, so the Checkpoints are not lost:
 /// what went wrong is in [`Self::failures`] and [`Self::stopped`]. Only a Run that fails
 /// loses them, as [`StreamConsumer::run`] says under "Errors". `Err` is the Handler's error.
+///
+/// Bind it and store its Checkpoints, as the example on
+/// [`Watcher::stream`](super::Watcher::stream) does. An Outcome left unused is a warning, as
+/// its Checkpoints are lost with it. With the warning denied, this does not compile:
+///
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// # use pubky::{EventCursor, PublicKey};
+/// # use pubky_watcher::{StreamConsumer, WatcherError};
+/// # async fn example(
+/// #     consumer: StreamConsumer<String>,
+/// #     users: Vec<(PublicKey, EventCursor)>,
+/// # ) -> Result<(), WatcherError<String>> {
+/// consumer.run(users).await?;
+/// # Ok(())
+/// # }
+/// ```
+///
+/// # Which failure belongs to whom
+///
+/// A failure that belongs to one user ends that user's Batch, and the next user is read. One
+/// that belongs to the Homeserver stops the Run at that user, as does a Handler panic. The
+/// Indexer's own limits, a spent Budget and the shutdown signal, stop the Run too, and are
+/// not failures.
+///
+/// | What happened | Belongs to | The Run | Where it is | That user's Checkpoint |
+/// |---|---|---|---|---|
+/// | The Homeserver refused the user's Read ([`HsError::homeserver_unavailable`] is `false`) | the user | ends their Batch | [`Self::failures`], as [`WatcherError::Homeserver`] | the Cursor they were given |
+/// | The Handler failed on one of the user's Events | the user | ends their Batch | [`Self::failures`], as [`WatcherError::Handler`] | the last Event handled |
+/// | The Handler panicked on one of the user's Events | the Indexer | stops | [`Self::stopped`], as [`StopReason::Panicked`] | the last Event handled |
+/// | The Homeserver is unavailable ([`HsError::homeserver_unavailable`] is `true`) | the Homeserver | stops | [`Self::stopped`], as [`StopReason::Homeserver`] | the Cursor they were given |
+/// | A Protocol violation, of any kind | the Homeserver | stops | [`Self::stopped`], as [`StopReason::Protocol`] | the Cursor they were given |
+/// | The Run's Budget ran out after the user, and users were left | the Indexer | stops | [`Self::stopped`], as [`StopReason::BudgetSpent`] | after their Batch; if it ended early, as the row of the failure that ended it says |
+/// | The shutdown signal | the Indexer | stops | [`Self::stopped`], as [`StopReason::Shutdown`] | the last Event handled; the Cursor they were given if their Read was dropped |
 #[derive(Debug)]
 #[non_exhaustive]
+#[must_use = "the Outcome holds one Checkpoint per User pubkey to store: the next Run starts from them"]
 pub struct StreamOutcome<Err> {
     /// One Checkpoint per User pubkey the Run was given, in the order given: the Cursor with
     /// every Event of that User pubkey before it handled. They are the ones an Indexer may
@@ -211,27 +243,26 @@ pub struct StreamOutcome<Err> {
     /// [`Self::next_users`], the same Checkpoints rotated past the user a stopped Run names.
     ///
     /// A Checkpoint moves after each Event the Handler handled, and never past an Event it
-    /// did not handle. A user listed in [`Self::failures`] for a Handler error stays at the
-    /// last Event handled, as does the user a Handler panic, the shutdown signal or a spent
-    /// Budget stopped the Run at ([`Self::stopped`]). A user whose Read failed, whose answer
-    /// was a Protocol violation, whose Read the shutdown signal dropped, or who was not read
-    /// because the Run stopped before them, keeps the Cursor they were given.
+    /// did not handle, as [`EventHandler::handle`] says under "A Consumer never skips an
+    /// Event". Where each failure and each stop leaves that user's Checkpoint is the last
+    /// column of ["Which failure belongs to whom"](Self#which-failure-belongs-to-whom). A
+    /// user who was not read because the Run stopped before them keeps the Cursor they were
+    /// given.
     ///
     /// The one thing a Checkpoint moves past unhandled is a stream event the SDK cannot read
     /// (no valid path or Cursor line, a type other than `PUT` or `DEL`, a `PUT` without a valid
-    /// content hash): the SDK drops it before the Consumer sees it, and the Checkpoint moves
-    /// past it with the next Event of that user's Batch. A Batch made only of such events
-    /// holds no Event, so that user's Checkpoint stays, and they look caught up.
+    /// content hash): the SDK drops it before the Consumer sees it, and logs it at `error`
+    /// ("Failed to parse SSE event, skipping"). The Checkpoint moves past it with the next
+    /// Event of that user's Batch. A Batch made only of such events holds no Event, so that
+    /// user's Checkpoint stays: they are in neither [`Self::failures`] nor [`Self::stopped`],
+    /// and look caught up on every Run.
     pub checkpoints: Vec<(PublicKey, EventCursor)>,
     /// Each User pubkey whose Batch ended early while the Run went on to the next user, with
-    /// the error that ended it, in the order read. Only two variants of [`WatcherError`]
-    /// appear here:
-    ///
-    /// - [`WatcherError::Homeserver`]: the Homeserver refused the Read of that user's Event
-    ///   stream, with an [`HsErrorKind`] of `NotFound`, `Rejected` (every status, `408`
-    ///   included), `TooLarge`, `Malformed` or `Sdk`.
-    /// - [`WatcherError::Handler`]: the Handler failed on one of that user's Events, with the
-    ///   Handler's own error.
+    /// the error that ended it, in the order read: the failures that belong to the user in
+    /// ["Which failure belongs to whom"](Self#which-failure-belongs-to-whom). Only two
+    /// variants of [`WatcherError`] appear here: [`WatcherError::Homeserver`], with an
+    /// [`HsErrorKind`] of `NotFound`, `Rejected` (every status, `408` included), `TooLarge`,
+    /// `Malformed` or `Sdk`, and [`WatcherError::Handler`], with the Handler's own error.
     ///
     /// The failure that stops a Run is in [`Self::stopped`] only, never here. A spent Budget
     /// is not a failure: the user it stops the Run at ([`StopReason::BudgetSpent`]) is also
@@ -285,14 +316,18 @@ pub enum StopReason {
     /// Indexer's own stop, and says nothing about the Homeserver.
     ///
     /// The Run sees it before each user, before each Event, and while a Read is in flight. A
-    /// Read in flight is dropped, and the user [`StreamOutcome::stopped`] names keeps the
-    /// Cursor they were given. A Handler call is never cut short: that user's Checkpoint is
-    /// the last Event handled.
+    /// Read in flight is dropped, not waited for, and the user [`StreamOutcome::stopped`]
+    /// names keeps the Cursor they were given. A Handler call is never cut short: that user's
+    /// Checkpoint is the last Event handled.
     Shutdown,
     /// The Homeserver could not be read, with the [`HsError`] of the Read that failed. Its
     /// [`HsErrorKind`] is `Timeout`, `Transport`, `ServerError` or `RateLimited`; the Client
     /// has already retried a rate-limited Read before it returns that kind. Any other kind
     /// ends one user's Batch and is listed in [`StreamOutcome::failures`].
+    ///
+    /// The Run does not go on to the next user: each of these kinds says the Homeserver
+    /// itself is unavailable ([`HsError::homeserver_unavailable`]), and each further user
+    /// would send it one more Read.
     Homeserver(HsError),
     /// The Homeserver's answer was a Protocol violation, as the [`ProtocolViolation`] says:
     /// none of its Events is handled, and the Run reads nothing more from that Homeserver.
@@ -338,25 +373,11 @@ where
     ///
     /// The Run returns `Ok` with every Checkpoint whatever went wrong with a user, with the
     /// Homeserver or in the Handler, so a plain `?` keeps them; only a Run that fails loses
-    /// them (see "Errors"). What went wrong is in the [`StreamOutcome`]:
-    ///
-    /// - **A failure that belongs to one user ends that user's Batch only**, and the next
-    ///   user is read: a Read the Homeserver refused, or a Handler error. Each such user is
-    ///   listed in [`StreamOutcome::failures`].
-    /// - **A failure that belongs to the Homeserver stops the Run**, and the users after it
-    ///   are not read: a Homeserver that cannot be read, or a Protocol violation.
-    ///   [`StreamOutcome::stopped`] names the user the Run stopped at and says why, as a
-    ///   [`StopReason`], as it does for the shutdown signal
-    ///   ([`StreamConsumerBuilder::shutdown`]).
-    /// - **A Handler panic stops the Run** at that user, with [`StopReason::Panicked`]. The
-    ///   user's Checkpoint is the last Event handled before the panic, and the users after
-    ///   them are not read. Only a panic that unwinds is caught: see
-    ///   [`StopReason::Panicked`].
-    /// - **A spent Budget stops the Run** after the user just read, with
-    ///   [`StopReason::BudgetSpent`], when users are left
-    ///   ([`StreamConsumerBuilder::budget`]; a Run has none unless it is set).
-    /// - **The shutdown signal stops the Run**, with [`StopReason::Shutdown`], also while a
-    ///   Read is in flight: the Read is dropped, and the Run does not wait for it.
+    /// them (see "Errors"). What went wrong is in the [`StreamOutcome`]: what ended one user's
+    /// Batch in [`StreamOutcome::failures`], and what stopped the Run, with the user it
+    /// stopped at, in [`StreamOutcome::stopped`].
+    /// ["Which failure belongs to whom"](StreamOutcome#which-failure-belongs-to-whom) says
+    /// which is which, and where each leaves that user's Checkpoint.
     ///
     /// An Event stream's Batch is checked whole before any of its Events is handled, by the
     /// Protocol checks in this order: [`check_stream_limit`] (no more Events than asked for),
@@ -367,6 +388,10 @@ where
     ///
     /// A Run with no users is a normal Run: it returns `Ok` with nothing read, nothing
     /// handled and no [`StreamOutcome::stopped`].
+    ///
+    /// The loop that catches up, one Run after the other, and when to back off a Homeserver
+    /// that stopped a Run, are in the crate's `stream_consumer` example
+    /// (`examples/stream_consumer.rs`).
     ///
     /// # Errors
     ///
@@ -382,7 +407,7 @@ where
     /// # Cancel safety
     ///
     /// Dropping the returned future aborts the Run's task, and its Checkpoints are lost: see
-    /// [`run_on_own_task`](crate::run_on_own_task#cancel-safety). To end a Run and keep its
+    /// [`run_on_own_task`](crate::run::run_on_own_task#cancel-safety). To end a Run and keep its
     /// Checkpoints, use the shutdown signal ([`StreamConsumerBuilder::shutdown`]).
     pub async fn run(
         &self,
@@ -448,7 +473,7 @@ where
                 error!(
                     homeserver = %self.config.hs_pubkey_z32,
                     user = %event.user_pubkey().z32(),
-                    cursor = event.cursor,
+                    cursor = event.cursor.id(),
                     panic = ?panic_message(&*payload),
                     "The handler panicked; the run stops"
                 );
@@ -538,7 +563,7 @@ where
         let read = config.reader.read_stream(
             &config.hs_pubkey,
             user_pubkey,
-            cursor.id(),
+            cursor,
             config.events_limit,
             &config.path,
         );
@@ -563,7 +588,7 @@ where
                     HandlerFailure::Error(error) => BatchEnd::Failed(WatcherError::Handler(error)),
                     HandlerFailure::Panicked => BatchEnd::Stopped(StopReason::Panicked),
                 })?;
-            *checkpoint = EventCursor::new(event.cursor);
+            *checkpoint = event.cursor;
             *handled_events += 1;
         }
 
@@ -663,7 +688,7 @@ mod tests {
     use pubky::{EventCursor, PublicKey};
     use tokio::sync::{watch, Notify};
 
-    use crate::fixtures::{event, key, leak};
+    use crate::fixtures::{an_error_line_contains, event, key, leak, not_advanced};
     use crate::{
         ConfigError, EventHandler, FeedConsumer, HsError, HsErrorKind, HsOp, ProtocolViolation,
         StopReason, StreamConsumer, StreamEvent, StreamOutcome, StreamReader, Watcher,
@@ -734,13 +759,13 @@ mod tests {
             &self,
             hs_pubkey: &PublicKey,
             user_pubkey: &PublicKey,
-            cursor: u64,
+            cursor: EventCursor,
             limit: u16,
             path: &str,
         ) -> Result<Vec<StreamEvent>, HsError> {
             self.requests.lock().unwrap().push((
                 user_pubkey.clone(),
-                cursor,
+                cursor.id(),
                 limit,
                 path.to_string(),
             ));
@@ -769,19 +794,20 @@ mod tests {
     #[async_trait::async_trait]
     impl EventHandler<StreamEvent, String> for &'static Recorder {
         async fn handle(&self, event: &StreamEvent) -> Result<(), String> {
-            if self.panic_at_cursor == Some(event.cursor) {
-                panic!("the handler panicked at cursor {}", event.cursor);
+            let cursor = event.cursor.id();
+            if self.panic_at_cursor == Some(cursor) {
+                panic!("the handler panicked at cursor {cursor}");
             }
             {
                 let mut cursors = self.cursors.lock().unwrap();
-                cursors.push(event.cursor);
+                cursors.push(cursor);
                 if let Some((after, shutdown)) = &self.shutdown_after_events {
                     if cursors.len() == *after {
                         shutdown.send(true).unwrap();
                     }
                 }
             }
-            if self.wait_at_cursor == Some(event.cursor) {
+            if self.wait_at_cursor == Some(cursor) {
                 self.waiting.notify_one();
                 self.gate.notified().await;
             }
@@ -914,11 +940,7 @@ mod tests {
             .unwrap();
         let second = consumer.run(first.checkpoints).await.unwrap();
 
-        let expected = ProtocolViolation::CursorNotAdvanced {
-            user_pubkey: Some(alice.clone()),
-            previous: 12,
-            got: 12,
-        };
+        let expected = not_advanced(Some(&alice), 12, 12);
         assert!(
             matches!(
                 &second.stopped,
@@ -1042,7 +1064,7 @@ mod tests {
                 builder = builder.path(path);
             }
 
-            builder
+            let _ = builder
                 .shutdown(shutdown_rx)
                 .build()
                 .unwrap()
@@ -1065,11 +1087,6 @@ mod tests {
     #[tokio::test]
     async fn a_protocol_violation_stops_the_run_and_hands_none_of_its_events_to_the_handler() {
         let (alice, bob, carol, mallory) = (key(), key(), key(), key());
-        let not_advanced = |previous, got| ProtocolViolation::CursorNotAdvanced {
-            user_pubkey: Some(bob.clone()),
-            previous,
-            got,
-        };
         for (events, expected) in [
             (
                 vec![event(&bob, 31), event(&bob, 32), event(&bob, 33)],
@@ -1086,8 +1103,11 @@ mod tests {
                     got: mallory.clone(),
                 },
             ),
-            (vec![event(&bob, 30)], not_advanced(30, 30)),
-            (vec![event(&bob, 32), event(&bob, 31)], not_advanced(32, 31)),
+            (vec![event(&bob, 30)], not_advanced(Some(&bob), 30, 30)),
+            (
+                vec![event(&bob, 32), event(&bob, 31)],
+                not_advanced(Some(&bob), 32, 31),
+            ),
         ] {
             let reader = Streams::new(vec![
                 (&alice, vec![event(&alice, 11), event(&alice, 12)]),
@@ -1161,11 +1181,7 @@ mod tests {
             .await
             .unwrap();
 
-        let expected = ProtocolViolation::CursorNotAdvanced {
-            user_pubkey: Some(bob.clone()),
-            previous: 31,
-            got: 30,
-        };
+        let expected = not_advanced(Some(&bob), 31, 30);
         assert!(
             matches!(
                 &outcome.stopped,
@@ -1287,7 +1303,7 @@ mod tests {
             &self,
             _hs_pubkey: &PublicKey,
             user_pubkey: &PublicKey,
-            _cursor: u64,
+            _cursor: EventCursor,
             _limit: u16,
             _path: &str,
         ) -> Result<Vec<StreamEvent>, HsError> {
@@ -1486,7 +1502,7 @@ mod tests {
             &self,
             hs_pubkey: &PublicKey,
             _user_pubkey: &PublicKey,
-            _cursor: u64,
+            _cursor: EventCursor,
             _limit: u16,
             _path: &str,
         ) -> Result<Vec<StreamEvent>, HsError> {
@@ -1518,10 +1534,11 @@ mod tests {
     #[async_trait::async_trait]
     impl EventHandler<StreamEvent, FailedAt> for &'static FailingAt {
         async fn handle(&self, event: &StreamEvent) -> Result<(), FailedAt> {
-            if event.cursor == self.fail_at {
-                return Err(FailedAt(event.cursor));
+            let cursor = event.cursor.id();
+            if cursor == self.fail_at {
+                return Err(FailedAt(cursor));
             }
-            self.cursors.lock().unwrap().push(event.cursor);
+            self.cursors.lock().unwrap().push(cursor);
             Ok(())
         }
     }
@@ -1656,15 +1673,6 @@ mod tests {
         (alice, users, reader, outcome)
     }
 
-    /// Whether one `ERROR` line of the captured logs contains `text`.
-    fn an_error_line_contains(lines: &[&str], text: &str) -> Result<(), String> {
-        lines
-            .iter()
-            .any(|line| line.contains(" ERROR ") && line.contains(text))
-            .then_some(())
-            .ok_or(format!("no error line contains {text:?}"))
-    }
-
     /// A Handler that panics before it returns its future stops the Run as one that panics
     /// while its future is polled: the Run returns `Ok`, `stopped` names that user with
     /// `Panicked`, every user keeps their Checkpoint, and the panic's message is logged.
@@ -1682,7 +1690,7 @@ mod tests {
         assert_eq!(outcome.checkpoints, users);
         assert_eq!(outcome.handled_events, 0);
         assert_eq!(reader.reads(), [(alice, 10)]);
-        logs_assert(|lines| an_error_line_contains(lines, "the handler panicked early"));
+        logs_assert(|lines| an_error_line_contains(lines, &["the handler panicked early"]));
     }
 
     /// A panic's message is logged as its first 256 bytes at most, cut on a char boundary.
@@ -1690,10 +1698,10 @@ mod tests {
     #[tracing_test::traced_test]
     async fn a_long_panic_message_is_logged_cut_on_a_char_boundary() {
         // "€" is 3 bytes: 85 of them fit in 256 bytes, and the 86th would be cut through.
-        run_panicking_before_its_future(|| Box::new("€".repeat(100))).await;
+        let _ = run_panicking_before_its_future(|| Box::new("€".repeat(100))).await;
 
         logs_assert(|lines| {
-            an_error_line_contains(lines, &"€".repeat(85))?;
+            an_error_line_contains(lines, &[&"€".repeat(85)])?;
             match lines.iter().find(|line| line.contains(&"€".repeat(86))) {
                 Some(line) => Err(format!("the message is not cut: {line}")),
                 None => Ok(()),
@@ -1705,9 +1713,9 @@ mod tests {
     #[tokio::test]
     #[tracing_test::traced_test]
     async fn a_panic_with_no_text_is_logged_with_a_fixed_message() {
-        run_panicking_before_its_future(|| Box::new(7_u8)).await;
+        let _ = run_panicking_before_its_future(|| Box::new(7_u8)).await;
 
-        logs_assert(|lines| an_error_line_contains(lines, "the panic carries no message"));
+        logs_assert(|lines| an_error_line_contains(lines, &["the panic carries no message"]));
     }
 
     /// Panics on every Read of an Event stream, as a bug outside the Handler would.
@@ -1719,7 +1727,7 @@ mod tests {
             &self,
             _hs_pubkey: &PublicKey,
             _user_pubkey: &PublicKey,
-            _cursor: u64,
+            _cursor: EventCursor,
             _limit: u16,
             _path: &str,
         ) -> Result<Vec<StreamEvent>, HsError> {
@@ -1728,13 +1736,16 @@ mod tests {
     }
 
     /// A panic outside the Handler still fails the Run with `WatcherError::Panicked`: it is
-    /// not taken for a Stop reason.
+    /// not taken for a Stop reason. It is logged at `error` as a task that could not be
+    /// joined, with the Homeserver and the error.
     #[tokio::test]
-    async fn a_panic_outside_the_handler_fails_the_run() {
+    #[tracing_test::traced_test]
+    async fn a_panic_outside_the_handler_fails_the_run_and_is_logged_at_error() {
         let handler = recorder();
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
 
-        let result = Watcher::stream(PanickingReader, key())
+        let hs_pubkey = key();
+        let result = Watcher::stream(PanickingReader, hs_pubkey.clone())
             .handler(handler)
             .shutdown(shutdown_rx)
             .build()
@@ -1744,6 +1755,13 @@ mod tests {
 
         assert!(matches!(result, Err(WatcherError::Panicked)), "{result:?}");
         assert!(handler.cursors.lock().unwrap().is_empty());
+        let homeserver = format!("homeserver={}", hs_pubkey.z32());
+        logs_assert(|lines| {
+            an_error_line_contains(
+                lines,
+                &["Run's task could not be joined", &homeserver, " error="],
+            )
+        });
     }
 
     /// A Handler error ends that user's Batch only: the Run lists the user with the Handler's
@@ -2175,7 +2193,7 @@ mod tests {
             &self,
             hs_pubkey: &PublicKey,
             user_pubkey: &PublicKey,
-            cursor: u64,
+            cursor: EventCursor,
             limit: u16,
             path: &str,
         ) -> Result<Vec<StreamEvent>, HsError> {

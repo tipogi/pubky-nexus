@@ -4,12 +4,54 @@
 //! Each Run is given the users, each with the Cursor to read it from, and returns one
 //! Checkpoint per user; an Indexer would store them. The next Run is given `next_users()`.
 //! A Run returns `Ok` even when a user or the Homeserver failed: `failures` and `stopped` say
-//! what went wrong. The example runs again while a Checkpoint moves (the README's "Catching
-//! up"). From the workspace root:
+//! what went wrong. The example runs again while a Checkpoint moves. From the workspace
+//! root:
 //!
 //! ```bash
 //! cargo run -p pubky-watcher --example stream_consumer
 //! ```
+//!
+//! # Catching up
+//!
+//! A Run reads one Batch per user, so an Indexer that is behind makes one Run after the
+//! other, as `main` does: **run again while a Checkpoint moves and the Run did not stop**
+//! (`outcome.checkpoints` differ from the users given, and `outcome.stopped` is `None`),
+//! **up to a bound of Runs**.
+//! When nothing failed and nothing stopped the Run, a user's Checkpoint moves exactly when
+//! their Batch had Events. A Checkpoint that moved may have more Events after it; one that
+//! stayed means the Homeserver had none for that user, who has caught up. Store the
+//! Checkpoints of every Run, a stopped one's too.
+//!
+//! A user's Checkpoint also stays when the Homeserver refused their Read, or the Handler
+//! failed on the first Event of their Batch. Such a user does not keep the loop running, but
+//! has not caught up: they are in `outcome.failures` again on each Run, until the cause is
+//! gone. A Checkpoint also stays behind a Batch made only of stream events the SDK cannot
+//! read, and that user looks caught up on every Run: see `StreamOutcome::checkpoints`.
+//!
+//! # When a Run stopped
+//!
+//! `outcome.stopped` names the user the Run stopped at, and why. Whatever the reason, give
+//! the next Run `outcome.next_users()`, so that it reads the users this one did not reach
+//! first.
+//!
+//! - **`StopReason::BudgetSpent`**: users are left. Run again if a Checkpoint moved. If none
+//!   moved, end the loop: the users this Run did not reach go first the next time.
+//! - **`StopReason::Homeserver` or `StopReason::Protocol`**: the Homeserver stopped the Run.
+//!   Do not run again at once: back the Homeserver off, which is to wait before its next
+//!   Run, for as long as the Indexer chooses. The crate does not do it: a Consumer keeps
+//!   nothing from one Run to the next, so a loop that runs again at once sends Read after
+//!   Read to a Homeserver that is down. `main` ends its loop where an Indexer would wait.
+//! - **`StopReason::Shutdown`, `StopReason::Panicked`, or a reason added later**: the
+//!   Indexer's own signal, or its Handler's panic. There is nothing to back off: end the
+//!   loop.
+//!
+//! # The bound of Runs
+//!
+//! `main` runs this loop for at most three Runs (`RUNS`). The bound is part of the loop.
+//! Without it the loop ends only when the Homeserver has no more Events for these users, and
+//! a Homeserver that always answers with more keeps a Checkpoint moving on every Run. An
+//! Indexer bounds the Runs per Homeserver per round, as `RUNS` does here, and then goes on
+//! to its next Homeserver.
 
 use std::time::Duration;
 
@@ -81,11 +123,20 @@ async fn main() -> Result<(), BoxError> {
                 println!("every user has caught up");
                 break;
             }
-            // `next_users` starts the next Run from the users this one did not reach.
-            Some((user_pubkey, StopReason::BudgetSpent)) => {
+            // Users are left, and `next_users` puts them first: run again.
+            Some((user_pubkey, StopReason::BudgetSpent)) if moved => {
                 println!("Budget spent at {}: run again", user_pubkey.z32());
             }
-            // On `Homeserver` or `Protocol`, an Indexer would back the Homeserver off.
+            // The Homeserver stopped the Run: an Indexer would back it off here.
+            Some((user_pubkey, reason @ (StopReason::Homeserver(_) | StopReason::Protocol(_)))) => {
+                println!(
+                    "the Homeserver stopped the Run at {}: {reason:?}",
+                    user_pubkey.z32()
+                );
+                break;
+            }
+            // The shutdown signal, a Handler panic, a spent Budget where no Checkpoint moved,
+            // or a reason added later: nothing to back off.
             Some((user_pubkey, reason)) => {
                 println!("the Run stopped at {}: {reason:?}", user_pubkey.z32());
                 break;
@@ -94,7 +145,7 @@ async fn main() -> Result<(), BoxError> {
     }
 
     for (user_pubkey, checkpoint) in &users {
-        println!("{}: checkpoint {}", user_pubkey.z32(), checkpoint.id());
+        println!("{}: checkpoint {checkpoint}", user_pubkey.z32());
     }
     Ok(())
 }

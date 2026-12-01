@@ -4,7 +4,7 @@ use tokio::sync::Mutex;
 
 use nexus_common::models::user::{PkdnsHomeserverResolver, PkdnsLookupError, PkdnsRecord};
 use nexus_common::utils::test_utils::signed_packet_naming;
-use pubky::{Keypair, PubkyResource, PublicKey};
+use pubky::{EventCursor, Keypair, PubkyResource, PublicKey};
 use pubky_social_specs::PubkyId;
 use pubky_watcher::{
     FeedReader, HsError, HsErrorKind, HsOp, ResourceReader, StreamEvent, StreamReader,
@@ -171,10 +171,10 @@ impl FeedReader for MockHomeserverClient {
     async fn read_feed(
         &self,
         hs: &PublicKey,
-        cursor: u64,
+        cursor: EventCursor,
         limit: u16,
     ) -> Result<Vec<String>, HsError> {
-        self.polls.lock().await.push((hs.z32(), cursor, limit));
+        self.polls.lock().await.push((hs.z32(), cursor.id(), limit));
         if let Some(kind) = &self.poll_error {
             return Err(HsError::new(hs, HsOp::ReadFeed, kind.clone()));
         }
@@ -188,7 +188,7 @@ impl StreamReader for MockHomeserverClient {
         &self,
         hs: &PublicKey,
         user: &PublicKey,
-        cursor: u64,
+        cursor: EventCursor,
         limit: u16,
         _path: &str,
     ) -> Result<Vec<StreamEvent>, HsError> {
@@ -196,7 +196,7 @@ impl StreamReader for MockHomeserverClient {
         self.calls
             .lock()
             .await
-            .push((hs.z32(), user_id.clone(), cursor, limit));
+            .push((hs.z32(), user_id.clone(), cursor.id(), limit));
 
         let result = match self.user_events.lock().await.remove(&user_id) {
             Some(result) => result,

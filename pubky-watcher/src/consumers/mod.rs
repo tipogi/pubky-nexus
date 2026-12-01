@@ -97,8 +97,8 @@ pub enum WatcherError<Err> {
     },
     /// The Run's task panicked; the panic is logged, not returned, and the Run's Checkpoints
     /// are lost. A [`StreamConsumer`]'s Run fails with it only for a panic outside the
-    /// Handler: see [`StopReason::Panicked`]. An Indexer's own [`Run`](crate::Run) reports a
-    /// panic with [`RunError::Panicked`](crate::RunError::Panicked).
+    /// Handler: see [`StopReason::Panicked`]. An Indexer's own [`Run`](crate::run::Run)
+    /// reports a panic with [`RunError::Panicked`](crate::run::RunError::Panicked).
     #[error("the watcher run panicked")]
     Panicked,
 }
@@ -106,11 +106,39 @@ pub enum WatcherError<Err> {
 /// A builder whose Handler is not set yet.
 /// [`FeedConsumerBuilder::handler`] and [`StreamConsumerBuilder::handler`]
 /// replace it.
+///
+/// Calling `build` on a builder that still holds it does not compile:
+///
+/// ```compile_fail
+/// # use pubky_watcher::{Watcher, WatcherClient};
+/// # fn example(hs_pubkey: pubky::PublicKey) -> Result<(), Box<dyn std::error::Error>> {
+/// let consumer = Watcher::feed(WatcherClient::mainnet()?, hs_pubkey).build()?;
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug, Default)]
 pub struct Missing;
 
 /// How a Run of a [`FeedConsumer`] ended.
+///
+/// Bind it and store its Checkpoint, as the example on [`Watcher`] does. An Outcome left
+/// unused is a warning, as its Checkpoint is lost with it. With the warning denied, this does
+/// not compile:
+///
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// # use pubky_watcher::{FeedConsumer, WatcherError};
+/// # async fn example(
+/// #     consumer: FeedConsumer<String>,
+/// #     cursor: pubky::EventCursor,
+/// # ) -> Result<(), WatcherError<String>> {
+/// consumer.run(cursor).await?;
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+#[must_use = "the Outcome holds the Checkpoint to store: the next Run starts from it"]
 pub struct FeedOutcome {
     /// The Checkpoint: the Cursor the Run returns, with every Event before it handled. It is
     /// the one an Indexer may store.
@@ -224,7 +252,7 @@ impl Watcher {
 }
 
 /// Runs `read`, a Run of the Consumer `instance_name` on `hs_pubkey`, on its own task, as
-/// [`run_on_own_task`](crate::run_on_own_task) does an Indexer's own, and returns its
+/// [`run_on_own_task`](crate::run::run_on_own_task) does an Indexer's own, and returns its
 /// outcome. A panic is [`WatcherError::Panicked`].
 async fn run_consumer<T, Err>(
     instance_name: &'static str,

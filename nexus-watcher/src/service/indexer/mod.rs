@@ -5,17 +5,18 @@ pub use homeserver::HsEventProcessor;
 pub(crate) use homeserver::HsMapping;
 pub use key_based::KeyBasedEventProcessor;
 
-pub use pubky_watcher::{Run, RunOutcome};
+pub use pubky_watcher::run::{Run, RunOutcome};
 
 use crate::errors::EventProcessorError;
 use crate::events::retry::RetryScheduler;
 use crate::events::Event;
 use pubky::PublicKey;
 use pubky_social_specs::PubkyId;
-use pubky_watcher::{dispatch_retryable_error, HsError, HsErrorKind, HsOp, RetryQueue};
+use pubky_watcher::retry::{dispatch_retryable_error, RetryQueue};
+use pubky_watcher::{HsError, HsErrorKind, HsOp};
 
 /// How a run of a Nexus event processor did not complete.
-pub type RunError = pubky_watcher::RunError<EventProcessorError>;
+pub type RunError = pubky_watcher::run::RunError<EventProcessorError>;
 
 /// The event processors the Nexus runners build and run.
 pub type NexusEventProcessor = dyn Run<Event, EventProcessorError>;

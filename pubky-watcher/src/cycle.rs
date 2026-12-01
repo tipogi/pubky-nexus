@@ -1,8 +1,12 @@
 //! The [`Cycle`]: one round over the Homeservers an Indexer follows.
 //!
-//! Use a [`Cycle`] when one Indexer follows many Homeservers: each Cycle lists them and gives
-//! each its Turn, one after the other. A Homeserver in backoff is skipped; for any other, the
-//! Cycle builds its [`Run`] and runs it. How each Turn ended is reported in [`CycleStats`].
+//! Use a [`Cycle`] when one Indexer follows many Homeservers with its own [`Run`]: each Cycle
+//! lists them and gives each its Turn, one after the other. A Homeserver in backoff is
+//! skipped; for any other, the Cycle builds its [`Run`] and runs it. How each Turn ended is
+//! reported in [`CycleStats`].
+//!
+//! A Consumer ([`Watcher`](crate::Watcher)) does not run under a Cycle: an Indexer that
+//! follows many Homeservers with Consumers calls one per Homeserver, in its own loop.
 
 use std::fmt::{Debug, Display};
 use std::sync::Arc;
@@ -11,7 +15,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::watch::Receiver;
 use tracing::{debug, error, info};
 
-use super::run::{Run, RunError};
+use crate::run::{Run, RunError};
 
 /// How one Homeserver's Turn in a Cycle ended: how its Run went, or why it had none.
 /// Recorded in [`Turn::status`].
@@ -121,7 +125,7 @@ pub fn turn_status_from_run<Err>(result: Result<(), RunError<Err>>) -> TurnStatu
 /// A Cycle: one round over the Homeservers an Indexer follows, one Turn each, one after the
 /// other, so that Runs never overlap.
 ///
-/// Generic over the Runs' Event type `E` and error type `Err`. Which Homeservers get a Turn,
+/// Generic over the Runs' Event `E` and error type `Err`. Which Homeservers get a Turn,
 /// in what order, how many Runs a Cycle makes and which Homeservers are skipped are hooks:
 /// [`Self::homeservers`], [`Self::run_limit`] and [`Self::should_skip`].
 ///
@@ -187,7 +191,7 @@ where
     /// # Cancel safety
     ///
     /// Dropping the returned future aborts the task of the Turn's Run in progress, and its
-    /// Checkpoints are lost: see [`run_on_own_task`](crate::run_on_own_task#cancel-safety).
+    /// Checkpoints are lost: see [`run_on_own_task`](crate::run::run_on_own_task#cancel-safety).
     /// Neither [`Self::record_turn`] for that Turn nor [`Self::after_cycle`] is called, so a
     /// backoff they keep is not updated. To end a Cycle and have both called, use
     /// [`Self::shutdown_rx`].
@@ -218,7 +222,7 @@ where
             let status = match self.build_run(&hs_pubkey).await {
                 Ok(run) => turn_status_from_run(run.run().await),
                 Err(e) => {
-                    error!(homeserver = %hs_pubkey, error = %e, "Failed to build event processor");
+                    error!(homeserver = %hs_pubkey, error = %e, "Failed to build the Run");
                     TurnStatus::FailedToBuild
                 }
             };
@@ -246,4 +250,59 @@ where
     ///
     /// No-op default implementation. A Cycle that uses backoff should overwrite as needed.
     async fn record_turn(&self, _hs_pubkey: &str, _status: &TurnStatus) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use std::convert::Infallible;
+    use std::sync::Arc;
+
+    use tokio::sync::watch::{self, Receiver};
+
+    use super::{Cycle, CycleReport};
+    use crate::fixtures::an_error_line_contains;
+    use crate::run::Run;
+
+    /// A Cycle over one Homeserver, whose Run cannot be built.
+    struct NoRunBuilt;
+
+    #[async_trait::async_trait]
+    impl Cycle<(), Infallible> for NoRunBuilt {
+        type Error = &'static str;
+
+        fn shutdown_rx(&self) -> Receiver<bool> {
+            watch::channel(false).1
+        }
+
+        async fn build_run(
+            &self,
+            _hs_pubkey: &str,
+        ) -> Result<Arc<dyn Run<(), Infallible>>, Self::Error> {
+            Err("no run for this homeserver")
+        }
+
+        async fn homeservers(&self) -> Result<Vec<String>, Self::Error> {
+            Ok(vec!["homeserver".to_string()])
+        }
+    }
+
+    /// A Homeserver whose Run cannot be built has its Turn recorded as `FailedToBuild`, and
+    /// the failure is logged at `error`, with the Homeserver and the error.
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn a_run_that_cannot_be_built_is_logged_and_recorded() {
+        let CycleReport(stats) = NoRunBuilt.run().await.unwrap();
+
+        assert_eq!(stats.count_failed_to_build(), 1);
+        logs_assert(|lines| {
+            an_error_line_contains(
+                lines,
+                &[
+                    "Failed to build the Run",
+                    "homeserver=homeserver",
+                    "error=no run for this homeserver",
+                ],
+            )
+        });
+    }
 }
