@@ -46,13 +46,13 @@ impl FromEventLine for Event {
     type Error = EventProcessorError;
 
     fn from_event_line(line: &str) -> Result<EventLineOutcome<Self>, Self::Error> {
-        let feed_event = match FeedEvent::from_event_line(line) {
-            Ok(EventLineOutcome::Parsed(feed_event)) => feed_event,
-            Ok(EventLineOutcome::Skipped) => return Ok(EventLineOutcome::Skipped),
-            Ok(EventLineOutcome::Unrecognized { reason }) => {
+        let Ok(outcome) = FeedEvent::from_event_line(line);
+        let feed_event = match outcome {
+            EventLineOutcome::Parsed(feed_event) => feed_event,
+            EventLineOutcome::Skipped => return Ok(EventLineOutcome::Skipped),
+            EventLineOutcome::Unrecognized { reason } => {
                 return Err(EventProcessorError::InvalidEventLine(reason))
             }
-            Err(never) => match never {},
         };
 
         Ok(match Self::from_feed_event(&feed_event)? {
