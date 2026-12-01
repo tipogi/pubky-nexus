@@ -37,11 +37,8 @@ impl ParseResult {
 }
 
 /// Parses a primary homeserver's `/events/` line: the crate's [`FeedEvent`] splits it, then
-/// [`Event::from_parts`] reads the social app's resource from it.
-///
-/// A line that is not `PUT <uri>` or `DEL <uri>` is an
-/// [`EventProcessorError::InvalidEventLine`], logged by the Run as an invalid event line: the
-/// crate calls it unrecognized, though its URI is not what is wrong. An empty line is skipped.
+/// [`Event::from_parts`] reads it. A line the crate cannot split is an
+/// [`EventProcessorError::InvalidEventLine`], not an unrecognized URI; an empty line is skipped.
 impl FromEventLine for Event {
     type Error = EventProcessorError;
 
@@ -55,15 +52,14 @@ impl FromEventLine for Event {
             }
         };
 
-        Ok(
-            match Self::from_parts(feed_event.event_type, feed_event.uri().to_string())? {
-                ParseResult::Parsed(event) => EventLineOutcome::Parsed(event),
-                ParseResult::Skipped(_) => EventLineOutcome::Skipped,
-                ParseResult::UnrecognizedUri { reason, .. } => {
-                    EventLineOutcome::Unrecognized { reason }
-                }
-            },
-        )
+        let parsed = Self::from_parts(feed_event.event_type, feed_event.uri().to_string())?;
+        Ok(match parsed {
+            ParseResult::Parsed(event) => EventLineOutcome::Parsed(event),
+            ParseResult::Skipped(_) => EventLineOutcome::Skipped,
+            ParseResult::UnrecognizedUri { reason, .. } => {
+                EventLineOutcome::Unrecognized { reason }
+            }
+        })
     }
 }
 
@@ -494,7 +490,7 @@ mod tests {
     fn a_stored_line_starts_with_the_homeserver_key_whatever_its_path_holds() {
         const HS: &str = "8rsrmfrn1anbrzuxiffwy1174o58emf4qgbfk5h7s8a33r3bd8dy";
         let homeserver = PubkyId::try_from(HS).unwrap();
-        let parsed = parsed(&format!(
+        let file = parsed(&format!(
             "PUT {}",
             uri(&format!("pubky.app/files/{POST_ID}"))
         ));
@@ -508,7 +504,7 @@ mod tests {
             let received = format!("PUT {uri}");
             let event = Event {
                 uri: uri.clone(),
-                ..parsed.clone()
+                ..file.clone()
             };
 
             let stored = event.to_event_line(&homeserver);
@@ -521,25 +517,10 @@ mod tests {
         }
     }
 
-    /// The stored line is rebuilt from the event type and URI, so it must be the line the
-    /// homeserver sent byte for byte, whatever its file name holds.
+    /// [`Event::to_event_line`] rebuilds the line from the event type and URI. The crate keeps
+    /// both as the homeserver sent them, so the rebuilt line is the received one, byte for byte.
     #[test]
     fn a_feed_line_is_rebuilt_byte_for_byte() {
-        const HS: &str = "8rsrmfrn1anbrzuxiffwy1174o58emf4qgbfk5h7s8a33r3bd8dy";
-        let homeserver = PubkyId::try_from(HS).unwrap();
-        for path in [
-            format!("pubky.app/posts/{POST_ID}"),
-            format!("pubky.app/posts/{POST_ID}%20"),
-        ] {
-            for kind in ["PUT", "DEL"] {
-                let received = format!("{kind} {}", uri(&path));
-                let stored = parsed(&received).to_event_line(&homeserver);
-                assert_eq!(
-                    EventLine::split(stored.as_str()),
-                    (received.as_str(), Some(HS))
-                );
-            }
-        }
         for line in [
             "PUT pubky://a/pub/My  File 100%.txt ",
             "DEL pubky://a/pub/x\ty",

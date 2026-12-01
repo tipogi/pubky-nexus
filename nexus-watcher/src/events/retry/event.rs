@@ -44,9 +44,8 @@ impl std::fmt::Display for IndexKey {
     }
 }
 
-/// How a [`RetryEvent`] stores its [`EventType`]: `"Put"` or `"Del"`, the form every queued
-/// entry already has. The crate's type has no serde of its own; a variant added there fails to
-/// compile here before any entry could be stored in a form older code cannot read.
+/// Serde for the crate's [`EventType`], in the `"Put"` / `"Del"` form queued entries already
+/// have. A variant added to the crate fails to compile here.
 #[derive(Serialize, Deserialize)]
 #[serde(remote = "EventType")]
 enum StoredEventType {
