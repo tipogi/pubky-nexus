@@ -38,8 +38,9 @@ impl ClientError {
 #[derive(Debug, Clone, thiserror::Error)]
 #[error("{op:?} {hs}: {kind}")]
 pub struct HsError {
-    /// The Homeserver pubkey the Read went to, as z-base-32 text, or for a Resource or blob,
-    /// its User pubkey. Not a [`PublicKey`], which also holds the decoded key and would make
+    /// The Homeserver pubkey the Read went to, as z-base-32 text, or for
+    /// [`ResourceReader::read_blob_by_record`](super::ResourceReader::read_blob_by_record), the
+    /// blob's User pubkey. Not a [`PublicKey`], which also holds the decoded key and would make
     /// every error several times larger.
     pub hs: String,
     /// Which Read failed, as an [`HsOp`].
@@ -49,8 +50,8 @@ pub struct HsError {
 }
 
 impl HsError {
-    /// A failure of the Read `op` on `hs` (the Homeserver pubkey, or the User pubkey of the
-    /// Resource or blob), for the reason `kind`.
+    /// A failure of the Read `op` on `hs` ([`Self::hs`] says which key), for the reason
+    /// `kind`.
     pub fn new(hs: &PublicKey, op: HsOp, kind: HsErrorKind) -> Self {
         Self {
             hs: hs.z32(),
@@ -70,8 +71,10 @@ impl HsError {
     /// (`NotFound`, `Rejected`, `408` included), its answer was over the cap (`TooLarge`), or
     /// it could not be made (`Malformed`, `Sdk`). Other Reads of the Homeserver may still
     /// succeed. A failed Read of a Resource or a blob is always `false`, whatever its kind: it
-    /// went to the Homeserver its User pubkey's Homeserver record names, which that user can
-    /// point at any host, so it says nothing about a Homeserver the Indexer follows.
+    /// is one Event's failure. A blob read by its Homeserver record
+    /// ([`ResourceReader::read_blob_by_record`](super::ResourceReader::read_blob_by_record))
+    /// goes to a host its User pubkey chooses, so its failure says nothing about a Homeserver
+    /// the Indexer follows.
     ///
     /// A Stream consumer sorts a failed Read of an Event stream by it: an unavailable
     /// Homeserver stops the Run

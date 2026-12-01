@@ -54,6 +54,8 @@ const PRINTED_BYTES: usize = 200;
 /// Prints each Event, and the start of each written Resource.
 struct ResourcePrintingHandler {
     client: WatcherClient,
+    /// The Homeserver whose Events feed the Consumer reads, which every Resource is read from.
+    hs_pubkey: PublicKey,
 }
 
 #[async_trait]
@@ -74,7 +76,7 @@ impl EventHandler<FeedEvent, BoxError> for ResourcePrintingHandler {
                 return Ok(());
             }
         };
-        match self.client.read_resource(&resource).await {
+        match self.client.read_resource(&self.hs_pubkey, &resource).await {
             Ok(body) => {
                 let shown = &body[..body.len().min(PRINTED_BYTES)];
                 println!("  {} bytes: {}", body.len(), String::from_utf8_lossy(shown));
@@ -91,8 +93,8 @@ async fn main() -> Result<(), BoxError> {
     let hs_pubkey = PublicKey::try_from_z32(STAGING_HOMESERVER)?;
     let client = WatcherClient::mainnet()?;
 
-    let consumer = Watcher::feed(client.clone(), hs_pubkey)
-        .handler(ResourcePrintingHandler { client })
+    let consumer = Watcher::feed(client.clone(), hs_pubkey.clone())
+        .handler(ResourcePrintingHandler { client, hs_pubkey })
         .events_limit(EVENTS_PER_RUN)
         .build()?;
 

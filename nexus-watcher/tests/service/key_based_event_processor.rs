@@ -1106,12 +1106,24 @@ impl StreamReader for MappingChangesDuringFetch {
 
 #[async_trait::async_trait]
 impl ResourceReader for MappingChangesDuringFetch {
-    async fn read_resource(&self, resource: &PubkyResource) -> Result<Vec<u8>, HsError> {
-        self.inner.read_resource(resource).await
+    async fn read_resource(
+        &self,
+        hs: &PublicKey,
+        resource: &PubkyResource,
+    ) -> Result<Vec<u8>, HsError> {
+        self.inner.read_resource(hs, resource).await
     }
 
-    async fn read_blob(&self, resource: &PubkyResource) -> Result<Vec<u8>, HsError> {
-        self.inner.read_blob(resource).await
+    async fn read_blob(
+        &self,
+        hs: &PublicKey,
+        resource: &PubkyResource,
+    ) -> Result<Vec<u8>, HsError> {
+        self.inner.read_blob(hs, resource).await
+    }
+
+    async fn read_blob_by_record(&self, resource: &PubkyResource) -> Result<Vec<u8>, HsError> {
+        self.inner.read_blob_by_record(resource).await
     }
 }
 

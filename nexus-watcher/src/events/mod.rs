@@ -13,14 +13,14 @@ pub use event::{Event, EventType, ParseResult};
 pub use target::EventTarget;
 
 use crate::errors::{EventProcessorError, HsRequestError};
-use crate::service::indexer::HsMapping;
+use crate::service::indexer::{homeserver_public_key, HsMapping};
 use crate::METER_NAME;
 use nexus_common::models::takedown::is_taken_down;
 use nexus_common::WatcherConfig;
 use opentelemetry::{global, metrics::Counter};
 use pubky::PubkyResource;
 use pubky_social_specs::PubkyId;
-use pubky_watcher::ResourceReader;
+use pubky_watcher::{HsOp, ResourceReader};
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, LazyLock},
@@ -184,6 +184,7 @@ impl EventHandler for DefaultEventHandler {
                     self.moderation.clone(),
                     self.ingestor.clone(),
                     self.client.as_ref(),
+                    homeserver_id,
                 )
                 .await
             }
@@ -227,15 +228,19 @@ impl EventHandler for DefaultEventHandler {
 
 /// Handles a PUT event: translates its resource and dispatches it to the matching handler.
 ///
-/// A resource with a body is fetched through `client`, capped for a JSON object, and translated
-/// from its bytes. A resource with none, a `social/v1` file, is translated from its path alone
-/// and its handler downloads the bytes under the file cap, so the JSON fetch is skipped.
+/// A resource with a body is fetched through `client` from `homeserver_id`, the homeserver whose
+/// stream delivered the event, capped for a JSON object, and translated from its bytes. A
+/// resource with none, a `social/v1` file, is translated from its path alone and its handler
+/// downloads the bytes under the file cap, so the JSON fetch is skipped. A `homeserver_id`
+/// that is not a valid key fails the fetch as [`EventProcessorError::Homeserver`], never
+/// retried.
 pub async fn handle_put_event(
     event: &Event,
     files_path: &Path,
     moderation: Arc<Moderation>,
     ingestor: Arc<UserIngestor>,
     client: &dyn ResourceReader,
+    homeserver_id: &PubkyId,
 ) -> Result<(), EventProcessorError> {
     // Whatever order events arrive in, a record the moderator took down stays down. A
     // copy left behind by an earlier attempt whose removal failed is removed here too.
@@ -249,7 +254,8 @@ pub async fn handle_put_event(
         Some(translated) => translated,
         None => {
             let pubky_resource = parse_resource(&event.uri)?;
-            let blob = client.read_resource(&pubky_resource).await?;
+            let hs_pubkey = homeserver_public_key(homeserver_id, HsOp::ReadResource)?;
+            let blob = client.read_resource(&hs_pubkey, &pubky_resource).await?;
             translate_put(&event.uri, &event.target, &blob)?
         }
     };
@@ -275,10 +281,11 @@ pub async fn handle_put_event(
             }
         }
         TranslatedPut::File { key, file } => {
-            handlers::file::sync_put(file, key, files_path, &ingestor, client).await
+            handlers::file::sync_put(file, key, files_path, &ingestor, client, homeserver_id).await
         }
         TranslatedPut::V1File { key, hash } => {
-            handlers::file::sync_put_v1(key, &hash, files_path, &ingestor, client).await
+            handlers::file::sync_put_v1(key, &hash, files_path, &ingestor, client, homeserver_id)
+                .await
         }
     };
     outcome?;

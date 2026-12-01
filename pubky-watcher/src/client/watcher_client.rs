@@ -6,6 +6,7 @@ use futures::{FutureExt, Stream, StreamExt};
 use pubky::pkarr::errors::ResolveError as PkarrResolveError;
 use pubky::pkarr::{ResolvePolicy, SignedPacket};
 use pubky::{EventCursor, Method, Pubky, PubkyHttpClient, PubkyResource, PublicKey};
+use reqwest::Url;
 use tracing::{error, trace, warn};
 
 use super::fetch::{
@@ -112,21 +113,40 @@ pub trait StreamReader: Send + Sync + 'static {
     ) -> Result<Vec<StreamEvent>, HsError>;
 }
 
-/// The Read of the Resource, or the blob, a `PUT` Event names, under a size cap so that one
+/// The Read of the Resource a `PUT` Event names, or of a blob, under a size cap so that one
 /// large Resource cannot exhaust memory.
 ///
-/// A failure is labelled with the User pubkey that owns the Resource.
+/// A Read goes to the Homeserver it is given, the one that delivered the Event, so it cannot
+/// reach another one while a User pubkey moves between Homeservers. Only
+/// [`Self::read_blob_by_record`] finds the Homeserver through a Homeserver record.
 /// [`WatcherClient`] implements it.
 #[async_trait::async_trait]
 pub trait ResourceReader: Send + Sync + 'static {
-    /// The JSON Resource at `resource`, capped at 2 MiB, from the Homeserver its User
-    /// pubkey's Homeserver record names. A larger one fails with [`HsErrorKind::TooLarge`].
-    async fn read_resource(&self, resource: &PubkyResource) -> Result<Vec<u8>, HsError>;
+    /// The JSON Resource at `resource`, capped at 2 MiB, read from `hs_pubkey`, the
+    /// Homeserver whose Events feed or Event stream delivered its Event. A larger one fails
+    /// with [`HsErrorKind::TooLarge`].
+    async fn read_resource(
+        &self,
+        hs_pubkey: &PublicKey,
+        resource: &PubkyResource,
+    ) -> Result<Vec<u8>, HsError>;
 
     /// The blob at `resource`, capped at the Client's `max_file_size`
-    /// ([`WatcherClient::with_max_file_size`], [`DEFAULT_MAX_FILE_SIZE`] by default), from the
-    /// Homeserver its User pubkey's Homeserver record names.
-    async fn read_blob(&self, resource: &PubkyResource) -> Result<Vec<u8>, HsError>;
+    /// ([`WatcherClient::with_max_file_size`], [`DEFAULT_MAX_FILE_SIZE`] by default), read
+    /// from `hs_pubkey`, the Homeserver whose Events feed or Event stream delivered its Event.
+    async fn read_blob(
+        &self,
+        hs_pubkey: &PublicKey,
+        resource: &PubkyResource,
+    ) -> Result<Vec<u8>, HsError>;
+
+    /// The blob at `resource`, under the same cap as [`Self::read_blob`], read from the
+    /// Homeserver its User pubkey's Homeserver record names. For a blob of another User pubkey
+    /// than the Event's, which the Homeserver that delivered the Event need not host.
+    ///
+    /// A failure is labelled with the blob's User pubkey: a PKDNS lookup of the Homeserver
+    /// the record names would cost a PKARR query on every failure.
+    async fn read_blob_by_record(&self, resource: &PubkyResource) -> Result<Vec<u8>, HsError>;
 }
 
 /// The Client: the four Reads over the Pubky SDK, [`FeedReader`], [`StreamReader`],
@@ -192,7 +212,11 @@ impl WatcherClientBuilder {
     /// shorter. A Read is one request, except a Read of an Event stream the Homeserver rate
     /// limits: it is sent up to three more times, after waits of 1, 2 and 3 s, so it can take
     /// four times this timeout and 6 s more. Finding the Homeserver on the Pubky network,
-    /// before a request, is not bounded by it. A Stream consumer reads its users one after
+    /// before a request, is not bounded by it, and the Homeserver's own record decides how
+    /// long that takes: when the record names both direct addresses and an ICANN domain, the
+    /// SDK tries each direct address in turn, for up to 1.5 s each, before it sends the
+    /// request, and does so again about once a minute. A record of many addresses that never
+    /// answer delays every Read of that Homeserver. A Stream consumer reads its users one after
     /// the other; [`StreamConsumerBuilder::budget`](crate::StreamConsumerBuilder::budget)
     /// bounds the whole Run.
     pub fn request_timeout(mut self, request_timeout: Duration) -> Self {
@@ -289,19 +313,53 @@ impl WatcherClient {
         &self.pubky
     }
 
-    /// GETs `resource`, returning the response for the caller to read under its cap.
+    /// The GET of `resource` on `hs_pubkey`, or on the Homeserver its User pubkey's
+    /// Homeserver record names when `hs_pubkey` is `None`, not sent yet.
     ///
-    /// The SDK reads at most 4 KiB of a non-2xx body (its default `max_error_body_bytes`),
-    /// the same amount [`HsErrorKind::from_sdk`] keeps.
-    async fn get(&self, resource: &PubkyResource) -> Result<reqwest::Response, HsErrorKind> {
-        // TODO: read from the Homeserver that delivered the Event, through `request_async`
-        // with a Homeserver-addressed storage URL, instead of the one the User pubkey's
-        // Homeserver record names.
+    /// The SDK picks the transport, the Homeserver's direct endpoint or its ICANN domain when
+    /// that endpoint is unreachable, and rewrites the URL for a Homeserver that does not
+    /// serve `/storage/<user>/...`, naming the User pubkey in `pubky-host` itself.
+    async fn storage_request(
+        &self,
+        hs_pubkey: Option<&PublicKey>,
+        resource: &PubkyResource,
+    ) -> Result<reqwest::RequestBuilder, HsErrorKind> {
+        let url = storage_url(hs_pubkey, resource)?;
+        self.request(url).await
+    }
+
+    /// The Read of `hs_pubkey`'s Events feed, not sent yet. As for a Resource, the SDK picks
+    /// the transport.
+    async fn feed_request(
+        &self,
+        hs_pubkey: &PublicKey,
+        cursor: EventCursor,
+        limit: u16,
+    ) -> Result<reqwest::RequestBuilder, HsErrorKind> {
+        let url = events_url(hs_pubkey, cursor, limit)?;
+        self.request(url).await
+    }
+
+    /// A GET of `url`, a Homeserver's or a User pubkey's, with the transport the SDK
+    /// resolves for it.
+    async fn request(&self, url: Url) -> Result<reqwest::RequestBuilder, HsErrorKind> {
         self.pubky
-            .public_storage()
-            .get(resource)
+            .client()
+            .request_async(Method::GET, url)
             .await
             .map_err(HsErrorKind::from_sdk)
+    }
+
+    /// GETs `resource` from `hs_pubkey`, or from the Homeserver its User pubkey's Homeserver
+    /// record names when `hs_pubkey` is `None`, returning a 2xx response for the caller to
+    /// read under its cap.
+    async fn get(
+        &self,
+        hs_pubkey: Option<&PublicKey>,
+        resource: &PubkyResource,
+    ) -> Result<reqwest::Response, HsErrorKind> {
+        let response = send(self.storage_request(hs_pubkey, resource).await?).await?;
+        successful(response).await
     }
 
     /// One Read of an Event stream, without retries.
@@ -400,14 +458,8 @@ impl FeedReader for WatcherClient {
         cursor: EventCursor,
         limit: u16,
     ) -> Result<Vec<String>, HsError> {
-        // TODO: move to `request_async`, which falls back to the Homeserver's ICANN domain
-        // when its direct endpoint is unreachable.
-        let send = self
-            .pubky
-            .client()
-            .request(Method::GET, &events_url(hs_pubkey, cursor, limit))
-            .send();
-        read_feed_with(hs_pubkey, send).await
+        let read = async { send(self.feed_request(hs_pubkey, cursor, limit).await?).await };
+        read_feed_with(hs_pubkey, read).await
     }
 }
 
@@ -430,26 +482,47 @@ impl StreamReader for WatcherClient {
 
 #[async_trait::async_trait]
 impl ResourceReader for WatcherClient {
-    async fn read_resource(&self, resource: &PubkyResource) -> Result<Vec<u8>, HsError> {
-        read_resource_with(resource, self.get(resource)).await
+    async fn read_resource(
+        &self,
+        hs_pubkey: &PublicKey,
+        resource: &PubkyResource,
+    ) -> Result<Vec<u8>, HsError> {
+        read_resource_with(hs_pubkey, self.get(Some(hs_pubkey), resource)).await
     }
 
-    async fn read_blob(&self, resource: &PubkyResource) -> Result<Vec<u8>, HsError> {
-        read_blob_with(resource, self.max_file_size, self.get(resource)).await
+    async fn read_blob(
+        &self,
+        hs_pubkey: &PublicKey,
+        resource: &PubkyResource,
+    ) -> Result<Vec<u8>, HsError> {
+        let read = self.get(Some(hs_pubkey), resource);
+        read_body(hs_pubkey, HsOp::ReadBlob, self.max_file_size, read).await
+    }
+
+    async fn read_blob_by_record(&self, resource: &PubkyResource) -> Result<Vec<u8>, HsError> {
+        let read = self.get(None, resource);
+        read_body(&resource.owner, HsOp::ReadBlob, self.max_file_size, read).await
     }
 }
 
-/// Reads the lines of the Events feed request `send` makes, labelling a failure as a Read of
+/// Sends `request`, classifying a failure to get an answer.
+async fn send(request: reqwest::RequestBuilder) -> Result<reqwest::Response, HsErrorKind> {
+    request
+        .send()
+        .await
+        .map_err(|e| HsErrorKind::from_reqwest(&e))
+}
+
+/// Reads the lines of the Events feed response `read` gets, labelling a failure as a Read of
 /// `hs_pubkey`'s Events feed.
 async fn read_feed_with(
     hs_pubkey: &PublicKey,
-    send: impl Future<Output = Result<reqwest::Response, reqwest::Error>>,
+    read: impl Future<Output = Result<reqwest::Response, HsErrorKind>>,
 ) -> Result<Vec<String>, HsError> {
-    let error = |kind| HsError::new(hs_pubkey, HsOp::ReadFeed, kind);
-    let response = send
+    let lines = async { event_lines_from_response(read.await?).await };
+    lines
         .await
-        .map_err(|e| error(HsErrorKind::from_reqwest(&e)))?;
-    event_lines_from_response(response).await.map_err(error)
+        .map_err(|kind| HsError::new(hs_pubkey, HsOp::ReadFeed, kind))
 }
 
 /// Reads a User pubkey's Event stream with `fetch`, retrying while rate limited, and labels
@@ -468,41 +541,25 @@ where
         .map_err(|kind| HsError::new(hs_pubkey, HsOp::ReadStream, kind))
 }
 
-/// Reads the body of a Resource's response, at most [`MAX_RESOURCE_SIZE`], labelling a
-/// failure as a Read of a Resource, which keeps it one Event's failure.
+/// Reads the body of a Resource's response, at most [`MAX_RESOURCE_SIZE`], as [`read_body`]
+/// does.
 async fn read_resource_with(
-    resource: &PubkyResource,
+    asked: &PublicKey,
     fetch: impl Future<Output = Result<reqwest::Response, HsErrorKind>>,
 ) -> Result<Vec<u8>, HsError> {
-    read_capped(fetch, MAX_RESOURCE_SIZE as u64)
-        .await
-        .map_err(|kind| owner_error(resource, HsOp::ReadResource, kind))
+    read_body(asked, HsOp::ReadResource, MAX_RESOURCE_SIZE as u64, fetch).await
 }
 
-/// Reads the body of a blob's response, at most `max` bytes, labelling a failure as a Read
-/// of a blob, which keeps it one Event's failure.
-async fn read_blob_with(
-    resource: &PubkyResource,
+/// Reads the body of a Resource's or a blob's response, at most `max` bytes, labelling a
+/// failure as the Read `op` on `asked`, which keeps it one Event's failure.
+async fn read_body(
+    asked: &PublicKey,
+    op: HsOp,
     max: u64,
     fetch: impl Future<Output = Result<reqwest::Response, HsErrorKind>>,
 ) -> Result<Vec<u8>, HsError> {
-    read_capped(fetch, max)
-        .await
-        .map_err(|kind| owner_error(resource, HsOp::ReadBlob, kind))
-}
-
-async fn read_capped(
-    fetch: impl Future<Output = Result<reqwest::Response, HsErrorKind>>,
-    max: u64,
-) -> Result<Vec<u8>, HsErrorKind> {
-    fetch_capped(fetch.await?, max).await
-}
-
-/// A failed Read of a Resource or a blob, labelled with its User pubkey: nothing is charged
-/// to a Homeserver yet, and a PKDNS lookup of the one that User pubkey publishes would cost
-/// a PKARR query on every failure.
-fn owner_error(resource: &PubkyResource, op: HsOp, kind: HsErrorKind) -> HsError {
-    HsError::new(&resource.owner, op, kind)
+    let body = async { fetch_capped(fetch.await?, max).await };
+    body.await.map_err(|kind| HsError::new(asked, op, kind))
 }
 
 /// Calls `fetch` and, while it is rate limited, again after each of
@@ -535,11 +592,41 @@ where
 
 /// The URL of `hs_pubkey`'s Events feed (`/events/`), from `cursor` on, for at most `limit`
 /// Events.
-fn events_url(hs_pubkey: &PublicKey, cursor: EventCursor, limit: u16) -> String {
-    format!(
+fn events_url(hs_pubkey: &PublicKey, cursor: EventCursor, limit: u16) -> Result<Url, HsErrorKind> {
+    Url::parse(&format!(
         "https://{}/events/?cursor={cursor}&limit={limit}",
         hs_pubkey.z32()
-    )
+    ))
+    .map_err(HsErrorKind::malformed)
+}
+
+/// The storage URL of `resource`, `https://<host>/storage/<user>/<path>`. The host is
+/// `hs_pubkey` when given, so the request goes to that Homeserver whatever the User pubkey's
+/// Homeserver record names, and its connection is pooled under the Homeserver pubkey; else
+/// the User pubkey's `_pubky` name, which the SDK resolves through that record.
+fn storage_url(
+    hs_pubkey: Option<&PublicKey>,
+    resource: &PubkyResource,
+) -> Result<Url, HsErrorKind> {
+    let mut url = resource.to_transport_url().map_err(HsErrorKind::from_sdk)?;
+    if let Some(hs_pubkey) = hs_pubkey {
+        url.set_host(Some(&hs_pubkey.z32()))
+            .map_err(HsErrorKind::malformed)?;
+    }
+    Ok(url)
+}
+
+/// `response` when its status is 2xx; else the failure its status stands for, with at most
+/// [`MAX_ERROR_BODY`] bytes of the body read.
+async fn successful(response: reqwest::Response) -> Result<reqwest::Response, HsErrorKind> {
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response);
+    }
+    let (body, _) = read_stream_capped(response.bytes_stream(), MAX_ERROR_BODY)
+        .await
+        .unwrap_or_default();
+    Err(HsErrorKind::from_status(status.as_u16(), &body))
 }
 
 /// Turns an Events feed's response into the lines it carries.
@@ -550,13 +637,7 @@ fn events_url(hs_pubkey: &PublicKey, cursor: EventCursor, limit: u16) -> String 
 async fn event_lines_from_response(
     response: reqwest::Response,
 ) -> Result<Vec<String>, HsErrorKind> {
-    let status = response.status();
-    if !status.is_success() {
-        let (body, _) = read_stream_capped(response.bytes_stream(), MAX_ERROR_BODY)
-            .await
-            .unwrap_or_default();
-        return Err(HsErrorKind::from_status(status.as_u16(), &body));
-    }
+    let response = successful(response).await?;
 
     let (buf, exceeded) = read_stream_capped(response.bytes_stream(), MAX_EVENTS_BODY)
         .await
@@ -582,6 +663,7 @@ async fn event_lines_from_response(
 mod tests {
     use super::super::error::transport_error;
     use super::*;
+    use pubky::pkarr::dns::{rdata::SVCB, Name};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::time::Instant;
 
@@ -659,9 +741,351 @@ mod tests {
     #[test]
     fn events_url_carries_the_cursor_and_limit() {
         assert_eq!(
-            events_url(&hs_pubkey(), EventCursor::new(42), 17),
+            events_url(&hs_pubkey(), EventCursor::new(42), 17)
+                .unwrap()
+                .as_str(),
             format!("https://{HS_PUBKEY}/events/?cursor=42&limit=17")
         );
+    }
+
+    // --- storage_url ---
+
+    fn resource_of(user_pubkey: &PublicKey, path: &str) -> PubkyResource {
+        PubkyResource::new(user_pubkey.clone(), path).expect("valid path")
+    }
+
+    /// Asked of a Homeserver, a Resource is addressed to its Homeserver pubkey, with the
+    /// User pubkey in the path, so neither the User pubkey's Homeserver record nor a
+    /// connection pooled under the User pubkey's name decides where the request goes.
+    #[test]
+    fn storage_url_addresses_the_homeserver_with_the_user_in_the_path() {
+        let user = pubky::Keypair::random().public_key();
+        let resource = resource_of(&user, "/pub/pubky.app/posts/0001");
+
+        let url = storage_url(Some(&hs_pubkey()), &resource).unwrap();
+
+        assert_eq!(
+            url.as_str(),
+            format!(
+                "https://{HS_PUBKEY}/storage/{}/pub/pubky.app/posts/0001",
+                user.z32()
+            )
+        );
+    }
+
+    /// Asked of no Homeserver, a Resource is addressed to its User pubkey's `_pubky` name,
+    /// which the SDK resolves through the User pubkey's Homeserver record.
+    #[test]
+    fn storage_url_without_a_homeserver_addresses_the_user() {
+        let user = pubky::Keypair::random().public_key();
+        let resource = resource_of(&user, "/pub/pubky.app/blobs/0001");
+
+        let url = storage_url(None, &resource).unwrap();
+
+        let user = user.z32();
+        assert_eq!(
+            url.as_str(),
+            format!("https://_pubky.{user}/storage/{user}/pub/pubky.app/blobs/0001")
+        );
+    }
+
+    /// A path keeps the SDK's encoding when the host is replaced.
+    #[test]
+    fn storage_url_keeps_the_path_encoding() {
+        let user = pubky::Keypair::random().public_key();
+        let resource = resource_of(&user, "/pub/example.com/a file?.txt");
+
+        let asked = storage_url(Some(&hs_pubkey()), &resource).unwrap();
+        let by_record = storage_url(None, &resource).unwrap();
+
+        assert_eq!(asked.path(), by_record.path());
+        assert!(asked.path().ends_with("/a%20file%3F.txt"), "{asked}");
+        assert_eq!(asked.query(), None);
+    }
+
+    // --- storage_request / feed_request ---
+
+    /// A port on this host that refuses connections for as long as it lives: its socket is
+    /// bound and never listens, so no other process can take the port during the test.
+    struct RefusingPort {
+        _socket: tokio::net::TcpSocket,
+        port: u16,
+    }
+
+    fn refusing_port() -> RefusingPort {
+        let socket = tokio::net::TcpSocket::new_v4().expect("a socket");
+        socket
+            .bind("127.0.0.1:0".parse().unwrap())
+            .expect("a free port");
+        let port = socket.local_addr().expect("a bound address").port();
+        RefusingPort {
+            _socket: socket,
+            port,
+        }
+    }
+
+    /// A Homeserver's ICANN endpoint on this host that takes each connection and closes it
+    /// at once, counting them. A Read sent there fails without an answer, and the count says
+    /// it was sent there.
+    struct CountingEndpoint {
+        port: u16,
+        accepted: Arc<AtomicUsize>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl CountingEndpoint {
+        async fn bind() -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("a free port");
+            let port = listener.local_addr().expect("a bound address").port();
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let count = Arc::clone(&accepted);
+            let task = tokio::spawn(async move {
+                while let Ok((connection, _)) = listener.accept().await {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    drop(connection);
+                }
+            });
+            Self {
+                port,
+                accepted,
+                task,
+            }
+        }
+
+        fn accepted(&self) -> usize {
+            self.accepted.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Drop for CountingEndpoint {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    /// `homeserver`'s record: a direct endpoint on `direct_port` of this host and the ICANN
+    /// domain `domain` on `icann_port`.
+    fn homeserver_record(
+        homeserver: &pubky::Keypair,
+        direct_port: u16,
+        (domain, icann_port): (&str, u16),
+    ) -> SignedPacket {
+        let root = Name::try_from(".").unwrap();
+        let mut direct = SVCB::new(1, root.clone());
+        direct.set_port(direct_port);
+        let mut icann = SVCB::new(10, domain.try_into().unwrap());
+        icann.set_port(icann_port);
+        SignedPacket::builder()
+            .https(root.clone(), direct, 3600)
+            .https(root.clone(), icann, 3600)
+            .address(root, "127.0.0.1".parse().unwrap(), 3600)
+            .sign(homeserver)
+            .expect("a signed packet")
+    }
+
+    /// `user`'s Homeserver record, naming `homeserver`.
+    fn user_record(user: &pubky::Keypair, homeserver: &PublicKey) -> SignedPacket {
+        let homeserver = homeserver.z32();
+        SignedPacket::builder()
+            .https(
+                "_pubky".try_into().unwrap(),
+                SVCB::new(0, homeserver.as_str().try_into().unwrap()),
+                3600,
+            )
+            .sign(user)
+            .expect("a signed packet")
+    }
+
+    /// A Client over the SDK whose only PKARR knowledge is `records`. No relay is set, and
+    /// the DHT, on a port of its own, knows only a node that does not answer, so nothing but
+    /// the seeded cache answers.
+    fn client_knowing(records: &[SignedPacket]) -> WatcherClient {
+        use pubky::pkarr::{Cache, InMemoryCache};
+
+        let capacity = std::num::NonZeroUsize::new(records.len()).expect("at least one record");
+        let cache = Arc::new(InMemoryCache::new(capacity));
+        for record in records {
+            cache.put(&record.public_key().into(), record);
+        }
+        let mut builder = PubkyHttpClient::builder();
+        builder.pkarr(|pkarr| {
+            pkarr
+                .no_default_network()
+                .bootstrap(&["127.0.0.1:1"])
+                // An ephemeral DHT port, so the test does not compete with a local
+                // testnet for its port
+                .dht(|c| {
+                    c.port = Some(0);
+                    c
+                })
+                .cache(cache)
+        });
+        WatcherClient::from_pubky(Pubky::with_client(builder.build().expect("an SDK client")))
+    }
+
+    /// A Homeserver whose direct endpoint refuses connections is asked over its ICANN
+    /// domain. This one answers no `/info` either, as a Homeserver older than 0.12, so the
+    /// path is the legacy one and the User pubkey is named in `pubky-host`, once.
+    #[tokio::test]
+    async fn resource_of_a_homeserver_unreachable_directly_is_asked_over_its_icann_domain() {
+        let homeserver = pubky::Keypair::random();
+        let (direct, icann) = (refusing_port(), refusing_port());
+        let record = homeserver_record(&homeserver, direct.port, ("localhost", icann.port));
+        let client = client_knowing(&[record]);
+        let user = pubky::Keypair::random().public_key();
+        let resource = resource_of(&user, "/pub/pubky.app/posts/0001");
+
+        let request = client
+            .storage_request(Some(&homeserver.public_key()), &resource)
+            .await
+            .expect("a request")
+            .build()
+            .expect("a built request");
+
+        assert_eq!(request.url().host_str(), Some("localhost"));
+        assert_eq!(request.url().port(), Some(icann.port));
+        assert_eq!(request.url().path(), "/pub/pubky.app/posts/0001");
+        let users: Vec<_> = request.headers().get_all("pubky-host").iter().collect();
+        assert_eq!(users, [user.z32().as_str()]);
+    }
+
+    /// The Events feed of a Homeserver whose direct endpoint refuses connections is read
+    /// over its ICANN domain too, with the Cursor and limit it was asked with.
+    #[tokio::test]
+    async fn feed_of_a_homeserver_unreachable_directly_is_read_over_its_icann_domain() {
+        let homeserver = pubky::Keypair::random();
+        let (direct, icann) = (refusing_port(), refusing_port());
+        let record = homeserver_record(&homeserver, direct.port, ("localhost", icann.port));
+        let client = client_knowing(&[record]);
+
+        let request = client
+            .feed_request(&homeserver.public_key(), EventCursor::new(42), 17)
+            .await
+            .expect("a request")
+            .build()
+            .expect("a built request");
+
+        assert_eq!(request.url().host_str(), Some("localhost"));
+        assert_eq!(request.url().port(), Some(icann.port));
+        assert_eq!(request.url().path(), "/events/");
+        assert_eq!(request.url().query(), Some("cursor=42&limit=17"));
+    }
+
+    // --- ResourceReader on WatcherClient ---
+
+    /// Two Homeservers the Client knows, each reachable only over its own ICANN endpoint on
+    /// this host: the one asked, and the one a user's Homeserver record names.
+    struct TwoHomeservers {
+        client: WatcherClient,
+        asked: PublicKey,
+        asked_endpoint: CountingEndpoint,
+        recorded_endpoint: CountingEndpoint,
+        user: PublicKey,
+        _direct_ports: [RefusingPort; 2],
+    }
+
+    async fn two_homeservers() -> TwoHomeservers {
+        let (asked, recorded, user) = (
+            pubky::Keypair::random(),
+            pubky::Keypair::random(),
+            pubky::Keypair::random(),
+        );
+        let (asked_endpoint, recorded_endpoint) = (
+            CountingEndpoint::bind().await,
+            CountingEndpoint::bind().await,
+        );
+        let direct_ports = [refusing_port(), refusing_port()];
+        let client = client_knowing(&[
+            homeserver_record(
+                &asked,
+                direct_ports[0].port,
+                ("127.0.0.1", asked_endpoint.port),
+            ),
+            homeserver_record(
+                &recorded,
+                direct_ports[1].port,
+                ("127.0.0.1", recorded_endpoint.port),
+            ),
+            user_record(&user, &recorded.public_key()),
+        ]);
+        TwoHomeservers {
+            client,
+            asked: asked.public_key(),
+            asked_endpoint,
+            recorded_endpoint,
+            user: user.public_key(),
+            _direct_ports: direct_ports,
+        }
+    }
+
+    /// A Resource is read from the Homeserver given, never from the one the user's
+    /// Homeserver record names, and a failure is labelled with the Homeserver given.
+    #[tokio::test]
+    async fn read_resource_asks_the_homeserver_given_not_the_users_record() {
+        let hs = two_homeservers().await;
+        let resource = resource_of(&hs.user, "/pub/pubky.app/posts/0001");
+
+        let error = hs
+            .client
+            .read_resource(&hs.asked, &resource)
+            .await
+            .unwrap_err();
+
+        assert!(hs.asked_endpoint.accepted() > 0, "{error:?}");
+        assert_eq!(hs.recorded_endpoint.accepted(), 0);
+        assert_eq!(error.hs, hs.asked.z32());
+        assert_eq!(error.op, HsOp::ReadResource);
+    }
+
+    /// A blob is read from the Homeserver given, never from the one the user's Homeserver
+    /// record names, and a failure is labelled with the Homeserver given.
+    #[tokio::test]
+    async fn read_blob_asks_the_homeserver_given_not_the_users_record() {
+        let hs = two_homeservers().await;
+        let resource = resource_of(&hs.user, "/pub/pubky.app/blobs/0001");
+
+        let error = hs.client.read_blob(&hs.asked, &resource).await.unwrap_err();
+
+        assert!(hs.asked_endpoint.accepted() > 0, "{error:?}");
+        assert_eq!(hs.recorded_endpoint.accepted(), 0);
+        assert_eq!(error.hs, hs.asked.z32());
+        assert_eq!(error.op, HsOp::ReadBlob);
+    }
+
+    /// A blob read by its Homeserver record goes to the Homeserver the user's record names,
+    /// and a failure is labelled with the blob's User pubkey.
+    #[tokio::test]
+    async fn read_blob_by_record_asks_the_homeserver_the_users_record_names() {
+        let hs = two_homeservers().await;
+        let resource = resource_of(&hs.user, "/pub/pubky.app/blobs/0001");
+
+        let error = hs.client.read_blob_by_record(&resource).await.unwrap_err();
+
+        assert!(hs.recorded_endpoint.accepted() > 0, "{error:?}");
+        assert_eq!(hs.asked_endpoint.accepted(), 0);
+        assert_eq!(error.hs, hs.user.z32());
+        assert_eq!(error.op, HsOp::ReadBlob);
+    }
+
+    // --- successful ---
+
+    /// A 2xx response is handed on with its body unread.
+    #[tokio::test]
+    async fn a_2xx_response_is_handed_on_unread() {
+        let handed_on = successful(response(200, "body")).await.unwrap();
+
+        assert_eq!(handed_on.text().await.unwrap(), "body");
+    }
+
+    /// A non-2xx response fails on its status, as a Read of an Events feed does, so a
+    /// Resource's error page is never read as the Resource.
+    #[tokio::test]
+    async fn a_non_2xx_response_fails_on_its_status() {
+        let kind = successful(response(404, "gone")).await.unwrap_err();
+
+        assert!(matches!(kind, HsErrorKind::NotFound(_)), "{kind:?}");
     }
 
     // --- read_feed_with ---
@@ -698,9 +1122,9 @@ mod tests {
     /// too, as a transport failure.
     #[tokio::test]
     async fn unanswered_feed_read_is_a_transport_failure_of_the_homeserver() {
-        let error = read_feed_with(&hs_pubkey(), async { Err(transport_error().await) })
-            .await
-            .unwrap_err();
+        let unanswered = async { Err(HsErrorKind::from_reqwest(&transport_error().await)) };
+
+        let error = read_feed_with(&hs_pubkey(), unanswered).await.unwrap_err();
 
         assert_eq!(error.hs, HS_PUBKEY);
         assert_eq!(error.op, HsOp::ReadFeed);
@@ -945,17 +1369,13 @@ mod tests {
         );
     }
 
-    // --- read_resource_with / read_blob_with ---
+    // --- read_resource_with / read_body ---
 
     /// A 5xx or a transport failure reading a Resource or a blob, which any user can point
-    /// at any host, is labelled as that Read's, with its User pubkey, which is what keeps it
-    /// one Event's failure.
+    /// at any host, is labelled as that Read's, with the Homeserver pubkey asked, which is
+    /// what keeps it one Event's failure.
     #[tokio::test]
     async fn resource_and_blob_failures_are_labelled_as_the_fetch() {
-        let owner = pubky::Keypair::random().public_key();
-        let resource: PubkyResource = format!("pubky://{}/pub/pubky.app/files/0001", owner.z32())
-            .parse()
-            .expect("valid resource");
         let failures = || {
             [
                 HsErrorKind::ServerError(500, "".into()),
@@ -965,12 +1385,14 @@ mod tests {
 
         // The Read fails before any body is read, so the blob cap plays no part.
         let unused_cap = 1024;
+        let asked = hs_pubkey();
         let mut errors = Vec::new();
         for kind in failures() {
-            errors.push(read_resource_with(&resource, async { Err(kind) }).await);
+            errors.push(read_resource_with(&asked, async { Err(kind) }).await);
         }
         for kind in failures() {
-            errors.push(read_blob_with(&resource, unused_cap, async { Err(kind) }).await);
+            let read = read_body(&asked, HsOp::ReadBlob, unused_cap, async { Err(kind) });
+            errors.push(read.await);
         }
 
         let ops = [
@@ -981,7 +1403,10 @@ mod tests {
         ];
         for (error, op) in errors.into_iter().zip(ops) {
             let error = error.unwrap_err();
-            assert_eq!(error.hs, owner.z32());
+            assert_eq!(
+                error.hs, HS_PUBKEY,
+                "labelled with the key asked: {error:?}"
+            );
             assert_eq!(error.op, op);
             assert!(
                 matches!(
@@ -996,19 +1421,14 @@ mod tests {
     /// A JSON Resource is read up to [`MAX_RESOURCE_SIZE`] bytes and no further.
     #[tokio::test]
     async fn resources_are_capped_at_max_resource_size() {
-        let owner = pubky::Keypair::random().public_key();
-        let resource: PubkyResource = format!("pubky://{}/pub/pubky.app/posts/0001", owner.z32())
-            .parse()
-            .expect("valid resource");
-
         let at_cap = response(200, vec![0u8; MAX_RESOURCE_SIZE]);
-        let body = read_resource_with(&resource, async { Ok(at_cap) })
+        let body = read_resource_with(&hs_pubkey(), async { Ok(at_cap) })
             .await
             .expect("a body at the cap is accepted");
         assert_eq!(body.len(), MAX_RESOURCE_SIZE);
 
         let over_cap = response(200, vec![0u8; MAX_RESOURCE_SIZE + 1]);
-        let error = read_resource_with(&resource, async { Ok(over_cap) })
+        let error = read_resource_with(&hs_pubkey(), async { Ok(over_cap) })
             .await
             .unwrap_err();
         assert!(
