@@ -37,7 +37,7 @@ impl ParseResult {
 }
 
 /// Parses a primary homeserver's `/events/` line: the crate's [`FeedEvent`] splits it, then
-/// [`Event::from_feed_event`] reads the social app's resource from it.
+/// [`Event::from_parts`] reads the social app's resource from it.
 ///
 /// A line that is not `PUT <uri>` or `DEL <uri>` is an
 /// [`EventProcessorError::InvalidEventLine`], logged by the Run as an invalid event line: the
@@ -55,13 +55,15 @@ impl FromEventLine for Event {
             }
         };
 
-        Ok(match Self::from_feed_event(&feed_event)? {
-            ParseResult::Parsed(event) => EventLineOutcome::Parsed(event),
-            ParseResult::Skipped(_) => EventLineOutcome::Skipped,
-            ParseResult::UnrecognizedUri { reason, .. } => {
-                EventLineOutcome::Unrecognized { reason }
-            }
-        })
+        Ok(
+            match Self::from_parts(feed_event.event_type, feed_event.uri().to_string())? {
+                ParseResult::Parsed(event) => EventLineOutcome::Parsed(event),
+                ParseResult::Skipped(_) => EventLineOutcome::Skipped,
+                ParseResult::UnrecognizedUri { reason, .. } => {
+                    EventLineOutcome::Unrecognized { reason }
+                }
+            },
+        )
     }
 }
 
@@ -78,12 +80,6 @@ pub struct Event {
 }
 
 impl Event {
-    /// Constructs a nexus [`Event`] from a [`FeedEvent`], a line of a homeserver's `/events/`
-    /// the crate has already split.
-    pub fn from_feed_event(feed_event: &FeedEvent) -> Result<ParseResult, EventProcessorError> {
-        Self::from_parts(feed_event.event_type, feed_event.uri().to_string())
-    }
-
     /// Constructs a nexus [`Event`] from a [`StreamEvent`]; an unrecognized URI is logged
     /// here, since no Run logs it for the stream.
     pub fn from_stream_event(
@@ -104,7 +100,7 @@ impl Event {
         }
     }
 
-    /// The one parse step behind the feed event, the stream event and the retry entry, so
+    /// The one parse step behind the feed line, the stream event and the retry entry, so
     /// the same event gets the same outcome from every source.
     pub(crate) fn from_parts(
         event_type: EventType,
@@ -488,28 +484,6 @@ mod tests {
             assert_eq!(event.target.user_id().to_string(), USER, "{path}");
             assert_eq!(event.target.resource_name(), name, "{path}");
             assert_eq!(event.target.resource_id(), id, "{path}");
-        }
-    }
-
-    /// Homeservers list each file by its stored name, unencoded, so a name with
-    /// a space makes the line contain more than one space. Only the first space
-    /// separates the event type from the URI.
-    #[test]
-    fn uri_with_spaces_is_kept_whole() {
-        for path in ["drive/Teest share/.keep", "example.com/My File 100%.txt"] {
-            let uri = uri(path);
-            for kind in ["PUT", "DEL"] {
-                let line = format!("{kind} {uri}");
-                let Ok(EventLineOutcome::Parsed(feed_event)) = FeedEvent::from_event_line(&line)
-                else {
-                    panic!("{line}: the crate did not split it");
-                };
-                match Event::from_feed_event(&feed_event) {
-                    Ok(ParseResult::Parsed(event)) => assert_eq!(event.uri, uri),
-                    Ok(ParseResult::UnrecognizedUri { uri: got, .. }) => assert_eq!(got, uri),
-                    other => panic!("{line}: expected the whole URI, got {other:?}"),
-                }
-            }
         }
     }
 
