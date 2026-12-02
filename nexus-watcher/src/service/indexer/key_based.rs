@@ -215,15 +215,15 @@ impl TEventProcessor for KeyBasedEventProcessor {
 
         info!(user_count = users.len(), "Found users");
         let groups = plan_groups(&users, self.users_per_request);
-        let outcomes = self.fetch_and_handle(groups, &stop).await;
+        let outcome_of: HashMap<PublicKey, UserOutcome> = self
+            .fetch_and_handle(groups, &stop)
+            .await
+            .into_iter()
+            .collect();
 
         // The users the run never started come before the ones it cut short. Were the
         // ones cut short first again, a few users whose events are slow to handle would
         // take every handle slot of every run, and the users behind them would never start.
-        let outcome_of: HashMap<&PublicKey, UserOutcome> = outcomes
-            .iter()
-            .map(|(user_pk, outcome)| (user_pk, *outcome))
-            .collect();
         let never_started = users
             .iter()
             .filter(|user| !outcome_of.contains_key(&user.pk));
@@ -304,32 +304,19 @@ impl KeyBasedEventProcessor {
         groups: Vec<Vec<PlannedUser>>,
         stop: &Arc<StopSignal>,
     ) -> Vec<(PublicKey, UserOutcome)> {
-        let fetch = {
+        let fetch = move |group| {
             let (this, stop) = (self.clone(), stop.clone());
-            move |group| {
-                let (this, stop) = (this.clone(), stop.clone());
-                let fetch = async move { this.fetch_group_or_stop(group, &stop).await };
-                FetchTask(tokio::spawn(fetch.in_current_span()))
-            }
+            let fetch = async move { this.fetch_group_or_stop(group, &stop).await };
+            FetchTask(tokio::spawn(fetch.in_current_span()))
         };
-        let handle = {
-            let (this, stop) = (self.clone(), stop.clone());
-            move |(user, fetched)| {
-                let (this, stop) = (this.clone(), stop.clone());
-                async move {
-                    let turn = AssertUnwindSafe(this.finish_user_turn(user, fetched, &stop))
-                        .catch_unwind()
-                        .await;
-                    if turn.is_err() {
-                        stop.stop_for_panic();
-                    }
-                    turn
-                }
+        let handle = move |(user, fetched)| async move {
+            let turn = AssertUnwindSafe(self.finish_user_turn(user, fetched, stop))
+                .catch_unwind()
+                .await;
+            if turn.is_err() {
+                stop.stop_for_panic();
             }
-        };
-        let stopped = {
-            let stop = stop.clone();
-            async move { stop.stopped().await }
+            turn
         };
 
         let turns: Vec<UserTurn> = stream::iter(groups)
@@ -339,7 +326,7 @@ impl KeyBasedEventProcessor {
             .flat_map(stream::iter)
             // Ends the fetch stage while requests are still in flight, where the
             // `take_while` below would wait for the next of them to answer
-            .take_until(stopped)
+            .take_until(stop.stopped())
             .take_while(not_stopped(stop))
             .map(handle)
             .buffer_unordered(self.handle_concurrency.max(1))
@@ -732,8 +719,7 @@ fn plan_groups(users: &[PlannedUser], users_per_request: u16) -> Vec<Vec<Planned
 }
 
 /// A `take_while` predicate that lets items through until `stop` is set.
-fn not_stopped<T>(stop: &Arc<StopSignal>) -> impl FnMut(&T) -> future::Ready<bool> {
-    let stop = stop.clone();
+fn not_stopped<T>(stop: &StopSignal) -> impl FnMut(&T) -> future::Ready<bool> + '_ {
     move |_| future::ready(!stop.is_set())
 }
 

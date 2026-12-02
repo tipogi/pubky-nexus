@@ -271,8 +271,8 @@ impl HomeserverClient for MockHomeserverClient {
 
         // One user's failure is the whole request's, and such a request serves no event
         let response = match failure {
-            Some(_) => Vec::new(),
-            None => take_in_cursor_order(&mut batches, limit),
+            Some(kind) => Err(failed(kind)),
+            None => Ok(take_in_cursor_order(&mut batches, limit)),
         };
         // The homeserver still holds what the response did not: the next request gets it
         let mut user_events = self.user_events.lock().await;
@@ -282,10 +282,7 @@ impl HomeserverClient for MockHomeserverClient {
             }
         }
 
-        match failure {
-            Some(kind) => Err(failed(kind)),
-            None => Ok(response),
-        }
+        response
     }
 
     async fn get_resource(
