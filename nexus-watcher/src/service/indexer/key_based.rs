@@ -129,16 +129,16 @@ impl Run<Event, EventProcessorError> for KeyBasedEventProcessor {
         info!(user_count = users.len(), "Found users");
         self.user_resume_points.order(&hs_id, &mut users).await;
 
-        for (index, (user_pk, cursor)) in users.iter().enumerate() {
+        for (index, (user_pubkey, cursor)) in users.iter().enumerate() {
             if *self.shutdown_rx.borrow() {
                 debug!("Shutdown detected; stopping user iteration");
                 return Ok(RunOutcome::Completed);
             }
-            let user_id = user_pk.z32();
+            let user_id = user_pubkey.z32();
 
             // Users whose event fetch previously returned 404 are skipped for an
             // increasing number of runs (see `UserNotFoundBackoff`).
-            if self.user_not_found_backoff.consume_skip(user_pk).await {
+            if self.user_not_found_backoff.consume_skip(user_pubkey).await {
                 debug!(
                     %user_id, action = "skip_user",
                     "Skipping user due to prior 404 (NotFound404) backoff",
@@ -146,8 +146,12 @@ impl Run<Event, EventProcessorError> for KeyBasedEventProcessor {
                 continue;
             }
 
-            match self.process_user(user_pk, *cursor, deadline).await {
-                Ok(()) => self.user_not_found_backoff.record_success(user_pk).await,
+            match self.process_user(user_pubkey, *cursor, deadline).await {
+                Ok(()) => {
+                    self.user_not_found_backoff
+                        .record_success(user_pubkey)
+                        .await
+                }
                 Err(err) => {
                     if err.should_not_retry_now() {
                         error!(
@@ -158,7 +162,9 @@ impl Run<Event, EventProcessorError> for KeyBasedEventProcessor {
                     }
 
                     if err.is_not_found() {
-                        self.user_not_found_backoff.record_failure(user_pk).await;
+                        self.user_not_found_backoff
+                            .record_failure(user_pubkey)
+                            .await;
                         warn!(
                             %user_id, action = "skip_user", ?err,
                             "User event fetch returned 404; backing off this user for future runs",
@@ -232,10 +238,10 @@ impl KeyBasedEventProcessor {
     ///
     /// Each user gets their own `limit` budget, ensuring fair progress regardless
     /// of how many events other users have produced.
-    #[tracing::instrument(name = "dx.user_events.process", skip_all, fields(user_id = %user_pk.z32()))]
+    #[tracing::instrument(name = "dx.user_events.process", skip_all, fields(user_id = %user_pubkey.z32()))]
     async fn process_user(
         &self,
-        user_pk: &PublicKey,
+        user_pubkey: &PublicKey,
         cursor: EventCursor,
         deadline: Instant,
     ) -> Result<(), EventProcessorError> {
@@ -244,14 +250,14 @@ impl KeyBasedEventProcessor {
             .client
             .read_stream(
                 &self.hs_pubkey,
-                user_pk,
+                user_pubkey,
                 cursor,
                 self.limit,
                 USER_EVENTS_PATH,
             )
             .await?;
 
-        let user_id = user_pk.z32();
+        let user_id = user_pubkey.z32();
         if stream_events.is_empty() {
             return Ok(());
         }
@@ -270,7 +276,7 @@ impl KeyBasedEventProcessor {
         }
 
         let (latest_cursor, result) = self
-            .process_user_events(hs_id, user_pk, cursor, stream_events, deadline)
+            .process_user_events(hs_id, user_pubkey, cursor, stream_events, deadline)
             .await;
 
         if let Some(cursor_val) = latest_cursor {

@@ -5,9 +5,9 @@ use crate::errors::EventProcessorError;
 use crate::events::{Event, ParseResult};
 use chrono::{DateTime, Utc};
 use nexus_common::config::EventRetryConfig;
+use nexus_common::models::homeserver::parse_hs_pubkey;
 use nexus_common::WatcherConfig;
 use pubky::PublicKey;
-use pubky_social_specs::PubkyId;
 use tokio::sync::watch::Receiver;
 use tracing::{debug, error, info, warn};
 
@@ -394,8 +394,7 @@ fn retry_target(retry_event: &RetryEvent) -> Result<(Event, PublicKey), Unretrya
     };
     // A canonical id is not enough: its bytes must also be an Ed25519 key, or the homeserver
     // can never deliver the line
-    let origin_hs_pubkey = PubkyId::try_from(&retry_event.origin_homeserver_id)
-        .and_then(|hs_id| hs_id.to_public_key())
+    let origin_hs_pubkey = parse_hs_pubkey(&retry_event.origin_homeserver_id)
         .map_err(|_| Unretryable::OriginNotAKey)?;
     Ok((event, origin_hs_pubkey))
 }

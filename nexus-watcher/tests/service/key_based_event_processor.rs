@@ -636,30 +636,47 @@ async fn key_based_runner_backs_off_homeserver_after_spent_budget() -> Result<()
     Ok(())
 }
 
-/// Verifies a homeserver id in the graph that is canonical text but no public key gets no
-/// turn and no backoff entry, while a valid homeserver beside it still gets its turn.
+/// Verifies a homeserver id in the graph that is not the canonical text of a public key gets
+/// no turn: one that is no key, the primary homeserver's key spelled `pk:<z32>`, and another
+/// key spelled with non-zero pad bits. A valid homeserver beside them still gets its turn.
 #[tokio_shared_rt::test(shared)]
-async fn key_based_runner_gives_no_turn_to_a_homeserver_id_that_is_no_key() -> Result<(), DynError>
-{
+async fn key_based_runner_gives_no_turn_to_a_homeserver_id_that_is_no_canonical_key(
+) -> Result<(), DynError> {
     setup().await?;
 
     let (hs_keypair, homeserver) = create_homeserver().await?;
     create_user_on_homeserver(&homeserver).await?;
-    let not_a_key = Homeserver::new(PubkyId::try_from(NOT_A_PUBLIC_KEY)?);
-    not_a_key.put_to_graph().await?;
-    create_user_on_homeserver(&not_a_key).await?;
-    let runner = runner(Arc::new(MockHomeserverClient::default()));
+    let mut runner = runner(Arc::new(MockHomeserverClient::default()));
+    let primary_hs_pubkey = Keypair::random().public_key();
+    runner.primary_homeserver = PubkyId::from(primary_hs_pubkey.clone());
+    let other_hs_pubkey = Keypair::random().public_key();
+    let hs_ids = vec![
+        NOT_A_PUBLIC_KEY.to_string(),
+        format!("pk:{}", primary_hs_pubkey.z32()),
+        with_pad_bits_set(&other_hs_pubkey.z32()),
+    ];
+    for hs_id in &hs_ids {
+        create_user_hosted_by(hs_id).await?;
+    }
 
-    let stats = runner.run().await?.0;
+    let result = runner.run().await;
+    exec_single_row(
+        Query::new(
+            "delete_homeservers_that_are_no_canonical_key",
+            "MATCH (hs:Homeserver) WHERE hs.id IN $ids DETACH DELETE hs",
+        )
+        .param("ids", hs_ids),
+    )
+    .await?;
+    let stats = result?.0;
 
     assert!(
         stats
             .turns
             .iter()
-            .all(|turn| turn.hs_pubkey.z32() != NOT_A_PUBLIC_KEY),
-        "an id that is no key must get no turn"
+            .all(|turn| turn.hs_pubkey != primary_hs_pubkey && turn.hs_pubkey != other_hs_pubkey),
+        "an id that is not the canonical text of a key must get no turn"
     );
-    assert!(!runner.backoff.should_skip(NOT_A_PUBLIC_KEY));
     let turn = stats
         .turns
         .iter()
@@ -667,16 +684,19 @@ async fn key_based_runner_gives_no_turn_to_a_homeserver_id_that_is_no_key() -> R
         .expect("the valid homeserver was run");
     assert_eq!(turn.status, TurnStatus::Ok);
 
-    exec_single_row(
-        Query::new(
-            "delete_homeserver_that_is_no_key",
-            "MATCH (hs:Homeserver {id: $id}) DETACH DELETE hs",
-        )
-        .param("id", NOT_A_PUBLIC_KEY),
-    )
-    .await?;
-
     Ok(())
+}
+
+/// `z32`, the canonical text of a key, with the 4 pad bits of its last character set: the
+/// same key to a lenient parser, but not the canonical text.
+fn with_pad_bits_set(z32: &str) -> String {
+    let (head, last) = z32.split_at(z32.len() - 1);
+    let last = match last {
+        "y" => "b",
+        "o" => "t",
+        other => panic!("the last character of a canonical key is y or o, not {other}"),
+    };
+    format!("{head}{last}")
 }
 
 /// Verifies homeserver transport failures abort before fetching subsequent users.
@@ -1244,6 +1264,11 @@ async fn create_homeserver() -> Result<(Keypair, Homeserver), DynError> {
 }
 
 async fn create_user_on_homeserver(homeserver: &Homeserver) -> Result<String, DynError> {
+    create_user_hosted_by(&homeserver.id).await
+}
+
+/// Creates a user hosted by the homeserver whose graph id is `hs_id`, any text.
+async fn create_user_hosted_by(hs_id: &str) -> Result<String, DynError> {
     let user_id = random_pubky_id();
     let user = UserDetails {
         id: user_id.clone(),
@@ -1258,7 +1283,7 @@ async fn create_user_on_homeserver(homeserver: &Homeserver) -> Result<String, Dy
     };
 
     user.put_to_graph().await?;
-    set_user_homeserver(&user_id, &homeserver.id).await?;
+    set_user_homeserver(&user_id, hs_id).await?;
 
     Ok(user_id.to_string())
 }

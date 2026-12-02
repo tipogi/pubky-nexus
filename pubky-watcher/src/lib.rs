@@ -48,11 +48,18 @@
 //! no database, no metrics and no configuration with it.
 //!
 //! A [`pubky::PublicKey`]'s `Display` (`to_string()`, `%pk`, `format!("{pk}")`) prints
-//! `pubky<z32>`, a form that matches no bare key stored or logged elsewhere. The crate never
-//! uses it for a Homeserver pubkey or a User pubkey, and an Indexer should not either: a log
-//! line names a key through [`as_inner()`](pubky::PublicKey::as_inner), whose `Display` is the
-//! bare z-base-32 key, and text that is stored or compared is
-//! [`z32()`](pubky::PublicKey::z32). Parsing reads both forms.
+//! `pubky<z32>`, a form that matches no bare z-base-32 text stored or logged elsewhere. The
+//! crate never uses it for a Homeserver pubkey or a User pubkey, and an Indexer should not
+//! either: a log line names one through [`as_inner()`](pubky::PublicKey::as_inner), whose
+//! `Display` is the bare z-base-32 text, and text that is stored or compared is
+//! [`z32()`](pubky::PublicKey::z32). Its `Debug` is built from that `Display`, so a value
+//! printed with `Debug` that holds a Homeserver pubkey or a User pubkey shows the
+//! `pubky<z32>` form: the error of a failed Run, which the crate logs with `Debug`, and a
+//! [`StopReason`] do.
+//!
+//! To parse one, `str::parse` and `TryFrom<&str>` read both forms;
+//! [`PublicKey::try_from_z32`](pubky::PublicKey::try_from_z32) and the SDK's `Deserialize`
+//! from a text format read only the bare z-base-32 text.
 
 #![warn(missing_docs)]
 

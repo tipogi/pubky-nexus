@@ -77,10 +77,8 @@ pub async fn create_random_homeservers_and_persist(
     create_active_users: Option<u64>,
 ) {
     let hs_pubkey = Keypair::random().public_key();
-    let homeserver_id = PubkyId::from(hs_pubkey.clone());
-    Homeserver::persist_if_unknown(homeserver_id.clone())
-        .await
-        .unwrap();
+    let hs_id = PubkyId::from(hs_pubkey.clone());
+    Homeserver::persist_if_unknown(hs_id.clone()).await.unwrap();
 
     // Create test users linked to this homeserver via HOSTED_BY
     if let Some(count) = create_active_users {
@@ -99,13 +97,13 @@ pub async fn create_random_homeservers_and_persist(
                 epoch: Epoch::V0,
             };
             user.put_to_graph().await.unwrap();
-            set_user_homeserver(&user_id, &homeserver_id).await.unwrap();
+            set_user_homeserver(&user_id, &hs_id).await.unwrap();
         }
     }
 
     let event_processor = MockEventProcessor {
         hs_pubkey,
-        homeserver_id,
+        homeserver_id: hs_id,
         sleep_duration,
         processor_status,
         slow_run_threshold,
@@ -130,16 +128,14 @@ pub fn create_mock_event_processors(
         (HS_IDS[4], Some(1), Success),
     ]
     .into_iter()
-    .map(
-        |(homeserver_id, sleep_duration_sec, status)| MockEventProcessor {
-            hs_pubkey: PublicKey::try_from_z32(homeserver_id).unwrap(),
-            homeserver_id: PubkyId::try_from(homeserver_id).unwrap(),
-            sleep_duration: sleep_duration_sec.map(Duration::from_secs),
-            processor_status: status,
-            slow_run_threshold,
-            shutdown_rx: shutdown_rx.clone(),
-            event_handler: event_handler.clone(),
-        },
-    )
+    .map(|(hs_id, sleep_duration_sec, status)| MockEventProcessor {
+        hs_pubkey: PublicKey::try_from_z32(hs_id).unwrap(),
+        homeserver_id: PubkyId::try_from(hs_id).unwrap(),
+        sleep_duration: sleep_duration_sec.map(Duration::from_secs),
+        processor_status: status,
+        slow_run_threshold,
+        shutdown_rx: shutdown_rx.clone(),
+        event_handler: event_handler.clone(),
+    })
     .collect()
 }

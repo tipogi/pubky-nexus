@@ -159,6 +159,8 @@ impl Cycle<StreamEvent, BoxError> for StagingCycle {
     }
 
     async fn homeservers(&self) -> Result<Vec<PublicKey>, BoxError> {
+        // `?` only because this is a constant: a list read from a database drops and logs a
+        // value that does not parse, since an `Err` here ends the Cycle with no Turn.
         Ok(vec![PublicKey::try_from_z32(STAGING_HOMESERVER)?])
     }
 }

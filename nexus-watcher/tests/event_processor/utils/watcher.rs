@@ -168,14 +168,12 @@ impl WatcherTest {
         // Create a random homeserver with a random public key
         let homeserver = testnet.create_random_homeserver().await?;
         let hs_pubkey = homeserver.public_key();
-        let homeserver_id = PubkyId::from(hs_pubkey.clone());
+        let hs_id = PubkyId::from(hs_pubkey.clone());
         let admin_socket = homeserver
             .admin_server()
             .map(|admin| admin.listen_socket())
             .ok_or_else(|| anyhow!("the test homeserver runs no admin server"))?;
-        Homeserver::persist_if_unknown(homeserver_id.clone())
-            .await
-            .unwrap();
+        Homeserver::persist_if_unknown(hs_id.clone()).await.unwrap();
 
         // The watcher's client, over the test homeserver's SDK client, with the blob cap the
         // oversized-file tests set
@@ -190,7 +188,7 @@ impl WatcherTest {
 
         Ok(Self {
             testnet,
-            homeserver_id,
+            homeserver_id: hs_id,
             hs_pubkey,
             admin_socket,
             client,
@@ -220,10 +218,10 @@ impl WatcherTest {
         Ok(())
     }
 
-    /// Reads the events of the users bound to `homeserver_id`, an external homeserver,
+    /// Reads the events of the users bound to `hs_id`, an external homeserver,
     /// the way the watcher does: through a key-based processor sharing the primary
     /// processor's client, handler and retry scheduler.
-    pub async fn process_external_homeserver(&self, homeserver_id: &PubkyId) -> Result<()> {
+    pub async fn process_external_homeserver(&self, hs_id: &PubkyId) -> Result<()> {
         let runner = KeyBasedEventProcessorRunner::new(
             &WatcherConfig::default(),
             self.client.clone(),
@@ -232,7 +230,7 @@ impl WatcherTest {
             self.event_processor_runner.shutdown_rx.clone(),
         );
         runner
-            .build_run(&homeserver_id.to_public_key().map_err(|e| anyhow!(e))?)
+            .build_run(&hs_id.to_public_key().map_err(|e| anyhow!(e))?)
             .await
             .map_err(|e| anyhow!(e))?
             .run()

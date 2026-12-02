@@ -1,10 +1,11 @@
 use super::file::ConfigLoader;
 use super::{default_stack, FeaturesConfig, StackConfig};
+use crate::models::homeserver::parse_hs_pubkey;
 use async_trait::async_trait;
 use pubky::PublicKey;
 use pubky_social_specs::legacy_v0::VALIDATION_LIMITS;
 use pubky_social_specs::PubkyId;
-use serde::{de::Error, Deserialize, Deserializer, Serialize, Serializer};
+use serde::{de::Error, Deserialize, Deserializer, Serialize};
 use std::fmt::Debug;
 
 // Testnet homeserver key
@@ -95,14 +96,12 @@ impl Default for EventRetryConfig {
 }
 
 /// Configuration settings for the Nexus Watcher service
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
 pub struct WatcherConfig {
-    /// Default, prioritized homeserver. Read and written as its bare z-base-32 key; a value
-    /// that is no public key fails the config load.
-    #[serde(
-        serialize_with = "serialize_homeserver",
-        deserialize_with = "deserialize_homeserver"
-    )]
+    /// Default, prioritized homeserver. Read and written as its bare z-base-32 text (the
+    /// SDK's `Serialize` writes that form to a text format); a value that is no public key
+    /// fails the config load.
+    #[serde(deserialize_with = "deserialize_homeserver")]
     pub homeserver: PublicKey,
 
     /// Maximum number of events to fetch per run from the primary homeserver.
@@ -184,6 +183,57 @@ pub struct WatcherConfig {
     pub moderated_tags: Vec<String>,
 }
 
+/// As derived, but the primary homeserver is its bare z-base-32 text: the `Debug` of its key
+/// prints `pubky<z32>`, which no log search for the stored id finds.
+impl Debug for WatcherConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            homeserver,
+            events_limit,
+            key_based_events_limit,
+            monitored_homeservers_limit,
+            primary_hs_monitoring_interval_ms,
+            external_hs_monitoring_interval_ms,
+            hs_resolver_interval_ms,
+            hs_resolver_ttl,
+            initial_backoff_secs,
+            max_backoff_secs,
+            retry_processor_interval_ms,
+            max_file_size,
+            stack,
+            features,
+            retry,
+            moderation_id,
+            moderated_tags,
+        } = self;
+        f.debug_struct("WatcherConfig")
+            .field("homeserver", &homeserver.z32())
+            .field("events_limit", events_limit)
+            .field("key_based_events_limit", key_based_events_limit)
+            .field("monitored_homeservers_limit", monitored_homeservers_limit)
+            .field(
+                "primary_hs_monitoring_interval_ms",
+                primary_hs_monitoring_interval_ms,
+            )
+            .field(
+                "external_hs_monitoring_interval_ms",
+                external_hs_monitoring_interval_ms,
+            )
+            .field("hs_resolver_interval_ms", hs_resolver_interval_ms)
+            .field("hs_resolver_ttl", hs_resolver_ttl)
+            .field("initial_backoff_secs", initial_backoff_secs)
+            .field("max_backoff_secs", max_backoff_secs)
+            .field("retry_processor_interval_ms", retry_processor_interval_ms)
+            .field("max_file_size", max_file_size)
+            .field("stack", stack)
+            .field("features", features)
+            .field("retry", retry)
+            .field("moderation_id", moderation_id)
+            .field("moderated_tags", moderated_tags)
+            .finish()
+    }
+}
+
 impl Default for WatcherConfig {
     /// The default values are derived from predefined constants
     /// This implementation is not secure as it may panic if the homeserver
@@ -227,17 +277,11 @@ fn default_key_based_events_limit() -> u16 {
     DEFAULT_KEY_BASED_EVENTS_LIMIT
 }
 
-/// Writes the primary homeserver as its bare z-base-32 key, the form the config file holds.
-fn serialize_homeserver<S: Serializer>(hs_pubkey: &PublicKey, s: S) -> Result<S::Ok, S::Error> {
-    s.serialize_str(&hs_pubkey.z32())
-}
-
-/// Reads the primary homeserver from the same text a [`PubkyId`] accepts, which must also be a
-/// public key.
+/// Reads the primary homeserver by the rule of [`parse_hs_pubkey`], stricter than the SDK's
+/// own `Deserialize`.
 fn deserialize_homeserver<'de, D: Deserializer<'de>>(d: D) -> Result<PublicKey, D::Error> {
-    let hs_id = PubkyId::deserialize(d)?;
-    hs_id
-        .to_public_key()
+    let hs_id = String::deserialize(d)?;
+    parse_hs_pubkey(&hs_id)
         .map_err(|e| D::Error::custom(format!("homeserver {hs_id} is no public key: {e}")))
 }
 
@@ -289,4 +333,26 @@ fn default_retry_processor_interval_ms() -> u64 {
 
 fn default_max_file_size() -> u64 {
     DEFAULT_MAX_FILE_SIZE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::WatcherConfig;
+
+    /// The config is logged with `Debug` at startup, and a log names a homeserver by its bare
+    /// z-base-32 text, never in the `pubky<z32>` form of its key's `Debug`.
+    #[test]
+    fn debug_names_the_homeserver_by_its_bare_z32() {
+        let config = WatcherConfig::default();
+
+        let hs_id = config.homeserver.z32();
+
+        let debug = format!("{config:?}");
+
+        assert!(
+            debug.contains(&format!("homeserver: \"{hs_id}\"")),
+            "{debug}"
+        );
+        assert!(!debug.contains(&format!("pubky{hs_id}")), "{debug}");
+    }
 }

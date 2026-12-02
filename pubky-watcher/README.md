@@ -129,3 +129,8 @@ Breaking changes so far:
   z-base-32 text: `Cycle::homeservers` returns `Vec<PublicKey>`; `Cycle::build_run`,
   `Cycle::should_skip` and `Cycle::record_turn` take `&PublicKey`; `Run::hs_pubkey` returns
   `&PublicKey`; `Turn::hs_pubkey` is a `PublicKey`, and `CycleStats::add_turn` takes one.
+  Code that formatted `Run::hs_pubkey()` or `Turn::hs_pubkey` with `to_string()`, `{}` or `%`
+  still compiles, but now prints `pubky<z32>` where it printed the bare z-base-32 text: use
+  `z32()` for text that is stored or compared, and `as_inner()` in a log line.
+- `Turn` is `#[non_exhaustive]`: it can no longer be built with a struct literal or
+  destructured without `..` outside the crate.

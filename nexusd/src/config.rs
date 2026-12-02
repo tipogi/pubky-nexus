@@ -523,7 +523,8 @@ mod tests {
             .expect_err("a primary homeserver that is no public key must fail the load");
 
         assert!(
-            err.to_string().contains("homeserver"),
+            err.to_string()
+                .contains(&format!("homeserver {NOT_A_PUBLIC_KEY} is no public key")),
             "the error must name the field: {err}"
         );
     }

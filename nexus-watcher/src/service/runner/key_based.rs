@@ -6,7 +6,7 @@ use crate::service::indexer::{KeyBasedEventProcessor, NexusEventProcessor};
 use crate::service::stats::{CycleReport, CycleStats, TurnStatus};
 use crate::service::KEY_BASED_RUN_BUDGET;
 use crate::METER_NAME;
-use nexus_common::models::homeserver::{Homeserver, HsBlacklist};
+use nexus_common::models::homeserver::{parse_hs_pubkey, Homeserver, HsBlacklist};
 use nexus_common::types::DynError;
 use nexus_common::WatcherConfig;
 use opentelemetry::global;
@@ -165,13 +165,15 @@ impl Cycle<Event, EventProcessorError> for KeyBasedEventProcessorRunner {
         }))
     }
 
-    /// The homeservers by priority, each parsed into its key. An id in the graph that is no
-    /// key is logged and dropped: it gets no turn, so no backoff entry and no metric.
+    /// The homeservers by priority, each parsed into its key by [`parse_hs_pubkey`]. An id
+    /// in the graph that is not the canonical text of a key is logged and dropped: it gets no
+    /// turn, so no backoff entry and no metric. So the primary and blacklist filters, which
+    /// compare the graph text, cannot be passed by another spelling of a key they name.
     async fn homeservers(&self) -> Result<Vec<PublicKey>, DynError> {
         let hs_ids = self.hs_by_priority().await?;
         let mut hs_pubkeys = Vec::with_capacity(hs_ids.len());
         for hs_id in hs_ids {
-            match PublicKey::try_from_z32(&hs_id) {
+            match parse_hs_pubkey(&hs_id) {
                 Ok(hs_pubkey) => hs_pubkeys.push(hs_pubkey),
                 Err(e) => error!(
                     homeserver = %hs_id,

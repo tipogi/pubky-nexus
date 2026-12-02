@@ -111,10 +111,10 @@ mod tests {
     }
 
     impl RecordingRunner {
-        /// A runner over `homeservers` random homeservers, in order.
-        fn new(homeservers: usize, poll_limit: usize) -> Self {
+        /// A runner over `homeserver_count` random homeservers, in order.
+        fn new(homeserver_count: usize, poll_limit: usize) -> Self {
             Self {
-                hs_pubkeys: (0..homeservers).map(|_| random_pk()).collect(),
+                hs_pubkeys: (0..homeserver_count).map(|_| random_pk()).collect(),
                 poll_limit,
                 backoff: HomeserverBackoff::default(),
                 built: Mutex::new(vec![]),
