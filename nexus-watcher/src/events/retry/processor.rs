@@ -392,8 +392,6 @@ fn retry_target(retry_event: &RetryEvent) -> Result<(Event, PublicKey), Unretrya
         }
         Err(_) => return Err(Unretryable::CorruptedLine),
     };
-    // A canonical id is not enough: its bytes must also be an Ed25519 key, or the homeserver
-    // can never deliver the line
     let origin_hs_pubkey = parse_hs_pubkey(&retry_event.origin_homeserver_id)
         .map_err(|_| Unretryable::OriginNotAKey)?;
     Ok((event, origin_hs_pubkey))

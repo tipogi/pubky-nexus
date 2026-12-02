@@ -66,8 +66,7 @@ impl Cycle<Event, EventProcessorError> for HsEventProcessorRunner {
 
     /// Creates and returns a new event processor instance for the specified homeserver
     async fn build_run(&self, hs_pubkey: &PublicKey) -> Result<Arc<NexusEventProcessor>, DynError> {
-        let hs_id = PubkyId::from(hs_pubkey.clone());
-        let homeserver = Homeserver::get_by_id(hs_id)
+        let homeserver = Homeserver::get_by_id(PubkyId::from(hs_pubkey.clone()))
             .await?
             .ok_or("Homeserver not found")?;
 

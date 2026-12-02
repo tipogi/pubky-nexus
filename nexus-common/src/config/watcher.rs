@@ -98,9 +98,8 @@ impl Default for EventRetryConfig {
 /// Configuration settings for the Nexus Watcher service
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
 pub struct WatcherConfig {
-    /// Default, prioritized homeserver. Read and written as its bare z-base-32 text (the
-    /// SDK's `Serialize` writes that form to a text format); a value that is no public key
-    /// fails the config load.
+    /// Default, prioritized homeserver. Read and written as its bare z-base-32 text; a value
+    /// that is no public key fails the config load.
     #[serde(deserialize_with = "deserialize_homeserver")]
     pub homeserver: PublicKey,
 
@@ -344,7 +343,6 @@ mod tests {
     #[test]
     fn debug_names_the_homeserver_by_its_bare_z32() {
         let config = WatcherConfig::default();
-
         let hs_id = config.homeserver.z32();
 
         let debug = format!("{config:?}");

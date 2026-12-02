@@ -165,10 +165,9 @@ impl Cycle<Event, EventProcessorError> for KeyBasedEventProcessorRunner {
         }))
     }
 
-    /// The homeservers by priority, each parsed into its key by [`parse_hs_pubkey`]. An id
-    /// in the graph that is not the canonical text of a key is logged and dropped: it gets no
-    /// turn, so no backoff entry and no metric. So the primary and blacklist filters, which
-    /// compare the graph text, cannot be passed by another spelling of a key they name.
+    /// The homeservers by priority, each parsed by [`parse_hs_pubkey`]. An id in the graph
+    /// that is not the canonical text of a key is logged and gets no turn, so the primary and
+    /// blacklist filters, which compare the graph text, can't be passed by another spelling.
     async fn homeservers(&self) -> Result<Vec<PublicKey>, DynError> {
         let hs_ids = self.hs_by_priority().await?;
         let mut hs_pubkeys = Vec::with_capacity(hs_ids.len());

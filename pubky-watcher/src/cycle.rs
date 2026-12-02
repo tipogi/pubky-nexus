@@ -166,16 +166,14 @@ where
     /// Called once, at the start of [`Self::run`].
     ///
     /// An Indexer that keeps its Homeservers as text parses them here (the crate docs name
-    /// the SDK's parsers and the forms each reads): a value that is no public key gets no
-    /// Turn.
+    /// the SDK's parsers and the forms each reads).
     ///
     /// The list is not truncated here: [`Self::run_limit`] is applied in [`Self::run`], after
     /// the Homeservers [`Self::should_skip`] names are skipped.
     ///
     /// # Errors
-    /// An `Err` ends [`Self::run`] before any Turn, and [`Self::after_cycle`] is not called.
-    /// So a value that does not parse is better dropped and logged here than returned as an
-    /// `Err`: that would cost every Homeserver its Turn, every Cycle.
+    /// An `Err` ends [`Self::run`] before any Turn, and [`Self::after_cycle`] is not called,
+    /// so a value that does not parse is better dropped and logged than returned as an `Err`.
     async fn homeservers(&self) -> Result<Vec<PublicKey>, Self::Error>;
 
     /// Maximum number of Homeservers whose Run is built and run per Cycle. Homeservers

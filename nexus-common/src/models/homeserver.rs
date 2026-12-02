@@ -13,10 +13,9 @@ use serde::{Deserialize, Deserializer, Serialize};
 use tracing::{info, warn};
 
 /// Parses `hs_id`, a homeserver id as Nexus keeps it (in the graph, the config or a retry
-/// entry), into the homeserver's public key. The text must be a canonical [`PubkyId`] whose
-/// bytes are also an Ed25519 key. Other spellings of a key, which the SDK's parsers accept
-/// (`pk:<z32>`, `pubky<z32>`, a URL, non-zero pad bits), are refused, so `PubkyId::from` the
-/// key gives back `hs_id`.
+/// entry), into its public key: a canonical [`PubkyId`] whose bytes are an Ed25519 key. Other
+/// spellings the SDK's parsers accept (`pk:<z32>`, `pubky<z32>`, a URL, non-zero pad bits)
+/// are refused, so `PubkyId::from` the key gives back `hs_id`.
 pub fn parse_hs_pubkey(hs_id: &str) -> Result<PublicKey, String> {
     PubkyId::try_from(hs_id).and_then(|hs_id| hs_id.to_public_key())
 }

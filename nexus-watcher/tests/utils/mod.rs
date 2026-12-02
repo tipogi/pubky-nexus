@@ -54,7 +54,7 @@ impl EventHandler for MockEventHandler {
         self.handled_homeserver_ids
             .lock()
             .unwrap()
-            .push(PubkyId::from(hs_pubkey.clone()).to_string());
+            .push(hs_pubkey.z32());
 
         match &self.target_uri_substring {
             Some(s) if !event.uri.contains(s) => Ok(()),

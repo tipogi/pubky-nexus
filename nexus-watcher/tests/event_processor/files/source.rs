@@ -20,7 +20,6 @@ use pubky_social_specs::legacy_v0::traits::{HasIdPath, HashId, TimestampId};
 use pubky_social_specs::legacy_v0::{
     blob_uri_builder, file_uri_builder, post_uri_builder, PubkyAppBlob, PubkyAppFile, PubkyAppUser,
 };
-use pubky_social_specs::PubkyId;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -124,14 +123,13 @@ async fn test_a_users_own_blob_is_asked_of_the_homeserver_that_delivered_the_fil
     let files = tempfile::TempDir::new()?;
     let owner_id = random_pubky_id().to_string();
     let hs_pubkey = random_pk();
-    let homeserver = PubkyId::from(hs_pubkey.clone());
     let blob_uri = blob_uri_builder(owner_id.clone(), "0032SSN7Q4EVG".to_string());
     let file = file_with_src(blob_uri.clone());
 
     let (_, client, file_uri) =
         handle_delivered_over_mock(&owner_id, &file, files.path(), &hs_pubkey).await?;
 
-    let delivering = Some(homeserver.to_string());
+    let delivering = Some(hs_pubkey.z32());
     assert_eq!(
         client.fetched_from().await,
         vec![(delivering.clone(), file_uri), (delivering, blob_uri)]
@@ -147,7 +145,6 @@ async fn test_another_users_blob_is_left_to_its_owners_record() -> Result<()> {
     let files = tempfile::TempDir::new()?;
     let owner_id = random_pubky_id().to_string();
     let hs_pubkey = random_pk();
-    let homeserver = PubkyId::from(hs_pubkey.clone());
     let blob_uri = blob_uri_builder(random_pubky_id().to_string(), "0032SSN7Q4EVG".to_string());
     let file = file_with_src(blob_uri.clone());
 
@@ -156,7 +153,7 @@ async fn test_another_users_blob_is_left_to_its_owners_record() -> Result<()> {
 
     assert_eq!(
         client.fetched_from().await,
-        vec![(Some(homeserver.to_string()), file_uri), (None, blob_uri)]
+        vec![(Some(hs_pubkey.z32()), file_uri), (None, blob_uri)]
     );
     Ok(())
 }

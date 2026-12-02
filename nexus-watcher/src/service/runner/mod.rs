@@ -195,11 +195,7 @@ mod tests {
         let CycleReport(second) = runner.run().await.unwrap();
 
         let processor = runner.processor.as_ref().expect("set above");
-        assert_eq!(
-            processor.peak(),
-            1,
-            "two runs of the homeserver were going at once"
-        );
+        assert_eq!(processor.peak(), 1, "two runs were going at once");
         assert_eq!(
             first.count_ok() + second.count_ok(),
             2,

@@ -168,12 +168,14 @@ impl WatcherTest {
         // Create a random homeserver with a random public key
         let homeserver = testnet.create_random_homeserver().await?;
         let hs_pubkey = homeserver.public_key();
-        let hs_id = PubkyId::from(hs_pubkey.clone());
+        let homeserver_id = PubkyId::from(hs_pubkey.clone());
         let admin_socket = homeserver
             .admin_server()
             .map(|admin| admin.listen_socket())
             .ok_or_else(|| anyhow!("the test homeserver runs no admin server"))?;
-        Homeserver::persist_if_unknown(hs_id.clone()).await.unwrap();
+        Homeserver::persist_if_unknown(homeserver_id.clone())
+            .await
+            .unwrap();
 
         // The watcher's client, over the test homeserver's SDK client, with the blob cap the
         // oversized-file tests set
@@ -188,7 +190,7 @@ impl WatcherTest {
 
         Ok(Self {
             testnet,
-            homeserver_id: hs_id,
+            homeserver_id,
             hs_pubkey,
             admin_socket,
             client,
@@ -208,7 +210,7 @@ impl WatcherTest {
     pub async fn ensure_event_processing_complete(&mut self) -> Result<()> {
         if self.ensure_event_processing {
             self.event_processor_runner
-                .build_run(&self.event_processor_runner.primary_hs_pubkey)
+                .build_run(&self.hs_pubkey)
                 .await
                 .map_err(|e| anyhow!(e))?
                 .run()
