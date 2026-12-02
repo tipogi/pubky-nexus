@@ -118,7 +118,9 @@ pub trait StreamReader: Send + Sync + 'static {
 ///
 /// A Read goes to the Homeserver it is given, the one that delivered the Event, so it cannot
 /// reach another one while a User pubkey moves between Homeservers. Only
-/// [`Self::read_blob_by_record`] finds the Homeserver through a Homeserver record.
+/// [`Self::read_blob_by_record`] finds the Homeserver through a Homeserver record. A Handler
+/// is given that Homeserver with each Event: see
+/// [`EventHandler::handle`](crate::EventHandler::handle).
 /// [`WatcherClient`] implements it.
 #[async_trait::async_trait]
 pub trait ResourceReader: Send + Sync + 'static {

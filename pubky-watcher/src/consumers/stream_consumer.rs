@@ -463,9 +463,14 @@ where
         // future is polled. The Run is unwind safe: it holds nothing the call can leave
         // half-changed, and stops without calling the Handler again. Whether a later Run may
         // reuse a Handler that panicked is the Indexer's call.
-        let handled = AssertUnwindSafe(async { self.config.handler.handle(event).await })
-            .catch_unwind()
-            .await;
+        let handled = AssertUnwindSafe(async {
+            self.config
+                .handler
+                .handle(event, &self.config.hs_pubkey)
+                .await
+        })
+        .catch_unwind()
+        .await;
         match handled {
             Ok(result) => result.map_err(HandlerFailure::Error),
             Err(payload) => {
@@ -784,6 +789,8 @@ mod tests {
     #[derive(Default)]
     struct Recorder {
         cursors: Mutex<Vec<u64>>,
+        /// The Homeserver each recorded Event came with.
+        homeservers: Mutex<Vec<PublicKey>>,
         shutdown_after_events: Option<(usize, watch::Sender<bool>)>,
         panic_at_cursor: Option<u64>,
         wait_at_cursor: Option<u64>,
@@ -793,7 +800,7 @@ mod tests {
 
     #[async_trait::async_trait]
     impl EventHandler<StreamEvent, String> for &'static Recorder {
-        async fn handle(&self, event: &StreamEvent) -> Result<(), String> {
+        async fn handle(&self, event: &StreamEvent, hs_pubkey: &PublicKey) -> Result<(), String> {
             let cursor = event.cursor.id();
             if self.panic_at_cursor == Some(cursor) {
                 panic!("the handler panicked at cursor {cursor}");
@@ -801,6 +808,7 @@ mod tests {
             {
                 let mut cursors = self.cursors.lock().unwrap();
                 cursors.push(cursor);
+                self.homeservers.lock().unwrap().push(hs_pubkey.clone());
                 if let Some((after, shutdown)) = &self.shutdown_after_events {
                     if cursors.len() == *after {
                         shutdown.send(true).unwrap();
@@ -855,6 +863,29 @@ mod tests {
             ]
         );
         assert_eq!(*handler.cursors.lock().unwrap(), [11, 12, 31]);
+    }
+
+    /// One Handler serves two Consumers, and each call names the Homeserver of the Consumer
+    /// that made it: the one to read the Event's Resource from.
+    #[tokio::test]
+    async fn each_event_comes_with_the_homeserver_that_delivered_it() {
+        let alice = key();
+        let handler = recorder();
+        let (first, second) = (key(), key());
+
+        for hs in [&first, &second] {
+            let reader = Streams::new(vec![(&alice, vec![event(&alice, 11)])]);
+            let outcome = Watcher::stream(reader, hs.clone())
+                .handler(handler)
+                .build()
+                .unwrap()
+                .run(vec![(alice.clone(), EventCursor::new(10))])
+                .await
+                .unwrap();
+            assert_eq!(outcome.handled_events, 1);
+        }
+
+        assert_eq!(*handler.homeservers.lock().unwrap(), [first, second]);
     }
 
     /// One Consumer makes any number of Runs: the Checkpoints of a Run that did not stop are
@@ -1533,7 +1564,11 @@ mod tests {
 
     #[async_trait::async_trait]
     impl EventHandler<StreamEvent, FailedAt> for &'static FailingAt {
-        async fn handle(&self, event: &StreamEvent) -> Result<(), FailedAt> {
+        async fn handle(
+            &self,
+            event: &StreamEvent,
+            _hs_pubkey: &PublicKey,
+        ) -> Result<(), FailedAt> {
             let cursor = event.cursor.id();
             if cursor == self.fail_at {
                 return Err(FailedAt(cursor));
@@ -1627,13 +1662,15 @@ mod tests {
     }
 
     impl EventHandler<StreamEvent, String> for PanicsBeforeItsFuture {
-        fn handle<'life0, 'life1, 'async_trait>(
+        fn handle<'life0, 'life1, 'life2, 'async_trait>(
             &'life0 self,
             _event: &'life1 StreamEvent,
+            _hs_pubkey: &'life2 PublicKey,
         ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'async_trait>>
         where
             'life0: 'async_trait,
             'life1: 'async_trait,
+            'life2: 'async_trait,
             Self: 'async_trait,
         {
             std::panic::resume_unwind((self.payload)())

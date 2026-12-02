@@ -17,7 +17,7 @@ by then.
 |---|---|
 | Every user of one Homeserver | A Feed consumer |
 | Chosen users on one Homeserver | A Stream consumer |
-| Several Homeservers | One Consumer per Homeserver, in your own loop |
+| Several Homeservers | One Consumer per Homeserver, in your own loop; they can share one Handler |
 | With your own Retry queue, backoff or Event | Your own `Run` under a `Cycle` |
 
 ## Quick start: a Feed consumer
@@ -27,14 +27,16 @@ hosts, under one Cursor. The crate re-exports neither `pubky` (`PublicKey`, `Eve
 `async-trait`: depend on both.
 
 ```rust,ignore
-use pubky::EventCursor;
+use pubky::{EventCursor, PublicKey};
 use pubky_watcher::{EventHandler, FeedEvent, Watcher, WatcherClient};
 
 // `Index`, its `index`, and `IndexError` with its `is_permanent` are yours.
 #[async_trait::async_trait]
 impl EventHandler<FeedEvent, IndexError> for Index {
-    async fn handle(&self, event: &FeedEvent) -> Result<(), IndexError> {
-        match self.index(event.event_type, event.uri()).await {
+    // `hs_pubkey` delivered the Event: read its Resource from there, not from the
+    // Homeserver the User's Homeserver record names.
+    async fn handle(&self, event: &FeedEvent, hs_pubkey: &PublicKey) -> Result<(), IndexError> {
+        match self.index(event.event_type, event.uri(), hs_pubkey).await {
             // `Ok` moves past the Event: here, also past one that can never be indexed.
             Err(error) if error.is_permanent() => Ok(()),
             // An error asks for the Event again: the next Run reads this Batch again.
@@ -58,14 +60,15 @@ Homeserver, with one Cursor per User pubkey. It is built once, and each Run is g
 
 ```rust,ignore
 use std::time::Duration;
+use pubky::PublicKey;
 use pubky_watcher::{EventHandler, StreamEvent, Watcher, WatcherClient};
 
 #[async_trait::async_trait]
 impl EventHandler<StreamEvent, IndexError> for Index {
-    async fn handle(&self, event: &StreamEvent) -> Result<(), IndexError> {
+    async fn handle(&self, event: &StreamEvent, hs_pubkey: &PublicKey) -> Result<(), IndexError> {
         // The same choice: `Ok` moves that user's Checkpoint past the Event, and an error
         // keeps that user at it, while the other users are read as before.
-        self.index(event.event_type, event.uri()).await
+        self.index(event.event_type, event.uri(), hs_pubkey).await
     }
 }
 
