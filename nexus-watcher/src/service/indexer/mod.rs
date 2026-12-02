@@ -22,8 +22,8 @@ pub type RunError = pubky_watcher::run::RunError<EventProcessorError>;
 pub type NexusEventProcessor = dyn Run<Event, EventProcessorError>;
 
 /// The key of homeserver `id`, for a call to it. A format-valid ID need not be a curve point;
-/// such an ID fails `op` as a malformed request, labelled with the ID. That never changes,
-/// so a processor converts its homeserver's ID before the calls of a run and stops there.
+/// such an ID fails `op` as a malformed request, labelled with the ID. The handler's reads use
+/// it; a processor gets its homeserver's key when it is built.
 pub(crate) fn homeserver_public_key(id: &PubkyId, op: HsOp) -> Result<PublicKey, HsError> {
     id.to_public_key().map_err(|e| HsError {
         hs: id.to_string(),

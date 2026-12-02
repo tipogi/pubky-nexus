@@ -33,7 +33,6 @@ const EVENTS_PER_RUN: u16 = 8;
 /// Event, and moves the Cursor once the Batch is handled.
 struct PrintRun {
     hs_pubkey: PublicKey,
-    hs_pubkey_z32: String,
     reader: Arc<dyn FeedReader>,
     cursor: Arc<Mutex<EventCursor>>,
 }
@@ -44,8 +43,8 @@ impl Run<FeedEvent, BoxError> for PrintRun {
         "run_under_cycle"
     }
 
-    fn hs_pubkey(&self) -> &str {
-        &self.hs_pubkey_z32
+    fn hs_pubkey(&self) -> &PublicKey {
+        &self.hs_pubkey
     }
 
     async fn handle(&self, event: &FeedEvent) -> Result<(), BoxError> {
@@ -96,18 +95,17 @@ impl Cycle<FeedEvent, BoxError> for StagingCycle {
 
     async fn build_run(
         &self,
-        hs_pubkey: &str,
+        hs_pubkey: &PublicKey,
     ) -> Result<Arc<dyn Run<FeedEvent, BoxError>>, BoxError> {
         Ok(Arc::new(PrintRun {
-            hs_pubkey: PublicKey::try_from_z32(hs_pubkey)?,
-            hs_pubkey_z32: hs_pubkey.to_string(),
+            hs_pubkey: hs_pubkey.clone(),
             reader: self.reader.clone(),
             cursor: self.cursor.clone(),
         }))
     }
 
-    async fn homeservers(&self) -> Result<Vec<String>, BoxError> {
-        Ok(vec![STAGING_HOMESERVER.to_string()])
+    async fn homeservers(&self) -> Result<Vec<PublicKey>, BoxError> {
+        Ok(vec![PublicKey::try_from_z32(STAGING_HOMESERVER)?])
     }
 }
 

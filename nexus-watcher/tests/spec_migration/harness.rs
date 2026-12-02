@@ -74,7 +74,8 @@ impl SpecMigrationTest {
 
         let mut testnet = Testnet::new_unseeded().await?;
         testnet.create_http_relay().await?;
-        let primary = PubkyId::from(testnet.create_random_homeserver().await?.public_key());
+        let primary_hs_pubkey = testnet.create_random_homeserver().await?.public_key();
+        let primary = PubkyId::from(primary_hs_pubkey.clone());
         let external = PubkyId::from(testnet.create_random_homeserver().await?.public_key());
         Homeserver::persist_if_unknown(primary.clone())
             .await
@@ -114,7 +115,7 @@ impl SpecMigrationTest {
             client: client.clone(),
             resolver: client.clone(),
             shutdown_rx: shutdown_rx.clone(),
-            primary_homeserver: primary.clone(),
+            primary_hs_pubkey,
             retry_scheduler: retry.clone(),
         };
 
@@ -141,14 +142,15 @@ impl SpecMigrationTest {
     /// everything written so far, read once.
     pub async fn index(&self) -> Result<()> {
         self.bulk
-            .build_run(self.primary.as_ref())
+            .build_run(&self.bulk.primary_hs_pubkey)
             .await
             .map_err(|e| anyhow!("{e}"))?
             .run()
             .await
             .map_err(|e| anyhow!("{e:?}"))?;
         Arc::new(KeyBasedEventProcessor {
-            homeserver_id: self.external.clone(),
+            hs_pubkey: self.external.to_public_key().map_err(|e| anyhow!(e))?,
+            hs_id: self.external.clone(),
             limit: 100,
             event_handler: self.handler.clone(),
             client: self.client.clone(),

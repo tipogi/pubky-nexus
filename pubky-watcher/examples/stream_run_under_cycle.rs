@@ -48,7 +48,6 @@ const USER_PUBKEYS: [&str; 3] = [
 /// prints each Event, and moves their Cursor past each Event handled.
 struct PrintRun {
     hs_pubkey: PublicKey,
-    hs_pubkey_z32: String,
     reader: Arc<dyn StreamReader>,
     /// Each User pubkey with the Cursor to read it from: this example's Cursor store.
     cursors: Arc<Mutex<Vec<(PublicKey, EventCursor)>>>,
@@ -62,8 +61,8 @@ impl Run<StreamEvent, BoxError> for PrintRun {
         "stream_run_under_cycle"
     }
 
-    fn hs_pubkey(&self) -> &str {
-        &self.hs_pubkey_z32
+    fn hs_pubkey(&self) -> &PublicKey {
+        &self.hs_pubkey
     }
 
     async fn handle(&self, event: &StreamEvent) -> Result<(), BoxError> {
@@ -149,19 +148,18 @@ impl Cycle<StreamEvent, BoxError> for StagingCycle {
 
     async fn build_run(
         &self,
-        hs_pubkey: &str,
+        hs_pubkey: &PublicKey,
     ) -> Result<Arc<dyn Run<StreamEvent, BoxError>>, BoxError> {
         Ok(Arc::new(PrintRun {
-            hs_pubkey: PublicKey::try_from_z32(hs_pubkey)?,
-            hs_pubkey_z32: hs_pubkey.to_string(),
+            hs_pubkey: hs_pubkey.clone(),
             reader: self.reader.clone(),
             cursors: self.cursors.clone(),
             shutdown_rx: self.shutdown_rx.clone(),
         }))
     }
 
-    async fn homeservers(&self) -> Result<Vec<String>, BoxError> {
-        Ok(vec![STAGING_HOMESERVER.to_string()])
+    async fn homeservers(&self) -> Result<Vec<PublicKey>, BoxError> {
+        Ok(vec![PublicKey::try_from_z32(STAGING_HOMESERVER)?])
     }
 }
 

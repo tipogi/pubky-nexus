@@ -66,7 +66,7 @@ async fn test_homeserver_tag_cannot_add_while_index() -> Result<()> {
 
     // Sync all pending events so shadow_user is now in the graph
     test.event_processor_runner
-        .build_run(test.homeserver_id.as_ref())
+        .build_run(&test.event_processor_runner.primary_hs_pubkey)
         .await
         .map_err(|e| anyhow!(e))?
         .run()

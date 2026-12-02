@@ -11,7 +11,7 @@ use nexus_common::models::user::{
     PkdnsHomeserverResolver, PkdnsLookupError, PkdnsRecord, UserDetails, UserHsCursor,
 };
 use nexus_common::types::DynError;
-use nexus_common::utils::test_utils::random_pubky_id;
+use nexus_common::utils::test_utils::{random_pubky_id, NOT_A_PUBLIC_KEY};
 use nexus_common::WatcherConfig;
 use nexus_watcher::errors::{EventProcessorError, HsRequestError};
 use nexus_watcher::events::retry::{InitialBackoff, RetryScheduler};
@@ -612,7 +612,7 @@ async fn key_based_runs_resume_where_the_last_run_stopped() -> Result<(), DynErr
 async fn key_based_runner_backs_off_homeserver_after_spent_budget() -> Result<(), DynError> {
     setup().await?;
 
-    let (_hs_keypair, homeserver) = create_homeserver().await?;
+    let (hs_keypair, homeserver) = create_homeserver().await?;
     let hs_id = homeserver.id.to_string();
     let user_a_id = create_user_on_homeserver(&homeserver).await?;
     let user_b_id = create_user_on_homeserver(&homeserver).await?;
@@ -628,10 +628,53 @@ async fn key_based_runner_backs_off_homeserver_after_spent_budget() -> Result<()
     let run = stats
         .turns
         .iter()
-        .find(|run| run.hs_pubkey == hs_id)
+        .find(|run| run.hs_pubkey == hs_keypair.public_key())
         .expect("the homeserver was run");
     assert_eq!(run.status, TurnStatus::BudgetSpent);
     assert!(runner.backoff.should_skip(&hs_id));
+
+    Ok(())
+}
+
+/// Verifies a homeserver id in the graph that is canonical text but no public key gets no
+/// turn and no backoff entry, while a valid homeserver beside it still gets its turn.
+#[tokio_shared_rt::test(shared)]
+async fn key_based_runner_gives_no_turn_to_a_homeserver_id_that_is_no_key() -> Result<(), DynError>
+{
+    setup().await?;
+
+    let (hs_keypair, homeserver) = create_homeserver().await?;
+    create_user_on_homeserver(&homeserver).await?;
+    let not_a_key = Homeserver::new(PubkyId::try_from(NOT_A_PUBLIC_KEY)?);
+    not_a_key.put_to_graph().await?;
+    create_user_on_homeserver(&not_a_key).await?;
+    let runner = runner(Arc::new(MockHomeserverClient::default()));
+
+    let stats = runner.run().await?.0;
+
+    assert!(
+        stats
+            .turns
+            .iter()
+            .all(|turn| turn.hs_pubkey.z32() != NOT_A_PUBLIC_KEY),
+        "an id that is no key must get no turn"
+    );
+    assert!(!runner.backoff.should_skip(NOT_A_PUBLIC_KEY));
+    let turn = stats
+        .turns
+        .iter()
+        .find(|turn| turn.hs_pubkey == hs_keypair.public_key())
+        .expect("the valid homeserver was run");
+    assert_eq!(turn.status, TurnStatus::Ok);
+
+    exec_single_row(
+        Query::new(
+            "delete_homeserver_that_is_no_key",
+            "MATCH (hs:Homeserver {id: $id}) DETACH DELETE hs",
+        )
+        .param("id", NOT_A_PUBLIC_KEY),
+    )
+    .await?;
 
     Ok(())
 }
@@ -1408,7 +1451,8 @@ fn processor_with_options(
     hs_blacklist: HsBlacklist,
 ) -> KeyBasedEventProcessor {
     KeyBasedEventProcessor {
-        homeserver_id: homeserver.id,
+        hs_pubkey: homeserver.id.to_public_key().expect("a homeserver key"),
+        hs_id: homeserver.id,
         limit,
         event_handler: handler,
         client: source,

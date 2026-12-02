@@ -8,6 +8,7 @@ use nexus_common::models::homeserver::Homeserver;
 use nexus_common::models::user::PkdnsHomeserverResolver;
 use nexus_common::types::DynError;
 use nexus_common::WatcherConfig;
+use pubky::PublicKey;
 use pubky_social_specs::PubkyId;
 use pubky_watcher::FeedReader;
 use std::sync::Arc;
@@ -26,7 +27,7 @@ pub struct HsEventProcessorRunner {
     pub shutdown_rx: Receiver<bool>,
 
     /// See [WatcherConfig::homeserver]
-    pub primary_homeserver: PubkyId,
+    pub primary_hs_pubkey: PublicKey,
 
     /// Scheduler shared with every processor this runner builds
     pub retry_scheduler: Arc<RetryScheduler>,
@@ -49,13 +50,9 @@ impl HsEventProcessorRunner {
             client,
             resolver,
             shutdown_rx,
-            primary_homeserver: PubkyId::from(config.homeserver.clone()),
+            primary_hs_pubkey: config.homeserver.clone(),
             retry_scheduler,
         }
-    }
-
-    pub fn primary_homeserver(&self) -> &str {
-        &self.primary_homeserver
     }
 }
 
@@ -68,14 +65,15 @@ impl Cycle<Event, EventProcessorError> for HsEventProcessorRunner {
     }
 
     /// Creates and returns a new event processor instance for the specified homeserver
-    async fn build_run(&self, homeserver_id: &str) -> Result<Arc<NexusEventProcessor>, DynError> {
-        let homeserver_id = PubkyId::try_from(homeserver_id)?;
-        let homeserver = Homeserver::get_by_id(homeserver_id)
+    async fn build_run(&self, hs_pubkey: &PublicKey) -> Result<Arc<NexusEventProcessor>, DynError> {
+        let hs_id = PubkyId::from(hs_pubkey.clone());
+        let homeserver = Homeserver::get_by_id(hs_id)
             .await?
             .ok_or("Homeserver not found")?;
 
         Ok(Arc::new(HsEventProcessor {
             homeserver,
+            hs_pubkey: hs_pubkey.clone(),
             limit: self.limit,
             event_handler: self.event_handler.clone(),
             client: self.client.clone(),
@@ -86,13 +84,13 @@ impl Cycle<Event, EventProcessorError> for HsEventProcessorRunner {
         }))
     }
 
-    async fn homeservers(&self) -> Result<Vec<String>, DynError> {
-        Ok(vec![self.primary_homeserver.to_string()])
+    async fn homeservers(&self) -> Result<Vec<PublicKey>, DynError> {
+        Ok(vec![self.primary_hs_pubkey.clone()])
     }
 
     async fn after_cycle(&self, stats: CycleStats) -> CycleReport {
         for individual_run_stat in &stats.turns {
-            let hs_id = &individual_run_stat.hs_pubkey;
+            let hs_id = PubkyId::from(individual_run_stat.hs_pubkey.clone());
             let duration = individual_run_stat.duration;
             let status = &individual_run_stat.status;
             debug!(homeserver = %hs_id, ?duration, ?status, "Primary homeserver run completed");

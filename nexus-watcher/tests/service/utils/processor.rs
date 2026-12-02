@@ -8,12 +8,13 @@ use nexus_common::models::user::{set_user_homeserver, Epoch, UserDetails};
 use nexus_watcher::errors::EventProcessorError;
 use nexus_watcher::events::{Event, EventHandler};
 use nexus_watcher::service::{Run, RunOutcome};
-use pubky::Keypair;
+use pubky::{Keypair, PublicKey};
 use pubky_social_specs::PubkyId;
 use tokio::sync::watch::Receiver;
 use tokio::time::Duration;
 
 pub struct MockEventProcessor {
+    pub hs_pubkey: PublicKey,
     pub homeserver_id: PubkyId,
     /// Desired event processor status. In other words, the type of execution that `run` should simulate.
     processor_status: MockEventProcessorResult,
@@ -38,8 +39,8 @@ impl Run<Event, EventProcessorError> for MockEventProcessor {
         "MockEventProcessor"
     }
 
-    fn hs_pubkey(&self) -> &str {
-        self.homeserver_id.as_ref()
+    fn hs_pubkey(&self) -> &PublicKey {
+        &self.hs_pubkey
     }
 
     async fn run_internal(self: Arc<Self>) -> Result<RunOutcome, EventProcessorError> {
@@ -75,10 +76,8 @@ pub async fn create_random_homeservers_and_persist(
     shutdown_rx: Receiver<bool>,
     create_active_users: Option<u64>,
 ) {
-    let homeserver_keypair = Keypair::random();
-    let homeserver_public_key = homeserver_keypair.public_key().to_z32();
-
-    let homeserver_id = PubkyId::try_from(homeserver_public_key.as_str()).unwrap();
+    let hs_pubkey = Keypair::random().public_key();
+    let homeserver_id = PubkyId::from(hs_pubkey.clone());
     Homeserver::persist_if_unknown(homeserver_id.clone())
         .await
         .unwrap();
@@ -105,6 +104,7 @@ pub async fn create_random_homeservers_and_persist(
     }
 
     let event_processor = MockEventProcessor {
+        hs_pubkey,
         homeserver_id,
         sleep_duration,
         processor_status,
@@ -132,6 +132,7 @@ pub fn create_mock_event_processors(
     .into_iter()
     .map(
         |(homeserver_id, sleep_duration_sec, status)| MockEventProcessor {
+            hs_pubkey: PublicKey::try_from_z32(homeserver_id).unwrap(),
             homeserver_id: PubkyId::try_from(homeserver_id).unwrap(),
             sleep_duration: sleep_duration_sec.map(Duration::from_secs),
             processor_status: status,

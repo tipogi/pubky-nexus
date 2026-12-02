@@ -12,7 +12,7 @@ use nexus_watcher::errors::{EventProcessorError, HsRequestError};
 use nexus_watcher::events::retry::{IndexKey, InitialBackoff, RetryScheduler, RetryStore};
 use nexus_watcher::events::{DefaultEventHandler, Event, EventHandler};
 use nexus_watcher::service::{HsEventProcessor, Run, RunError};
-use pubky::Keypair;
+use pubky::{Keypair, PublicKey};
 use pubky_social_specs::legacy_v0::traits::{HashId, TimestampId};
 use pubky_social_specs::legacy_v0::{
     blob_uri_builder, file_uri_builder, post_uri_builder, PubkyAppBlob, PubkyAppFile, PubkyAppUser,
@@ -113,6 +113,7 @@ fn build_processor_with_client(
 
     Arc::new(HsEventProcessor {
         homeserver: Homeserver::new(hs_id),
+        hs_pubkey: PublicKey::try_from_z32(TEST_HS_ID).expect("Valid test homeserver key"),
         limit: 100,
         event_handler,
         client: client.clone(),
@@ -153,8 +154,11 @@ async fn build_processor_at_cursor_with_client(
     event_handler: Arc<dyn EventHandler>,
     shutdown_rx: watch::Receiver<bool>,
 ) -> Result<Arc<HsEventProcessor>> {
-    let hs_id = random_pubky_id();
-    let homeserver = Homeserver { id: hs_id, cursor };
+    let hs_pubkey = random_pk();
+    let homeserver = Homeserver {
+        id: PubkyId::from(hs_pubkey.clone()),
+        cursor,
+    };
     let client = Arc::new(client);
     homeserver.put_to_index().await?;
 
@@ -168,6 +172,7 @@ async fn build_processor_at_cursor_with_client(
 
     Ok(Arc::new(HsEventProcessor {
         homeserver,
+        hs_pubkey,
         limit: 100,
         event_handler,
         client: client.clone(),
@@ -188,6 +193,7 @@ fn processor_with_client(
     store: Arc<dyn RetryStore>,
 ) -> Arc<HsEventProcessor> {
     Arc::new(HsEventProcessor {
+        hs_pubkey: homeserver.id.to_public_key().expect("a homeserver key"),
         homeserver,
         limit: 100,
         event_handler,

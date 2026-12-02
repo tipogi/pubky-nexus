@@ -46,6 +46,13 @@
 //! The Client takes a Homeserver pubkey and a User pubkey as a [`pubky::PublicKey`], and every
 //! Cursor in the crate is a [`pubky::EventCursor`]: both are types of the SDK. The crate brings
 //! no database, no metrics and no configuration with it.
+//!
+//! A [`pubky::PublicKey`]'s `Display` (`to_string()`, `%pk`, `format!("{pk}")`) prints
+//! `pubky<z32>`, a form that matches no bare key stored or logged elsewhere. The crate never
+//! uses it for a Homeserver pubkey or a User pubkey, and an Indexer should not either: a log
+//! line names a key through [`as_inner()`](pubky::PublicKey::as_inner), whose `Display` is the
+//! bare z-base-32 key, and text that is stored or compared is
+//! [`z32()`](pubky::PublicKey::z32). Parsing reads both forms.
 
 #![warn(missing_docs)]
 

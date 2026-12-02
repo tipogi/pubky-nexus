@@ -11,12 +11,13 @@ use nexus_common::types::DynError;
 use nexus_common::WatcherConfig;
 use opentelemetry::global;
 use opentelemetry::metrics::{Gauge, Meter};
+use pubky::PublicKey;
 use pubky_social_specs::PubkyId;
 use pubky_watcher::StreamReader;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use tokio::sync::watch::Receiver;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 /// Metrics for the external-HS monitoring loop, recorded once per run in
 /// [`KeyBasedEventProcessorRunner::after_cycle`].
@@ -148,11 +149,10 @@ impl Cycle<Event, EventProcessorError> for KeyBasedEventProcessorRunner {
         self.shutdown_rx.clone()
     }
 
-    async fn build_run(&self, hs_id: &str) -> Result<Arc<NexusEventProcessor>, DynError> {
-        let homeserver_id = PubkyId::try_from(hs_id)?;
-
+    async fn build_run(&self, hs_pubkey: &PublicKey) -> Result<Arc<NexusEventProcessor>, DynError> {
         Ok(Arc::new(KeyBasedEventProcessor {
-            homeserver_id,
+            hs_pubkey: hs_pubkey.clone(),
+            hs_id: PubkyId::from(hs_pubkey.clone()),
             limit: self.limit,
             event_handler: self.event_handler.clone(),
             client: self.client.clone(),
@@ -165,25 +165,39 @@ impl Cycle<Event, EventProcessorError> for KeyBasedEventProcessorRunner {
         }))
     }
 
-    async fn homeservers(&self) -> Result<Vec<String>, DynError> {
-        self.hs_by_priority().await
+    /// The homeservers by priority, each parsed into its key. An id in the graph that is no
+    /// key is logged and dropped: it gets no turn, so no backoff entry and no metric.
+    async fn homeservers(&self) -> Result<Vec<PublicKey>, DynError> {
+        let hs_ids = self.hs_by_priority().await?;
+        let mut hs_pubkeys = Vec::with_capacity(hs_ids.len());
+        for hs_id in hs_ids {
+            match PublicKey::try_from_z32(&hs_id) {
+                Ok(hs_pubkey) => hs_pubkeys.push(hs_pubkey),
+                Err(e) => error!(
+                    homeserver = %hs_id,
+                    error = %e,
+                    "Homeserver id is no public key; skipping it"
+                ),
+            }
+        }
+        Ok(hs_pubkeys)
     }
 
     fn run_limit(&self) -> usize {
         self.monitored_hs_limit
     }
 
-    async fn should_skip(&self, hs_id: &str) -> bool {
-        self.backoff.should_skip(hs_id)
+    async fn should_skip(&self, hs_pubkey: &PublicKey) -> bool {
+        self.backoff.should_skip(&hs_pubkey.z32())
     }
 
-    async fn record_turn(&self, hs_id: &str, status: &TurnStatus) {
-        record_run_status(&self.backoff, hs_id, status);
+    async fn record_turn(&self, hs_pubkey: &PublicKey, status: &TurnStatus) {
+        record_run_status(&self.backoff, &hs_pubkey.z32(), status);
     }
 
     async fn after_cycle(&self, stats: CycleStats) -> CycleReport {
         for individual_run_stat in &stats.turns {
-            let hs_id = &individual_run_stat.hs_pubkey;
+            let hs_id = PubkyId::from(individual_run_stat.hs_pubkey.clone());
             let duration = individual_run_stat.duration;
             let status = &individual_run_stat.status;
             debug!(homeserver = %hs_id, ?duration, ?status, "Event processor run completed");

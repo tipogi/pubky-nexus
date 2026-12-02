@@ -123,3 +123,9 @@ The crate's rustdoc (`cargo doc -p pubky-watcher --no-deps --open`) and its exam
 ## Versioning
 
 The crate (`0.1.0`) is not published. Until it is, its API changes without a version bump.
+Breaking changes so far:
+
+- `Cycle` and `Run` take and return a Homeserver pubkey as a `pubky::PublicKey`, no longer as
+  z-base-32 text: `Cycle::homeservers` returns `Vec<PublicKey>`; `Cycle::build_run`,
+  `Cycle::should_skip` and `Cycle::record_turn` take `&PublicKey`; `Run::hs_pubkey` returns
+  `&PublicKey`; `Turn::hs_pubkey` is a `PublicKey`, and `CycleStats::add_turn` takes one.

@@ -26,7 +26,7 @@ use nexus_common::models::traits::Collection;
 use nexus_common::models::user::{
     set_user_homeserver, set_user_homeserver_stale, Epoch, UserCounts, UserDetails, UserIngestor,
 };
-use nexus_common::utils::test_utils::{default_ingestor_tests, random_pubky_id};
+use nexus_common::utils::test_utils::{default_ingestor_tests, random_pk, random_pubky_id};
 use nexus_watcher::errors::EventProcessorError;
 use nexus_watcher::events::retry::{
     IndexKey, InitialBackoff, RedisRetryStore, RetryEvent, RetryProcessor, RetryScheduler,
@@ -2933,13 +2933,15 @@ async fn primary_runner(
     handler: Arc<dyn EventHandler>,
     store: Arc<dyn RetryStore>,
 ) -> Result<Arc<HsEventProcessor>> {
+    let hs_pubkey = random_pk();
     let homeserver = Homeserver {
-        id: random_pubky_id(),
+        id: PubkyId::from(hs_pubkey.clone()),
         cursor: 0,
     };
     homeserver.put_to_index().await?;
     Ok(Arc::new(HsEventProcessor {
         homeserver,
+        hs_pubkey,
         limit: 100,
         event_handler: handler,
         client: client.clone(),

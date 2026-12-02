@@ -12,6 +12,7 @@ use std::fmt::{Debug, Display};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use pubky::PublicKey;
 use tokio::sync::watch::Receiver;
 use tracing::{debug, error, info};
 
@@ -38,8 +39,8 @@ pub enum TurnStatus {
 /// A Turn: one Homeserver's place in a Cycle, its Run or the reason it had none.
 /// Collected in [`CycleStats`].
 pub struct Turn {
-    /// The Homeserver pubkey, as z-base-32 text, as [`Cycle::homeservers`] listed it.
-    pub hs_pubkey: String,
+    /// The Homeserver pubkey, as [`Cycle::homeservers`] listed it.
+    pub hs_pubkey: PublicKey,
     /// How long building and running its Run took; zero when it was skipped.
     /// Measured by [`Cycle::run`].
     pub duration: Duration,
@@ -58,7 +59,7 @@ pub struct CycleStats {
 impl CycleStats {
     /// Records the Turn of `hs_pubkey`, which took `duration` and ended with `status`.
     /// Appends a [`Turn`].
-    pub fn add_turn(&mut self, hs_pubkey: String, duration: Duration, status: TurnStatus) {
+    pub fn add_turn(&mut self, hs_pubkey: PublicKey, duration: Duration, status: TurnStatus) {
         let turn = Turn {
             hs_pubkey,
             duration,
@@ -150,22 +151,25 @@ where
     /// Builds the [`Run`] of one Homeserver's Turn.
     ///
     /// # Parameters
-    /// * `hs_pubkey` - The Homeserver pubkey, as z-base-32 text: the Homeserver the Run reads
-    ///   and handles Events from.
+    /// * `hs_pubkey` - The Homeserver pubkey: the Homeserver the Run reads and handles Events
+    ///   from.
     ///
     /// # Returns
     /// The Run, ready to be run with its [`Run::run`] method.
     ///
     /// # Errors
     /// Returns an error if the Run couldn't be built.
-    async fn build_run(&self, hs_pubkey: &str) -> Result<Arc<dyn Run<E, Err>>, Self::Error>;
+    async fn build_run(&self, hs_pubkey: &PublicKey) -> Result<Arc<dyn Run<E, Err>>, Self::Error>;
 
-    /// The Homeservers this Cycle goes round, as Homeserver pubkeys in z-base-32 text,
-    /// ordered by priority. Called once, at the start of [`Self::run`].
+    /// The Homeservers this Cycle goes round, as Homeserver pubkeys, ordered by priority.
+    /// Called once, at the start of [`Self::run`].
+    ///
+    /// An Indexer that keeps its Homeservers as text parses them here: a value that is no
+    /// public key is the Indexer's to drop or report, and gets no Turn.
     ///
     /// The list is not truncated here: [`Self::run_limit`] is applied in [`Self::run`], after
     /// the Homeservers [`Self::should_skip`] names are skipped.
-    async fn homeservers(&self) -> Result<Vec<String>, Self::Error>;
+    async fn homeservers(&self) -> Result<Vec<PublicKey>, Self::Error>;
 
     /// Maximum number of Homeservers whose Run is built and run per Cycle. Homeservers
     /// skipped by [`Self::should_skip`] don't count.
@@ -207,12 +211,12 @@ where
             }
 
             if *self.shutdown_rx().borrow() {
-                info!(homeserver = %hs_pubkey, "Shutdown detected; exiting run loop");
+                info!(homeserver = %hs_pubkey.as_inner(), "Shutdown detected; exiting run loop");
                 break;
             }
 
             if self.should_skip(&hs_pubkey).await {
-                debug!(homeserver = %hs_pubkey, "Skipping homeserver in backoff");
+                debug!(homeserver = %hs_pubkey.as_inner(), "Skipping homeserver in backoff");
                 cycle_stats.add_turn(hs_pubkey, Duration::ZERO, TurnStatus::Skipped);
                 continue;
             }
@@ -222,7 +226,11 @@ where
             let status = match self.build_run(&hs_pubkey).await {
                 Ok(run) => turn_status_from_run(run.run().await),
                 Err(e) => {
-                    error!(homeserver = %hs_pubkey, error = %e, "Failed to build the Run");
+                    error!(
+                        homeserver = %hs_pubkey.as_inner(),
+                        error = %e,
+                        "Failed to build the Run"
+                    );
                     TurnStatus::FailedToBuild
                 }
             };
@@ -241,7 +249,7 @@ where
     /// [`Self::run_limit`].
     ///
     /// Skips none by default. A Cycle that uses backoff should overwrite as needed.
-    async fn should_skip(&self, _hs_pubkey: &str) -> bool {
+    async fn should_skip(&self, _hs_pubkey: &PublicKey) -> bool {
         false
     }
 
@@ -249,7 +257,7 @@ where
     /// [`TurnStatus`], to update the backoff that [`Self::should_skip`] checks.
     ///
     /// No-op default implementation. A Cycle that uses backoff should overwrite as needed.
-    async fn record_turn(&self, _hs_pubkey: &str, _status: &TurnStatus) {}
+    async fn record_turn(&self, _hs_pubkey: &PublicKey, _status: &TurnStatus) {}
 }
 
 #[cfg(test)]
@@ -257,6 +265,7 @@ mod tests {
     use std::convert::Infallible;
     use std::sync::Arc;
 
+    use pubky::{Keypair, PublicKey};
     use tokio::sync::watch::{self, Receiver};
 
     use super::{Cycle, CycleReport};
@@ -264,7 +273,7 @@ mod tests {
     use crate::run::Run;
 
     /// A Cycle over one Homeserver, whose Run cannot be built.
-    struct NoRunBuilt;
+    struct NoRunBuilt(PublicKey);
 
     #[async_trait::async_trait]
     impl Cycle<(), Infallible> for NoRunBuilt {
@@ -276,13 +285,13 @@ mod tests {
 
         async fn build_run(
             &self,
-            _hs_pubkey: &str,
+            _hs_pubkey: &PublicKey,
         ) -> Result<Arc<dyn Run<(), Infallible>>, Self::Error> {
             Err("no run for this homeserver")
         }
 
-        async fn homeservers(&self) -> Result<Vec<String>, Self::Error> {
-            Ok(vec!["homeserver".to_string()])
+        async fn homeservers(&self) -> Result<Vec<PublicKey>, Self::Error> {
+            Ok(vec![self.0.clone()])
         }
     }
 
@@ -291,7 +300,10 @@ mod tests {
     #[tokio::test]
     #[tracing_test::traced_test]
     async fn a_run_that_cannot_be_built_is_logged_and_recorded() {
-        let CycleReport(stats) = NoRunBuilt.run().await.unwrap();
+        let hs_pubkey = Keypair::random().public_key();
+        let homeserver = format!("homeserver={}", hs_pubkey.z32());
+
+        let CycleReport(stats) = NoRunBuilt(hs_pubkey).run().await.unwrap();
 
         assert_eq!(stats.count_failed_to_build(), 1);
         logs_assert(|lines| {
@@ -299,7 +311,7 @@ mod tests {
                 lines,
                 &[
                     "Failed to build the Run",
-                    "homeserver=homeserver",
+                    &homeserver,
                     "error=no run for this homeserver",
                 ],
             )

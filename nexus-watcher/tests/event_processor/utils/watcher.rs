@@ -102,7 +102,7 @@ impl WatcherTest {
     /// # Returns
     /// Returns a fully configured `HsEventProcessorRunner` ready for use in tests.
     fn create_test_event_processor_runner(
-        primary_homeserver: PubkyId,
+        primary_hs_pubkey: PublicKey,
         files_path: PathBuf,
         client: Arc<WatcherClient>,
     ) -> HsEventProcessorRunner {
@@ -132,7 +132,7 @@ impl WatcherTest {
             client: client.clone(),
             resolver: client,
             shutdown_rx,
-            primary_homeserver,
+            primary_hs_pubkey,
             retry_scheduler,
         }
     }
@@ -165,7 +165,8 @@ impl WatcherTest {
 
         // Create a random homeserver with a random public key
         let homeserver = testnet.create_random_homeserver().await?;
-        let homeserver_id = PubkyId::from(homeserver.public_key());
+        let hs_pubkey = homeserver.public_key();
+        let homeserver_id = PubkyId::from(hs_pubkey.clone());
         let admin_socket = homeserver
             .admin_server()
             .map(|admin| admin.listen_socket())
@@ -182,11 +183,8 @@ impl WatcherTest {
         debug!("WatcherTest: Pubky client built");
 
         // Initialize the test-scoped EventProcessorRunner; mirrors the standard processor behavior
-        let event_processor_runner = Self::create_test_event_processor_runner(
-            homeserver_id.clone(),
-            files_path,
-            client.clone(),
-        );
+        let event_processor_runner =
+            Self::create_test_event_processor_runner(hs_pubkey, files_path, client.clone());
 
         Ok(Self {
             testnet,
@@ -209,7 +207,7 @@ impl WatcherTest {
     pub async fn ensure_event_processing_complete(&mut self) -> Result<()> {
         if self.ensure_event_processing {
             self.event_processor_runner
-                .build_run(self.homeserver_id.as_ref())
+                .build_run(&self.event_processor_runner.primary_hs_pubkey)
                 .await
                 .map_err(|e| anyhow!(e))?
                 .run()
@@ -231,7 +229,7 @@ impl WatcherTest {
             self.event_processor_runner.shutdown_rx.clone(),
         );
         runner
-            .build_run(homeserver_id.as_ref())
+            .build_run(&homeserver_id.to_public_key().map_err(|e| anyhow!(e))?)
             .await
             .map_err(|e| anyhow!(e))?
             .run()

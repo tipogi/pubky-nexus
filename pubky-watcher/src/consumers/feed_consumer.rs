@@ -137,7 +137,7 @@ where
             cursor,
         });
         let read_run = run.clone();
-        run_consumer(run.instance_name(), run.hs_pubkey(), async move {
+        run_consumer(run.instance_name(), &run.config.hs_pubkey_z32, async move {
             read_run.read().await
         })
         .await
@@ -160,8 +160,8 @@ where
         "FeedConsumer"
     }
 
-    fn hs_pubkey(&self) -> &str {
-        &self.config.hs_pubkey_z32
+    fn hs_pubkey(&self) -> &PublicKey {
+        &self.config.hs_pubkey
     }
 
     async fn handle(&self, event: &FeedEvent) -> Result<(), WatcherError<Err>> {
