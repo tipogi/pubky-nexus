@@ -10,7 +10,8 @@ struct BackoffState {
     backoff_until: Instant,
 }
 
-/// Tracks per-HS failure counts and exponential backoff windows for the external runner.
+/// Tracks per-HS failure counts and exponential backoff windows for the runners that read
+/// homeservers per key.
 /// Locks internally, so the runner records results through a shared reference.
 pub struct HomeserverBackoff {
     initial_backoff_secs: u64,

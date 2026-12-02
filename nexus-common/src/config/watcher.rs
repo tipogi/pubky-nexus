@@ -20,6 +20,12 @@ pub const DEFAULT_EXTERNAL_FETCH_CONCURRENCY: u16 = 1;
 pub const DEFAULT_EXTERNAL_HANDLE_CONCURRENCY: u16 = 2;
 /// Default for [WatcherConfig::write_permits]
 pub const DEFAULT_WRITE_PERMITS: u16 = 8;
+/// Default for [WatcherConfig::primary_fetch_concurrency]
+pub const DEFAULT_PRIMARY_FETCH_CONCURRENCY: u16 = 4;
+/// Default for [WatcherConfig::primary_handle_concurrency]
+pub const DEFAULT_PRIMARY_HANDLE_CONCURRENCY: u16 = 4;
+/// Default for [WatcherConfig::primary_max_backoff_secs]
+pub const DEFAULT_PRIMARY_MAX_BACKOFF_SECS: u64 = 30;
 /// Default for [WatcherConfig::monitored_homeservers_limit]
 pub const DEFAULT_MONITORED_HOMESERVERS_LIMIT: usize = 50;
 /// Default for [WatcherConfig::primary_hs_monitoring_interval_ms]
@@ -104,11 +110,38 @@ impl Default for EventRetryConfig {
     }
 }
 
+/// How the watcher reads the primary homeserver, see [WatcherConfig::primary_indexing]
+#[derive(Debug, Default, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum PrimaryIndexing {
+    /// Through its batch feed (`/events/`): one request per run for all its users, under one
+    /// cursor
+    #[default]
+    Batch,
+    /// Per key (`/events-stream`), as external homeservers are read: its users in groups,
+    /// each user under their own cursor
+    Key,
+}
+
 /// Configuration settings for the Nexus Watcher service
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct WatcherConfig {
     /// Default, prioritized homeserver
     pub homeserver: PubkyId,
+
+    /// How the primary homeserver is read: `"batch"` (the default) or `"key"`.
+    ///
+    /// With `"key"` the primary's task runs a key-based run over the primary alone, at
+    /// [Self::primary_fetch_concurrency] and [Self::primary_handle_concurrency]. A run that
+    /// spends its budget is not a failure: the next tick goes on with the users it left. An
+    /// error backs the primary off for at most [Self::primary_max_backoff_secs]. The primary
+    /// takes no slot of [Self::monitored_homeservers_limit].
+    ///
+    /// A user's cursor on the primary starts at 0, whatever the batch cursor reached: a
+    /// deployment that switches to `"key"` reads every user of the primary again from their
+    /// first event.
+    #[serde(default)]
+    pub primary_indexing: PrimaryIndexing,
 
     /// Maximum number of events to fetch per run from the primary homeserver.
     /// Must not exceed [MAX_EVENTS_LIMIT].
@@ -163,6 +196,23 @@ pub struct WatcherConfig {
     )]
     pub write_permits: u16,
 
+    /// `/events-stream` requests a key-based run of the primary keeps in flight, with
+    /// [Self::primary_indexing] `"key"`. At least 1.
+    #[serde(
+        default = "default_primary_fetch_concurrency",
+        deserialize_with = "deserialize_primary_fetch_concurrency"
+    )]
+    pub primary_fetch_concurrency: u16,
+
+    /// Users whose events a key-based run of the primary handles at once, with
+    /// [Self::primary_indexing] `"key"`. Each user's events are still handled one after the
+    /// other, and [Self::write_permits] still caps the writers. At least 1.
+    #[serde(
+        default = "default_primary_handle_concurrency",
+        deserialize_with = "deserialize_primary_handle_concurrency"
+    )]
+    pub primary_handle_concurrency: u16,
+
     /// Maximum number of monitored homeservers
     pub monitored_homeservers_limit: usize,
 
@@ -203,6 +253,12 @@ pub struct WatcherConfig {
     #[serde(default = "default_max_backoff_secs")]
     pub max_backoff_secs: u64,
 
+    /// Maximum backoff duration (in seconds) for the primary homeserver after a failed
+    /// key-based run, with [Self::primary_indexing] `"key"`. Its first backoff is
+    /// [Self::initial_backoff_secs], or this when it is shorter.
+    #[serde(default = "default_primary_max_backoff_secs")]
+    pub primary_max_backoff_secs: u64,
+
     /// Scheduling interval (ms) at which the retry processor task is triggered.
     #[serde(
         default = "default_retry_processor_interval_ms",
@@ -242,12 +298,15 @@ impl Default for WatcherConfig {
             stack: StackConfig::default(),
             features: FeaturesConfig::default(),
             homeserver,
+            primary_indexing: PrimaryIndexing::default(),
             events_limit: DEFAULT_EVENTS_LIMIT,
             key_based_events_limit: DEFAULT_KEY_BASED_EVENTS_LIMIT,
             key_based_users_per_request: DEFAULT_KEY_BASED_USERS_PER_REQUEST,
             external_fetch_concurrency: DEFAULT_EXTERNAL_FETCH_CONCURRENCY,
             external_handle_concurrency: DEFAULT_EXTERNAL_HANDLE_CONCURRENCY,
             write_permits: DEFAULT_WRITE_PERMITS,
+            primary_fetch_concurrency: DEFAULT_PRIMARY_FETCH_CONCURRENCY,
+            primary_handle_concurrency: DEFAULT_PRIMARY_HANDLE_CONCURRENCY,
             monitored_homeservers_limit: DEFAULT_MONITORED_HOMESERVERS_LIMIT,
             primary_hs_monitoring_interval_ms: DEFAULT_PRIMARY_HS_MONITORING_INTERVAL_MS,
             external_hs_monitoring_interval_ms: DEFAULT_EXTERNAL_HS_MONITORING_INTERVAL_MS,
@@ -255,6 +314,7 @@ impl Default for WatcherConfig {
             hs_resolver_ttl: DEFAULT_HS_RESOLVER_TTL,
             initial_backoff_secs: DEFAULT_INITIAL_BACKOFF_SECS,
             max_backoff_secs: DEFAULT_MAX_BACKOFF_SECS,
+            primary_max_backoff_secs: DEFAULT_PRIMARY_MAX_BACKOFF_SECS,
             retry_processor_interval_ms: DEFAULT_RETRY_PROCESSOR_INTERVAL_MS,
             max_file_size: DEFAULT_MAX_FILE_SIZE,
             retry: EventRetryConfig::default(),
@@ -290,6 +350,14 @@ fn default_external_handle_concurrency() -> u16 {
 
 fn default_write_permits() -> u16 {
     DEFAULT_WRITE_PERMITS
+}
+
+fn default_primary_fetch_concurrency() -> u16 {
+    DEFAULT_PRIMARY_FETCH_CONCURRENCY
+}
+
+fn default_primary_handle_concurrency() -> u16 {
+    DEFAULT_PRIMARY_HANDLE_CONCURRENCY
 }
 
 fn deserialize_events_limit<'de, D: Deserializer<'de>>(d: D) -> Result<u16, D::Error> {
@@ -334,6 +402,16 @@ fn deserialize_write_permits<'de, D: Deserializer<'de>>(d: D) -> Result<u16, D::
     check_limit(u16::deserialize(d)?, "write_permits", u16::MAX)
 }
 
+fn deserialize_primary_fetch_concurrency<'de, D: Deserializer<'de>>(d: D) -> Result<u16, D::Error> {
+    check_limit(u16::deserialize(d)?, "primary_fetch_concurrency", u16::MAX)
+}
+
+fn deserialize_primary_handle_concurrency<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<u16, D::Error> {
+    check_limit(u16::deserialize(d)?, "primary_handle_concurrency", u16::MAX)
+}
+
 fn deserialize_nonzero_interval_ms<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
     match u64::deserialize(d)? {
         0 => Err(D::Error::custom("scheduling interval cannot be 0ms")),
@@ -364,10 +442,42 @@ fn default_max_backoff_secs() -> u64 {
     DEFAULT_MAX_BACKOFF_SECS
 }
 
+fn default_primary_max_backoff_secs() -> u64 {
+    DEFAULT_PRIMARY_MAX_BACKOFF_SECS
+}
+
 fn default_retry_processor_interval_ms() -> u64 {
     DEFAULT_RETRY_PROCESSOR_INTERVAL_MS
 }
 
 fn default_max_file_size() -> u64 {
     DEFAULT_MAX_FILE_SIZE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A watcher config written before the primary could be read per key: none of the
+    /// `primary_indexing` fields.
+    const CONFIG_BEFORE_PRIMARY_INDEXING: &str = r#"
+        homeserver = "8um71us3fyw6h8wbcxb5ar3rwusy1a6u49956ikzojg3gcwd1dty"
+        events_limit = 50
+        monitored_homeservers_limit = 50
+        primary_hs_monitoring_interval_ms = 5000
+        moderation_id = "uo7jgkykft4885n8cruizwy6khw71mnu5pq3ay9i8pw1ymcn85ko"
+        moderated_tags = ["hatespeech"]
+    "#;
+
+    /// An old config file still loads, and keeps reading the primary through its batch feed.
+    #[test]
+    fn a_config_without_the_primary_indexing_fields_loads_with_batch() {
+        let config = WatcherConfig::try_from_str(CONFIG_BEFORE_PRIMARY_INDEXING)
+            .expect("a config without the new fields should load");
+
+        assert_eq!(config.primary_indexing, PrimaryIndexing::Batch);
+        assert_eq!(config.primary_fetch_concurrency, 4);
+        assert_eq!(config.primary_handle_concurrency, 4);
+        assert_eq!(config.primary_max_backoff_secs, 30);
+    }
 }

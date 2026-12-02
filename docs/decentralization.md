@@ -41,6 +41,48 @@ list so it is never double-indexed (`hs_by_priority`). Changing this re-points
 the entire primary-HS pipeline; the HS is persisted to the graph on startup
 (`Homeserver::persist_if_unknown`).
 
+### `primary_indexing`
+
+> How the primary HS is read: `"batch"` (the default) or `"key"`.
+
+`"batch"` is the bulk path this section describes. With `"key"` the primary-HS task
+(`PrimaryKeyBasedRunner`) reads the primary as [section 3](#3-indexing-externally-hosted-users-key-based)
+reads a third-party HS: per user from `/events-stream`, in groups of
+`key_based_users_per_request`, each user under their own cursor. The primary keeps
+a policy of its own:
+
+- A run that spends its budget is **not** backed off: the next tick goes on with
+  the users it left.
+- A failed run backs the primary off for at most `primary_max_backoff_secs`,
+  starting at `initial_backoff_secs` or at that maximum when it is shorter.
+- It takes no slot of `monitored_homeservers_limit`, and the third-party loop
+  keeps excluding it.
+
+A read per key lists the users bound to the primary (`HOSTED_BY`), so a user is
+read once Nexus knows their key (key discovery, or `PUT /v0/ingest/{user_id}`).
+
+*Switching to `"key"`:* a user's cursor on the primary starts at `0`, whatever the
+batch cursor reached, so every user of the primary is read again from their first
+event. Handlers converge under that replay, but it is a full re-read.
+
+### `primary_fetch_concurrency` / `primary_handle_concurrency`
+
+> With `primary_indexing = "key"`: the `/events-stream` requests a run of the
+> primary keeps in flight, and the users whose events it handles at once.
+
+The primary's counterparts of `external_fetch_concurrency` /
+`external_handle_concurrency`, with the same rules: at least `1`, each user's
+events handled in order, writers capped by `write_permits`. Unused with `"batch"`.
+
+### `primary_max_backoff_secs`
+
+> With `primary_indexing = "key"`: the longest the primary HS is backed off after
+> a failed run.
+
+Short by default (`30`), because most users are on the primary: a third-party HS
+may wait up to `max_backoff_secs`, the primary may not. Unused with `"batch"`,
+where a failed run is tried again on the next tick.
+
 ### `events_limit`
 
 > Maximum number of events fetched **per run** from the primary HS.
@@ -360,6 +402,10 @@ avoid hammering an HS for content that may not exist yet.
 | Field | TOML path | Type | Default |
 |---|---|---|---|
 | `homeserver` | `[watcher]` | `PubkyId` | Synonym HS |
+| `primary_indexing` | `[watcher]` | `"batch"` \| `"key"` | `"batch"` |
+| `primary_fetch_concurrency` | `[watcher]` | `u16` | `4` |
+| `primary_handle_concurrency` | `[watcher]` | `u16` | `4` |
+| `primary_max_backoff_secs` | `[watcher]` | `u64` s | `30` |
 | `events_limit` | `[watcher]` | `u16` | `50` (max `1000`; code default `1000`) |
 | `primary_hs_monitoring_interval_ms` | `[watcher]` | `u64` ms | `5000` |
 | `external_hs_monitoring_interval_ms` | `[watcher]` | `u64` ms | `5000` |

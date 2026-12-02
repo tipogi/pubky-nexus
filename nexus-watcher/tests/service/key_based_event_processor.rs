@@ -17,7 +17,7 @@ use nexus_common::models::user::{
 };
 use nexus_common::types::DynError;
 use nexus_common::utils::test_utils::{graph_pull_failure, random_pubky_id};
-use nexus_common::{WatcherConfig, DEFAULT_KEY_BASED_USERS_PER_REQUEST};
+use nexus_common::{PrimaryIndexing, WatcherConfig, DEFAULT_KEY_BASED_USERS_PER_REQUEST};
 use nexus_watcher::errors::EventProcessorError;
 use nexus_watcher::events::retry::{
     IndexKey, InitialBackoff, RetryEvent, RetryProcessor, RetryScheduler,
@@ -29,7 +29,8 @@ use nexus_watcher::service::indexer::{KeyBasedEventProcessor, RunError, TEventPr
 use nexus_watcher::service::runner::{UserNotFoundBackoff, UserResumePoints};
 use nexus_watcher::service::stats::ProcessorRunStatus;
 use nexus_watcher::service::{
-    KeyBasedEventProcessorRunner, TEventProcessorRunner, WritePermits, KEY_BASED_RUN_BUDGET,
+    KeyBasedEventProcessorRunner, PrimaryKeyBasedRunner, TEventProcessorRunner, WritePermits,
+    KEY_BASED_RUN_BUDGET,
 };
 use pubky::{Keypair, PubkyResource, PublicKey};
 use pubky_social_specs::PubkyId;
@@ -638,6 +639,70 @@ async fn key_based_runner_backs_off_homeserver_after_spent_budget() -> Result<()
         .expect("the homeserver was run");
     assert_eq!(run.status, ProcessorRunStatus::BudgetSpent);
     assert!(runner.backoff.should_skip(&hs_id));
+
+    Ok(())
+}
+
+/// Verifies the primary read per key is not backed off by a run that spends its budget, and
+/// that its next tick starts with the users that run left.
+#[tokio_shared_rt::test(shared)]
+async fn primary_key_based_runner_goes_on_with_the_users_left_after_a_spent_budget(
+) -> Result<(), DynError> {
+    setup().await?;
+
+    let (_hs_keypair, primary) = create_homeserver().await?;
+    let hs_id = primary.id.to_string();
+    let mut user_ids = Vec::new();
+    for _ in 0..3 {
+        user_ids.push(create_user_on_homeserver(&primary).await?);
+    }
+    user_ids.sort();
+    let source = Arc::new(MockHomeserverClient::default());
+    let config = WatcherConfig {
+        homeserver: primary.id,
+        primary_indexing: PrimaryIndexing::Key,
+        // One user per request and one user at a time, so the requests name the users in
+        // the order the runs took them
+        key_based_users_per_request: 1,
+        primary_fetch_concurrency: 1,
+        primary_handle_concurrency: 1,
+        ..WatcherConfig::default()
+    };
+    let mut runner = PrimaryKeyBasedRunner::new(
+        &config,
+        source.clone(),
+        create_mock_handler(Ok(()), None),
+        Arc::new(RetryScheduler::new(
+            new_in_memory_store(),
+            InitialBackoff {
+                missing_dep_ms: 60_000,
+                transient_ms: 10_000,
+            },
+        )),
+        WritePermits::from_config(&config),
+        watch::channel(false).1,
+    );
+
+    // The budget is spent once the first user is read
+    runner.key_based.budget = Duration::ZERO;
+    let spent_tick = runner.run().await?.0;
+
+    assert_eq!(spent_tick.stats[0].status, ProcessorRunStatus::BudgetSpent);
+    assert_eq!(source.calls().await, user_ids[..1]);
+    assert!(
+        !runner.backoff.should_skip(&hs_id),
+        "a spent budget must not back the primary off"
+    );
+
+    runner.key_based.budget = KEY_BASED_RUN_BUDGET;
+    let next_tick = runner.run().await?.0;
+
+    assert_eq!(next_tick.stats[0].status, ProcessorRunStatus::Ok);
+    assert_eq!(
+        source.calls().await[1..],
+        [&user_ids[1], &user_ids[2], &user_ids[0]].map(String::clone),
+        "the next tick must start with the users the spent run left"
+    );
 
     Ok(())
 }

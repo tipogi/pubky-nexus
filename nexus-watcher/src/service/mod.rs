@@ -13,7 +13,10 @@ pub use constants::{
 pub use indexer::{
     HsEventProcessor, KeyBasedEventProcessor, RunError, RunOutcome, TEventProcessor,
 };
-pub use runner::{HsEventProcessorRunner, KeyBasedEventProcessorRunner, TEventProcessorRunner};
+pub use runner::{
+    primary_runner, HsEventProcessorRunner, KeyBasedEventProcessorRunner, PrimaryKeyBasedRunner,
+    TEventProcessorRunner,
+};
 pub(crate) use task_runner::{run_periodic_tasks, PeriodicTask};
 pub use user_hs_resolver::UserHsResolverRunner;
 pub use write_permits::{WritePermit, WritePermits};
@@ -76,9 +79,12 @@ impl NexusWatcher {
     /// an internal cancellation signal is sent so that sibling tasks can finish their
     /// current iteration and exit.
     ///
+    /// The primary homeserver's task reads it as [`WatcherConfig::primary_indexing`] asks:
+    /// see [`primary_runner`].
+    ///
     /// The tasks share one [`HomeserverClient`], one event handler and one retry scheduler.
-    /// The external loop and the retry processor also share one [`WritePermits`], the cap on
-    /// how many of their users and events are written at once.
+    /// The external loop, the retry processor and a primary read per key also share one
+    /// [`WritePermits`], the cap on how many of their users and events are written at once.
     ///
     /// Expects [`PubkyConnector`] to be initialised.
     pub async fn start(shutdown_rx: Receiver<bool>, config: WatcherConfig) -> Result<(), DynError> {
@@ -100,13 +106,14 @@ impl NexusWatcher {
         let retry_scheduler = Arc::new(RetryScheduler::from_config(&config));
         let write_permits = WritePermits::from_config(&config);
 
-        let hs_runner = Arc::new(HsEventProcessorRunner::new(
+        let primary_runner = primary_runner(
             &config,
             client.clone(),
             event_handler.clone(),
             retry_scheduler.clone(),
+            write_permits.clone(),
             shutdown_rx.clone(),
-        ));
+        );
         let key_based_runner = Arc::new(KeyBasedEventProcessorRunner::new(
             &config,
             client.clone(),
@@ -134,7 +141,7 @@ impl NexusWatcher {
                 "primary-homeserver",
                 primary_hs_monitoring_interval_ms,
                 move || {
-                    let runner = hs_runner.clone();
+                    let runner = primary_runner.clone();
                     async move { runner.run().await.map(|_| ()) }
                 },
             ),
