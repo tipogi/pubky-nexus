@@ -348,7 +348,8 @@ enum Unretryable {
     UnrecognizedUri(String),
     /// Its URI names a `pubky.app` resource Nexus does not know.
     CorruptedLine,
-    /// Its origin homeserver is no public key, so the event line can't be stored with it.
+    /// Its origin homeserver is no public key, so the event line can't be stored with it nor
+    /// read from there.
     OriginNotAKey,
 }
 
@@ -390,9 +391,12 @@ fn retry_target(retry_event: &RetryEvent) -> Result<(Event, PubkyId), Unretryabl
         }
         Err(_) => return Err(Unretryable::CorruptedLine),
     };
-    let origin_homeserver_id = PubkyId::try_from(&retry_event.origin_homeserver_id)
+    // A canonical id is not enough: its bytes must also be an Ed25519 key, or the homeserver
+    // can never deliver the line
+    let origin_hs_pubkey = PubkyId::try_from(&retry_event.origin_homeserver_id)
+        .and_then(|hs_id| hs_id.to_public_key())
         .map_err(|_| Unretryable::OriginNotAKey)?;
-    Ok((event, origin_homeserver_id))
+    Ok((event, PubkyId::from(origin_hs_pubkey)))
 }
 
 /// Calculate exponential backoff
@@ -460,7 +464,7 @@ mod tests {
     use nexus_common::db::{exec_single_row, queries};
     use nexus_common::models::user::{Epoch, UserDetails};
     use nexus_common::types::DynError;
-    use nexus_common::utils::test_utils::random_pubky_id;
+    use nexus_common::utils::test_utils::{random_pubky_id, NOT_A_PUBLIC_KEY};
     use nexus_common::{StackConfig, StackManager};
     use pubky_watcher::EventType;
     use tokio::sync::watch;
@@ -589,6 +593,15 @@ mod tests {
             ),
             (entry(URI, "test_hs"), Unretryable::OriginNotAKey),
             (entry(URI, ""), Unretryable::OriginNotAKey),
+            // A canonical id that is no public key: the homeserver can never deliver the line
+            (entry(URI, NOT_A_PUBLIC_KEY), Unretryable::OriginNotAKey),
+            (
+                RetryEvent {
+                    event_type: EventType::Del,
+                    ..entry(URI, NOT_A_PUBLIC_KEY)
+                },
+                Unretryable::OriginNotAKey,
+            ),
             // The line is judged first: a corrupted one is reported as such whatever its origin
             (
                 entry(&format!("pubky://{USER}/pub/pubky.app/foo/bar"), "test_hs"),
