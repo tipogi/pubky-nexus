@@ -13,10 +13,10 @@ use nexus_common::models::user::{
     PkdnsHomeserverResolver, PkdnsRecord, UserDetails, UserHsCursor,
 };
 use nexus_common::types::DynError;
-use nexus_common::utils::test_utils::random_pubky_id;
+use nexus_common::utils::test_utils::{graph_pull_failure, random_pubky_id};
 use nexus_common::WatcherConfig;
 use nexus_watcher::errors::EventProcessorError;
-use nexus_watcher::events::retry::{InitialBackoff, RetryScheduler};
+use nexus_watcher::events::retry::{IndexKey, InitialBackoff, RetryScheduler};
 use nexus_watcher::events::EventHandler;
 use nexus_watcher::events::{Event, EventType};
 use nexus_watcher::homeserver::{HomeserverClient, HsError, HsErrorKind, HsStreamEvent};
@@ -714,6 +714,62 @@ async fn key_based_processor_continues_after_5xx_from_event_handler() -> Result<
     assert!(calls.contains(&user_a_id));
     assert!(calls.contains(&user_b_id));
     assert_eq!(handler.get_handle_count(), 2);
+
+    Ok(())
+}
+
+/// Verifies a Neo4j deadlock met while handling an event stays per-event: the event is queued
+/// with the transient backoff and the run goes on to the user's next event.
+#[tokio_shared_rt::test(shared)]
+async fn key_based_processor_queues_a_deadlocked_event_and_continues() -> Result<(), DynError> {
+    setup().await?;
+
+    let (_hs_keypair, homeserver) = create_homeserver().await?;
+    let user_id = create_user_on_homeserver(&homeserver).await?;
+    let source = Arc::new(MockHomeserverClient::default().with_events(vec![vec![
+        stream_event(1, &user_id, "/pub/pubky.app/posts/0034FJVRPG4V0")?,
+        stream_event(2, &user_id, "/pub/pubky.app/profile.json")?,
+    ]]));
+    let deadlock = graph_pull_failure("Neo.TransientError.Transaction.DeadlockDetected");
+    let handler = create_mock_handler(Err(deadlock.into()), Some("/posts/"));
+    let store = new_in_memory_store();
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    let processor = Arc::new(KeyBasedEventProcessor {
+        retry_scheduler: Arc::new(RetryScheduler::new(
+            store.clone(),
+            InitialBackoff {
+                missing_dep_ms: 60_000,
+                transient_ms: 10_000,
+            },
+        )),
+        ..processor_with_options(
+            homeserver,
+            handler.clone(),
+            source,
+            100,
+            shutdown_rx,
+            Arc::new(UserNotFoundBackoff::default()),
+            HsBlacklist::default(),
+        )
+    });
+
+    let started_at = Utc::now().timestamp_millis();
+    processor.run().await?;
+
+    let handled = handler.get_handled_uris();
+    let [deadlocked, next] = handled.as_slice() else {
+        panic!("expected both events to reach the handler, got {handled:?}");
+    };
+    let queued = store
+        .get(&IndexKey::for_uri(deadlocked))
+        .await?
+        .expect("the deadlocked event is queued for retry");
+    let retry_in = queued.next_retry_at - started_at;
+    assert!(
+        (10_000..60_000).contains(&retry_in),
+        "expected the transient backoff, got {retry_in} ms"
+    );
+    assert!(store.get(&IndexKey::for_uri(next)).await?.is_none());
 
     Ok(())
 }
