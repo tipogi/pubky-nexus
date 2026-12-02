@@ -76,7 +76,7 @@ struct PrintingHandler;
 
 #[async_trait]
 impl EventHandler<StreamEvent, BoxError> for PrintingHandler {
-    async fn handle(&self, event: &StreamEvent) -> Result<(), BoxError> {
+    async fn handle(&self, event: &StreamEvent, _hs_pubkey: &PublicKey) -> Result<(), BoxError> {
         println!(
             "{} {} cursor={}",
             event.event_type,

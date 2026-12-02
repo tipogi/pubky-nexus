@@ -1,11 +1,17 @@
 //! The [`EventHandler`]: the trait an Indexer implements to give a Consumer
 //! ([`Watcher`](crate::Watcher)) its Handler.
 
+use pubky::PublicKey;
+
 /// The Handler: the Indexer's code that gives an Event its meaning, e.g. indexing or storing
 /// it.
 ///
 /// A Consumer ([`Watcher`](crate::Watcher)) is given one. What a Consumer does when the
 /// Handler fails is in the docs of [`Self::handle`].
+///
+/// One Handler can serve any number of Consumers, e.g. one per Homeserver the Indexer follows,
+/// all sharing one store behind an `Arc`: each call names the Homeserver that delivered its
+/// Event.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not the Handler of `{E}` needed here",
     note = "`Missing` means the builder was given no Handler: give it one with `.handler(..)` before `.build()`",
@@ -13,7 +19,8 @@
 )]
 #[async_trait::async_trait]
 pub trait EventHandler<E, Err>: Send + Sync {
-    /// Handles `event`. An error is given back as
+    /// Handles `event`, which `hs_pubkey`'s Events feed or Event stream delivered: the
+    /// Homeserver the Consumer was built with. An error is given back as
     /// [`WatcherError::Handler`](crate::WatcherError::Handler): by a
     /// [`FeedConsumer`](crate::FeedConsumer) as its Run's error, by a
     /// [`StreamConsumer`](crate::StreamConsumer) in
@@ -67,5 +74,18 @@ pub trait EventHandler<E, Err>: Send + Sync {
     /// of `handle` does not run, and the Event is handed to the Handler again by a later Run.
     /// Write it so that an Event left half-handled that way is handled whole the next time.
     /// The shutdown signal never cancels a call.
-    async fn handle(&self, event: &E) -> Result<(), Err>;
+    ///
+    /// # The Homeserver to read from
+    ///
+    /// Read the Resource of a `PUT` Event from `hs_pubkey`, through
+    /// [`ResourceReader::read_resource`](crate::ResourceReader::read_resource) or
+    /// [`ResourceReader::read_blob`](crate::ResourceReader::read_blob), not from the
+    /// Homeserver the User's Homeserver record names. The two differ while a User moves between
+    /// Homeservers: the record names the new one, while their Events still arrive from the old
+    /// one, which is the one that holds the Resource. A Read that follows the record then gets
+    /// a 404.
+    ///
+    /// A Handler that sets an Event aside to handle it later, in a queue of its own, stores
+    /// `hs_pubkey` with it: the Event does not carry it.
+    async fn handle(&self, event: &E, hs_pubkey: &PublicKey) -> Result<(), Err>;
 }

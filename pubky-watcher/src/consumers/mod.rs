@@ -181,7 +181,7 @@ impl FeedOutcome {
 /// # struct MyHandler;
 /// # #[async_trait::async_trait]
 /// # impl EventHandler<FeedEvent, String> for MyHandler {
-/// #     async fn handle(&self, _event: &FeedEvent) -> Result<(), String> {
+/// #     async fn handle(&self, _event: &FeedEvent, _hs: &PublicKey) -> Result<(), String> {
 /// #         Ok(())
 /// #     }
 /// # }
@@ -222,7 +222,7 @@ impl Watcher {
     /// # struct MyHandler;
     /// # #[async_trait::async_trait]
     /// # impl EventHandler<StreamEvent, String> for MyHandler {
-    /// #     async fn handle(&self, _event: &StreamEvent) -> Result<(), String> {
+    /// #     async fn handle(&self, _event: &StreamEvent, _hs: &PublicKey) -> Result<(), String> {
     /// #         Ok(())
     /// #     }
     /// # }

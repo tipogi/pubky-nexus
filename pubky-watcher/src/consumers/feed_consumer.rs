@@ -167,7 +167,7 @@ where
     async fn handle(&self, event: &FeedEvent) -> Result<(), WatcherError<Err>> {
         self.config
             .handler
-            .handle(event)
+            .handle(event, &self.config.hs_pubkey)
             .await
             .map_err(WatcherError::Handler)
     }
@@ -310,6 +310,8 @@ mod tests {
     #[derive(Default)]
     struct Recorder {
         events: Mutex<Vec<FeedEvent>>,
+        /// The Homeserver each recorded Event came with.
+        homeservers: Mutex<Vec<PublicKey>>,
         shutdown_after_events: Option<(usize, watch::Sender<bool>)>,
         fail_at_index: Option<usize>,
         panic_at_index: Option<usize>,
@@ -317,7 +319,11 @@ mod tests {
 
     #[async_trait::async_trait]
     impl EventHandler<FeedEvent, HandlerFailed> for &'static Recorder {
-        async fn handle(&self, event: &FeedEvent) -> Result<(), HandlerFailed> {
+        async fn handle(
+            &self,
+            event: &FeedEvent,
+            hs_pubkey: &PublicKey,
+        ) -> Result<(), HandlerFailed> {
             let mut events = self.events.lock().unwrap();
             if self.fail_at_index == Some(events.len()) {
                 return Err(HandlerFailed(events.len()));
@@ -328,6 +334,7 @@ mod tests {
                 panic!("the handler panicked on event {n}");
             }
             events.push(event.clone());
+            self.homeservers.lock().unwrap().push(hs_pubkey.clone());
             if let Some((after, shutdown)) = &self.shutdown_after_events {
                 if events.len() == *after {
                     shutdown.send(true).unwrap();
@@ -368,6 +375,28 @@ mod tests {
         let events = handler.events.lock().unwrap();
         assert_eq!(events[0].event_type, EventType::Put);
         assert_eq!(events[1].uri(), "pubky://a/pub/y");
+    }
+
+    /// One Handler serves two Consumers, and each call names the Homeserver of the Consumer
+    /// that made it: the one to read the Event's Resource from.
+    #[tokio::test]
+    async fn each_event_comes_with_the_homeserver_that_delivered_it() {
+        let handler = leak(Recorder::default());
+        let (first, second) = (hs_pubkey(), hs_pubkey());
+
+        for hs in [&first, &second] {
+            let reader = Lines::new(&["PUT pubky://a/pub/x", "cursor: 11"]);
+            let outcome = Watcher::feed(reader, hs.clone())
+                .handler(handler)
+                .build()
+                .expect("a valid configuration")
+                .run(EventCursor::new(10))
+                .await
+                .unwrap();
+            assert_eq!(outcome.handled_events, 1);
+        }
+
+        assert_eq!(*handler.homeservers.lock().unwrap(), [first, second]);
     }
 
     /// Unrecognized lines are skipped, and still let the Checkpoint move.
