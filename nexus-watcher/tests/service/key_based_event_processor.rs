@@ -14,7 +14,7 @@ use nexus_common::models::user::{
 };
 use nexus_common::types::DynError;
 use nexus_common::utils::test_utils::{graph_pull_failure, random_pubky_id};
-use nexus_common::WatcherConfig;
+use nexus_common::{WatcherConfig, DEFAULT_KEY_BASED_USERS_PER_REQUEST};
 use nexus_watcher::errors::EventProcessorError;
 use nexus_watcher::events::retry::{IndexKey, InitialBackoff, RetryScheduler};
 use nexus_watcher::events::EventHandler;
@@ -1156,6 +1156,19 @@ impl HomeserverClient for MappingChangesDuringFetch {
         self.inner.user_events(hs, user, cursor, limit).await
     }
 
+    async fn user_group_events(
+        &self,
+        hs: &PubkyId,
+        users: &[(PublicKey, u64)],
+        limit: u16,
+    ) -> Result<Vec<HsStreamEvent>, HsError> {
+        let mut events = Vec::new();
+        for (user, cursor) in users {
+            events.extend(self.user_events(hs, user, *cursor, limit).await?);
+        }
+        Ok(events)
+    }
+
     async fn get_resource(
         &self,
         hs: &PubkyId,
@@ -1234,6 +1247,166 @@ async fn key_based_processor_leaves_events_of_a_user_bound_elsewhere_during_the_
     let (handled, cursor) = read_while_the_mapping_changes(MappingChange::BoundElsewhere).await?;
 
     assert_eq!((handled, cursor), (0, Some(10)));
+
+    Ok(())
+}
+
+/// A post event of `user_id`, at `cursor` on the homeserver's stream.
+fn post_event(cursor: u64, user_id: &str, post_id: &str) -> Result<HsStreamEvent, DynError> {
+    stream_event(cursor, user_id, &format!("/pub/pubky.app/posts/{post_id}"))
+}
+
+/// The post IDs among `handled_uris` that are `user_id`'s, in the order they were handled.
+fn handled_posts_of(handled_uris: &[String], user_id: &str) -> Vec<String> {
+    let prefix = format!("pubky://{user_id}/pub/pubky.app/posts/");
+    handled_uris
+        .iter()
+        .filter_map(|uri| uri.strip_prefix(&prefix))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Verifies a response that mixes the events of a group's users is split by owner: every
+/// user's events are handled in the order the homeserver sent them, and every cursor ends
+/// on its own user's last event.
+#[tokio_shared_rt::test(shared)]
+async fn key_based_processor_splits_a_group_response_by_owner_in_each_users_order(
+) -> Result<(), DynError> {
+    setup().await?;
+
+    let (_hs_keypair, homeserver) = create_homeserver().await?;
+    let hs_id = homeserver.id.to_string();
+    let user_a_id = create_user_on_homeserver(&homeserver).await?;
+    let user_b_id = create_user_on_homeserver(&homeserver).await?;
+    let source = Arc::new(MockHomeserverClient::default().with_group_events(vec![vec![
+        post_event(1, &user_a_id, "0000000000001")?,
+        post_event(2, &user_b_id, "0000000000002")?,
+        post_event(3, &user_b_id, "0000000000003")?,
+        post_event(4, &user_a_id, "0000000000004")?,
+        post_event(5, &user_b_id, "0000000000005")?,
+    ]]));
+    let handler = create_mock_handler(Ok(()), None);
+    let processor = processor_reading_groups(
+        homeserver,
+        handler.clone(),
+        source,
+        Arc::new(UserNotFoundBackoff::default()),
+    );
+
+    processor.run().await?;
+
+    let handled_uris = handler.get_handled_uris();
+    assert_eq!(
+        handled_posts_of(&handled_uris, &user_a_id),
+        ["0000000000001", "0000000000004"]
+    );
+    assert_eq!(
+        handled_posts_of(&handled_uris, &user_b_id),
+        ["0000000000002", "0000000000003", "0000000000005"]
+    );
+    assert_eq!(user_cursor(&user_a_id, &hs_id).await?, Some(4));
+    assert_eq!(user_cursor(&user_b_id, &hs_id).await?, Some(5));
+
+    Ok(())
+}
+
+/// Verifies a group the homeserver answers 404 for, because it does not know one of its
+/// users, still has its other users read, and only the unknown user is backed off.
+#[tokio_shared_rt::test(shared)]
+async fn key_based_processor_reads_the_other_users_of_a_group_with_an_unknown_user(
+) -> Result<(), DynError> {
+    setup().await?;
+
+    let (_hs_keypair, homeserver) = create_homeserver().await?;
+    let hs_id = homeserver.id.to_string();
+    let user_a_id = create_user_on_homeserver(&homeserver).await?;
+    let unknown_user_id = create_user_on_homeserver(&homeserver).await?;
+    let user_c_id = create_user_on_homeserver(&homeserver).await?;
+    let source = Arc::new(
+        MockHomeserverClient::default()
+            .with_unknown_users(vec![unknown_user_id.clone()])
+            .with_user_events(vec![
+                (
+                    user_a_id.clone(),
+                    vec![post_event(1, &user_a_id, "0000000000001")?],
+                ),
+                (
+                    user_c_id.clone(),
+                    vec![post_event(2, &user_c_id, "0000000000002")?],
+                ),
+            ]),
+    );
+    let handler = create_mock_handler(Ok(()), None);
+    let backoff = Arc::new(UserNotFoundBackoff::default());
+    let processor = processor_reading_groups(homeserver, handler.clone(), source, backoff.clone());
+
+    processor.run().await?;
+
+    let handled_uris = handler.get_handled_uris();
+    assert_eq!(
+        handled_posts_of(&handled_uris, &user_a_id),
+        ["0000000000001"]
+    );
+    assert_eq!(
+        handled_posts_of(&handled_uris, &user_c_id),
+        ["0000000000002"]
+    );
+    assert_eq!(user_cursor(&user_a_id, &hs_id).await?, Some(1));
+    assert_eq!(user_cursor(&user_c_id, &hs_id).await?, Some(2));
+    assert!(
+        backoff
+            .consume_skip(&unknown_user_id.parse::<PublicKey>()?)
+            .await,
+        "the unknown user must be backed off"
+    );
+    for known_user_id in [&user_a_id, &user_c_id] {
+        assert!(
+            !backoff
+                .consume_skip(&known_user_id.parse::<PublicKey>()?)
+                .await,
+            "a user the homeserver knows must not be backed off"
+        );
+    }
+
+    Ok(())
+}
+
+/// Verifies an event whose owner is not in the group fails the whole group: it can be
+/// given to none of the group's users, so no event of the response is handled and no
+/// cursor moves, and the run goes on.
+#[tokio_shared_rt::test(shared)]
+async fn key_based_processor_fails_a_group_holding_an_event_of_a_foreign_owner(
+) -> Result<(), DynError> {
+    setup().await?;
+
+    let (_hs_keypair, homeserver) = create_homeserver().await?;
+    let hs_id = homeserver.id.to_string();
+    let user_a_id = create_user_on_homeserver(&homeserver).await?;
+    let user_b_id = create_user_on_homeserver(&homeserver).await?;
+    let foreign_user_id = random_pubky_id().to_string();
+    for user_id in [&user_a_id, &user_b_id] {
+        let cursor_key = user_hs_cursor_key(user_id);
+        UserHsCursor::put_index_sorted_set(&cursor_key, &[(10.0, hs_id.as_str())], None, None)
+            .await?;
+    }
+    let source = Arc::new(MockHomeserverClient::default().with_group_events(vec![vec![
+        post_event(11, &user_a_id, "0000000000001")?,
+        post_event(12, &user_b_id, "0000000000002")?,
+        post_event(13, &foreign_user_id, "0000000000003")?,
+    ]]));
+    let handler = create_mock_handler(Ok(()), None);
+    let processor = processor_reading_groups(
+        homeserver,
+        handler.clone(),
+        source,
+        Arc::new(UserNotFoundBackoff::default()),
+    );
+
+    processor.run().await?;
+
+    assert_eq!(handler.get_handle_count(), 0);
+    assert_eq!(user_cursor(&user_a_id, &hs_id).await?, Some(10));
+    assert_eq!(user_cursor(&user_b_id, &hs_id).await?, Some(10));
 
     Ok(())
 }
@@ -1388,6 +1561,29 @@ fn processor_with_backoff(
     ))
 }
 
+/// A processor that reads its users in groups, as the watcher does by default, where the
+/// other processors of these tests ask for one user per request.
+fn processor_reading_groups(
+    homeserver: Homeserver,
+    handler: Arc<dyn EventHandler>,
+    source: Arc<MockHomeserverClient>,
+    user_not_found_backoff: Arc<UserNotFoundBackoff>,
+) -> Arc<KeyBasedEventProcessor> {
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    Arc::new(KeyBasedEventProcessor {
+        users_per_request: DEFAULT_KEY_BASED_USERS_PER_REQUEST,
+        ..processor_with_options(
+            homeserver,
+            handler,
+            source,
+            100,
+            shutdown_rx,
+            user_not_found_backoff,
+            HsBlacklist::default(),
+        )
+    })
+}
+
 fn processor_with_limit(
     homeserver: Homeserver,
     handler: Arc<dyn EventHandler>,
@@ -1456,6 +1652,8 @@ fn processor_with_options(
     KeyBasedEventProcessor {
         homeserver_id: homeserver.id,
         limit,
+        // One user per request: these tests script and count the answers user by user
+        users_per_request: 1,
         event_handler: handler,
         client: source,
         user_not_found_backoff,

@@ -68,6 +68,9 @@ pub struct KeyBasedEventProcessorRunner {
     /// See [WatcherConfig::key_based_events_limit]
     pub limit: u16,
 
+    /// See [WatcherConfig::key_based_users_per_request]
+    pub users_per_request: u16,
+
     /// See [WatcherConfig::monitored_homeservers_limit]
     pub monitored_hs_limit: usize,
 
@@ -109,6 +112,7 @@ impl KeyBasedEventProcessorRunner {
     ) -> Self {
         Self {
             limit: config.key_based_events_limit,
+            users_per_request: config.key_based_users_per_request,
             monitored_hs_limit: config.monitored_homeservers_limit,
             event_handler,
             client,
@@ -151,6 +155,7 @@ impl TEventProcessorRunner for KeyBasedEventProcessorRunner {
         Ok(Arc::new(KeyBasedEventProcessor {
             homeserver_id,
             limit: self.limit,
+            users_per_request: self.users_per_request,
             event_handler: self.event_handler.clone(),
             client: self.client.clone(),
             user_not_found_backoff: self.user_not_found_backoff.clone(),

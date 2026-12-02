@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use tokio::sync::Mutex;
 
@@ -30,6 +30,14 @@ pub struct MockHomeserverClient {
     /// User event batches returned by requested user ID.
     /// Useful when graph user ordering is intentionally not part of the assertion.
     user_events: Mutex<HashMap<String, UserEventsResult>>,
+
+    /// Answers to the next requests for a group of users, each served whole, whatever the
+    /// group. Once they run out, a group is answered with its users' own batches, one user
+    /// after the other.
+    group_events: Mutex<VecDeque<Vec<HsStreamEvent>>>,
+
+    /// Users the homeserver does not know: a request that asks for one of them is a 404.
+    unknown_users: HashSet<String>,
 
     /// Homeservers, user IDs, cursors, and limits requested from the mock, in fetch order.
     /// Useful for asserting the processor continued to, or stopped before, specific users.
@@ -89,6 +97,18 @@ impl MockHomeserverClient {
 
     pub fn with_user_results(mut self, results: Vec<(String, UserEventsResult)>) -> Self {
         *self.user_events.get_mut() = results.into_iter().collect();
+        self
+    }
+
+    /// Answers the next requests for a group of users with `responses`, in order.
+    pub fn with_group_events(mut self, responses: Vec<Vec<HsStreamEvent>>) -> Self {
+        *self.group_events.get_mut() = responses.into();
+        self
+    }
+
+    /// Answers 404 to every request that asks for one of `user_ids`.
+    pub fn with_unknown_users(mut self, user_ids: Vec<String>) -> Self {
+        self.unknown_users = user_ids.into_iter().collect();
         self
     }
 
@@ -196,26 +216,50 @@ impl HomeserverClient for MockHomeserverClient {
         cursor: u64,
         limit: u16,
     ) -> Result<Vec<HsStreamEvent>, HsError> {
-        let user_id = user.z32();
-        self.calls
-            .lock()
+        self.user_group_events(hs, &[(user.clone(), cursor)], limit)
             .await
-            .push((hs.to_string(), user_id.clone(), cursor, limit));
+    }
 
-        let result = match self.user_events.lock().await.remove(&user_id) {
-            Some(result) => result,
-            // Once the queued results are exhausted, further fetches resolve to an
-            // empty success. Tests that model a persistently failing user must queue
-            // one result per expected fetch (see the 404 backoff tests).
-            None => self
-                .events
+    async fn user_group_events(
+        &self,
+        hs: &PubkyId,
+        users: &[(PublicKey, u64)],
+        limit: u16,
+    ) -> Result<Vec<HsStreamEvent>, HsError> {
+        let failed = |kind| HsError::new(hs, HsOp::UserEvents, kind);
+        let user_ids: Vec<String> = users.iter().map(|(user, _)| user.z32()).collect();
+        for (user_id, (_, cursor)) in user_ids.iter().zip(users) {
+            self.calls
                 .lock()
                 .await
-                .pop_front()
-                .unwrap_or_else(|| Ok(Vec::new())),
-        };
+                .push((hs.to_string(), user_id.clone(), *cursor, limit));
+        }
 
-        result.map_err(|kind| HsError::new(hs, HsOp::UserEvents, kind))
+        if let Some(unknown) = user_ids.iter().find(|id| self.unknown_users.contains(*id)) {
+            return Err(failed(HsErrorKind::NotFound(unknown.clone())));
+        }
+        if let Some(response) = self.group_events.lock().await.pop_front() {
+            return Ok(response);
+        }
+
+        let mut events = Vec::new();
+        for user_id in &user_ids {
+            let result = match self.user_events.lock().await.remove(user_id) {
+                Some(result) => result,
+                // Once the queued results are exhausted, further fetches resolve to an
+                // empty success. Tests that model a persistently failing user must queue
+                // one result per expected fetch (see the 404 backoff tests).
+                None => self
+                    .events
+                    .lock()
+                    .await
+                    .pop_front()
+                    .unwrap_or_else(|| Ok(Vec::new())),
+            };
+            events.extend(result.map_err(failed)?);
+        }
+
+        Ok(events)
     }
 
     async fn get_resource(

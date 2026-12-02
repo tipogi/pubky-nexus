@@ -31,8 +31,10 @@ burst = 5
 homeserver = "8um71us3fyw6h8wbcxb5ar3rwusy1a6u49956ikzojg3gcwd1dty"
 # Maximum number of events to fetch per run from the primary homeserver (max: 1000)
 events_limit = 50
-# Maximum events per user per run for key-based (third-party) homeservers (max: 100)
+# Events per user a key-based (third-party) homeserver is asked for per run (max: 100)
 key_based_events_limit = 50
+# Users read per /events-stream request in a key-based run (max: 50)
+key_based_users_per_request = 50
 # Maximum number of monitored external homeservers.
 monitored_homeservers_limit = 50
 primary_hs_monitoring_interval_ms = 5000

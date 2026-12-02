@@ -1,3 +1,4 @@
+use std::fmt::Display;
 use std::future::Future;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
@@ -22,6 +23,11 @@ use crate::METER_NAME;
 
 /// Waits between the retries of a rate-limited `/events-stream` request.
 const USER_EVENTS_429_BACKOFF_SECS: [u64; 3] = [1, 2, 3];
+
+/// The largest `limit` an `/events-stream` request can ask for. The homeserver reads it as
+/// a `u16` and caps nothing below that: it replays the events in pages (1,000 a query in
+/// `pubky-homeserver` 0.18) until it has sent `limit` of them.
+pub const MAX_EVENTS_STREAM_LIMIT: u16 = u16::MAX;
 
 /// Counter for events permanently rejected for exceeding a fetch size limit.
 static REJECTED: LazyLock<Counter<u64>> = LazyLock::new(|| {
@@ -95,6 +101,19 @@ pub trait HomeserverClient: PkdnsHomeserverResolver + Send + Sync + 'static {
         hs: &PubkyId,
         user: &PublicKey,
         cursor: u64,
+        limit: u16,
+    ) -> Result<Vec<HsStreamEvent>, HsError>;
+
+    /// One `GET /events-stream?user=<pk>:<cursor>&user=...&limit=&path=/pub/`, not live, for
+    /// a group of at most 50 users of `hs`, each read from their own cursor. At most `limit`
+    /// events are returned, for the whole group, in the order the homeserver sent them:
+    /// ascending by cursor, whoever their owner. A rate-limited request is retried.
+    ///
+    /// A homeserver that does not know one of the users answers 404 for all of them.
+    async fn user_group_events(
+        &self,
+        hs: &PubkyId,
+        users: &[(PublicKey, u64)],
         limit: u16,
     ) -> Result<Vec<HsStreamEvent>, HsError>;
 
@@ -181,21 +200,25 @@ impl PubkyHomeserverClient {
         successful(response).await
     }
 
-    /// One `/events-stream` request, without retries.
-    async fn fetch_user_events(
+    /// One `/events-stream` request for `users`, each from their own cursor, without
+    /// retries. `asked` names them in the log.
+    async fn fetch_stream_events(
         &self,
         hs: &PubkyId,
-        user: &PublicKey,
-        cursor: u64,
+        users: &[(PublicKey, u64)],
         limit: u16,
+        asked: &str,
     ) -> Result<Vec<HsStreamEvent>, HsErrorKind> {
         let hs_pk = hs.to_public_key().map_err(HsErrorKind::malformed)?;
+        let users = users
+            .iter()
+            .map(|(user, cursor)| (user, Some(EventCursor::new(*cursor))));
         // We are building the stream without the live flag, so it performs an HTTP GET and closes.
         // See rustdoc of EventStreamBuilder::live()
         let mut stream = self
             .pubky
             .event_stream_for(&hs_pk)
-            .add_users(vec![(user, Some(EventCursor::new(cursor)))])
+            .add_users(users)
             .map_err(HsErrorKind::from_sdk)?
             .limit(limit)
             .path("/pub/")
@@ -204,7 +227,7 @@ impl PubkyHomeserverClient {
             .map_err(HsErrorKind::from_sdk)
             .inspect_err(|e| error!(error = %e, "Failed to subscribe to event stream"))?;
 
-        read_user_events(&mut stream, limit, hs, user).await
+        read_user_events(&mut stream, limit, hs, asked).await
     }
 }
 
@@ -217,7 +240,7 @@ async fn read_user_events<S>(
     stream: &mut S,
     limit: u16,
     hs: &PubkyId,
-    user: &PublicKey,
+    asked: impl Display,
 ) -> Result<Vec<HsStreamEvent>, HsErrorKind>
 where
     S: Stream<Item = pubky::Result<pubky::Event>> + Unpin,
@@ -237,7 +260,7 @@ where
         events.len() == limit && matches!(stream.next().now_or_never(), Some(Some(Ok(_))));
     if sent_more {
         error!(
-            user_pk = %user.z32(),
+            %asked,
             hs_pk = %hs,
             limit,
             "Event stream returned more than the requested limit; ignoring the excess"
@@ -273,7 +296,25 @@ impl HomeserverClient for PubkyHomeserverClient {
         cursor: u64,
         limit: u16,
     ) -> Result<Vec<HsStreamEvent>, HsError> {
-        user_events_with(hs, user, || self.fetch_user_events(hs, user, cursor, limit)).await
+        let asked = user.z32();
+        let users = [(user.clone(), cursor)];
+        user_events_with(hs, &asked, || {
+            self.fetch_stream_events(hs, &users, limit, &asked)
+        })
+        .await
+    }
+
+    async fn user_group_events(
+        &self,
+        hs: &PubkyId,
+        users: &[(PublicKey, u64)],
+        limit: u16,
+    ) -> Result<Vec<HsStreamEvent>, HsError> {
+        let asked = format!("{} users", users.len());
+        user_events_with(hs, &asked, || {
+            self.fetch_stream_events(hs, users, limit, &asked)
+        })
+        .await
     }
 
     async fn get_resource(
@@ -313,18 +354,19 @@ async fn poll_events_with(
         .map_err(|kind| HsError::new(hs, HsOp::PollEvents, kind))
 }
 
-/// Fetches a user's events with `fetch`, retrying while rate limited, and labels a failure
-/// as the `/events-stream` request's, which decides that it stops the homeserver's run.
+/// Fetches the events of the users `asked` names with `fetch`, retrying while rate limited,
+/// and labels a failure as the `/events-stream` request's, which decides that it stops the
+/// homeserver's run.
 async fn user_events_with<F, Fut>(
     hs: &PubkyId,
-    user: &PublicKey,
+    asked: impl Display,
     fetch: F,
 ) -> Result<Vec<HsStreamEvent>, HsError>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<Vec<HsStreamEvent>, HsErrorKind>>,
 {
-    retry_rate_limited(user, fetch)
+    retry_rate_limited(asked, fetch)
         .await
         .map_err(|kind| HsError::new(hs, HsOp::UserEvents, kind))
 }
@@ -368,8 +410,9 @@ fn asked_of(hs: Option<&PubkyId>, resource: &PubkyResource) -> PubkyId {
 }
 
 /// Calls `fetch` and, while it is rate limited, again after each of
-/// [`USER_EVENTS_429_BACKOFF_SECS`]. Returns the last 429 once they run out.
-async fn retry_rate_limited<T, F, Fut>(user: &PublicKey, mut fetch: F) -> Result<T, HsErrorKind>
+/// [`USER_EVENTS_429_BACKOFF_SECS`]. Returns the last 429 once they run out. `asked` names
+/// in the log the users the fetch is for.
+async fn retry_rate_limited<T, F, Fut>(asked: impl Display, mut fetch: F) -> Result<T, HsErrorKind>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<T, HsErrorKind>>,
@@ -385,7 +428,7 @@ where
         };
 
         warn!(
-            user_id = %user.z32(), retry_after_secs = backoff_secs,
+            %asked, retry_after_secs = backoff_secs,
             "Homeserver rate-limited user event fetch; retrying",
         );
         tokio::time::sleep(Duration::from_secs(backoff_secs)).await;

@@ -106,13 +106,28 @@ many HSs, so this is often set larger than `primary_hs_monitoring_interval_ms`.
 
 ### `key_based_events_limit`
 
-> Maximum events **per user, per run** when pulling from third-party HSs.
+> Events asked for **per user, per run** when pulling from third-party HSs. One
+> request reads up to `key_based_users_per_request` users and asks for this many
+> events for each of them, as one `limit` over the whole response, so a busy user
+> may take more than this share when the others in its request have less.
 
 Validated at deserialize time (`deserialize_key_based_events_limit`).
 
 *Why the ceiling is lower than `events_limit`:* this limit is *per user*, not
 *per HS*. A run may touch many users across many HSs, so the per-user batch is
 kept small to bound total work and per-HS request size.
+
+### `key_based_users_per_request`
+
+> Users read per `/events-stream` request in a key-based run. A homeserver accepts
+> at most 50 users in one request, each with its own cursor.
+
+Validated at deserialize time (`deserialize_key_based_users_per_request`).
+
+*Tuning:* higher → fewer requests per pass over a HS. A request for a group the
+HS answers `404` to (it does not know one of the users) is asked again in halves,
+so the unknown user is found alone and backed off, and the others are still read.
+`1` reads one user per request.
 
 ### `initial_backoff_secs` / `max_backoff_secs` — offline-HS backoff
 
@@ -321,6 +336,7 @@ avoid hammering an HS for content that may not exist yet.
 | `external_hs_monitoring_interval_ms` | `[watcher]` | `u64` ms | `5000` |
 | `monitored_homeservers_limit` | `[watcher]` | `usize` | `50` |
 | `key_based_events_limit` | `[watcher]` | `u16` | `50` (max `100`) |
+| `key_based_users_per_request` | `[watcher]` | `u16` | `50` (max `50`) |
 | `initial_backoff_secs` | `[watcher]` | `u64` s | `60` |
 | `max_backoff_secs` | `[watcher]` | `u64` s | `3600` |
 | `hs_resolver_interval_ms` | `[watcher]` | `u64` ms | `10000` |

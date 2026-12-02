@@ -12,6 +12,8 @@ pub const HOMESERVER_PUBKY: &str = "8pinxxgqs41n4aididenw5apqp1urfmzdztr8jt4abrk
 pub const DEFAULT_EVENTS_LIMIT: u16 = 1_000;
 /// Default for [WatcherConfig::key_based_events_limit]
 pub const DEFAULT_KEY_BASED_EVENTS_LIMIT: u16 = 50;
+/// Default for [WatcherConfig::key_based_users_per_request]
+pub const DEFAULT_KEY_BASED_USERS_PER_REQUEST: u16 = 50;
 /// Default for [WatcherConfig::monitored_homeservers_limit]
 pub const DEFAULT_MONITORED_HOMESERVERS_LIMIT: usize = 50;
 /// Default for [WatcherConfig::primary_hs_monitoring_interval_ms]
@@ -33,6 +35,9 @@ pub const DEFAULT_MAX_BACKOFF_SECS: u64 = 3_600;
 pub const MAX_EVENTS_LIMIT: u16 = 1_000;
 /// Extra-safety check: Upper bound for [WatcherConfig::key_based_events_limit]
 pub const MAX_KEY_BASED_EVENTS_LIMIT: u16 = 100;
+/// Upper bound for [WatcherConfig::key_based_users_per_request]: the most users a homeserver
+/// accepts in one `/events-stream` request
+pub const MAX_KEY_BASED_USERS_PER_REQUEST: u16 = 50;
 /// Default for [WatcherConfig::max_file_size] — the v0 blob size cap from `pubky-social-specs`
 pub const DEFAULT_MAX_FILE_SIZE: u64 = VALIDATION_LIMITS.max_blob_size_bytes as u64;
 
@@ -104,13 +109,23 @@ pub struct WatcherConfig {
     #[serde(deserialize_with = "deserialize_events_limit")]
     pub events_limit: u16,
 
-    /// Maximum events per user per run for key-based (external) homeservers.
+    /// Events per user a key-based (external) homeserver is asked for per run. One request
+    /// reads [Self::key_based_users_per_request] users and asks for this many events for
+    /// each of them, as one limit over the whole response.
     /// Must not exceed [MAX_KEY_BASED_EVENTS_LIMIT].
     #[serde(
         default = "default_key_based_events_limit",
         deserialize_with = "deserialize_key_based_events_limit"
     )]
     pub key_based_events_limit: u16,
+
+    /// Users read per `/events-stream` request in a key-based run.
+    /// Must not exceed [MAX_KEY_BASED_USERS_PER_REQUEST].
+    #[serde(
+        default = "default_key_based_users_per_request",
+        deserialize_with = "deserialize_key_based_users_per_request"
+    )]
+    pub key_based_users_per_request: u16,
 
     /// Maximum number of monitored homeservers
     pub monitored_homeservers_limit: usize,
@@ -193,6 +208,7 @@ impl Default for WatcherConfig {
             homeserver,
             events_limit: DEFAULT_EVENTS_LIMIT,
             key_based_events_limit: DEFAULT_KEY_BASED_EVENTS_LIMIT,
+            key_based_users_per_request: DEFAULT_KEY_BASED_USERS_PER_REQUEST,
             monitored_homeservers_limit: DEFAULT_MONITORED_HOMESERVERS_LIMIT,
             primary_hs_monitoring_interval_ms: DEFAULT_PRIMARY_HS_MONITORING_INTERVAL_MS,
             external_hs_monitoring_interval_ms: DEFAULT_EXTERNAL_HS_MONITORING_INTERVAL_MS,
@@ -221,6 +237,10 @@ fn default_key_based_events_limit() -> u16 {
     DEFAULT_KEY_BASED_EVENTS_LIMIT
 }
 
+fn default_key_based_users_per_request() -> u16 {
+    DEFAULT_KEY_BASED_USERS_PER_REQUEST
+}
+
 fn deserialize_events_limit<'de, D: Deserializer<'de>>(d: D) -> Result<u16, D::Error> {
     check_limit(u16::deserialize(d)?, "events_limit", MAX_EVENTS_LIMIT)
 }
@@ -230,6 +250,16 @@ fn deserialize_key_based_events_limit<'de, D: Deserializer<'de>>(d: D) -> Result
         u16::deserialize(d)?,
         "key_based_events_limit",
         MAX_KEY_BASED_EVENTS_LIMIT,
+    )
+}
+
+fn deserialize_key_based_users_per_request<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<u16, D::Error> {
+    check_limit(
+        u16::deserialize(d)?,
+        "key_based_users_per_request",
+        MAX_KEY_BASED_USERS_PER_REQUEST,
     )
 }
 

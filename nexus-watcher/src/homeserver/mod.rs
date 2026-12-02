@@ -6,5 +6,5 @@ mod client;
 mod error;
 mod fetch;
 
-pub use client::{HomeserverClient, HsStreamEvent, PubkyHomeserverClient};
+pub use client::{HomeserverClient, HsStreamEvent, PubkyHomeserverClient, MAX_EVENTS_STREAM_LIMIT};
 pub use error::{HsError, HsErrorKind, HsOp};

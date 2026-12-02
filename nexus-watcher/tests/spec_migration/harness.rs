@@ -19,7 +19,9 @@ use nexus_common::models::tag::TagDetails;
 use nexus_common::models::user::{Epoch, UserIngestor, UserView};
 use nexus_common::types::Pagination;
 use nexus_common::utils::test_utils::default_ingestor_tests;
-use nexus_common::{StackConfig, StackManager, DEFAULT_MAX_FILE_SIZE};
+use nexus_common::{
+    StackConfig, StackManager, DEFAULT_KEY_BASED_USERS_PER_REQUEST, DEFAULT_MAX_FILE_SIZE,
+};
 use nexus_watcher::events::retry::{
     InMemoryRetryStore, IndexKey, InitialBackoff, RetryEvent, RetryProcessor, RetryScheduler,
     RetryStore,
@@ -154,6 +156,7 @@ impl SpecMigrationTest {
         Arc::new(KeyBasedEventProcessor {
             homeserver_id: self.external.clone(),
             limit: 100,
+            users_per_request: DEFAULT_KEY_BASED_USERS_PER_REQUEST,
             event_handler: self.handler.clone(),
             client: self.client.clone(),
             user_not_found_backoff: self.not_found_backoff.clone(),

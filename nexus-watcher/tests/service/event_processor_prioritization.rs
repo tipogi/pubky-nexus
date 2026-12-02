@@ -12,6 +12,7 @@ use nexus_common::models::homeserver::{Homeserver, HsBlacklist};
 use nexus_common::models::user::{set_user_homeserver, Epoch, UserDetails};
 use nexus_common::types::DynError;
 use nexus_common::utils::test_utils::{default_ingestor_tests, random_pubky_id};
+use nexus_common::DEFAULT_KEY_BASED_USERS_PER_REQUEST;
 use nexus_watcher::events::retry::{InitialBackoff, RedisRetryStore, RetryScheduler, RetryStore};
 use nexus_watcher::events::{DefaultEventHandler, EventHandler};
 use nexus_watcher::service::runner::{HomeserverBackoff, UserNotFoundBackoff, UserResumePoints};
@@ -45,6 +46,7 @@ async fn test_event_processor_runner_primary_homeserver_excluded() -> Result<(),
     ));
     let runner = KeyBasedEventProcessorRunner {
         limit: 1000,
+        users_per_request: DEFAULT_KEY_BASED_USERS_PER_REQUEST,
         monitored_hs_limit: HS_IDS.len(),
         event_handler,
         client,
@@ -101,6 +103,7 @@ async fn test_event_processor_runner_blacklisted_homeserver_excluded() -> Result
     let allowed_hs = random_pubky_id();
     let runner = KeyBasedEventProcessorRunner {
         limit: 1000,
+        users_per_request: DEFAULT_KEY_BASED_USERS_PER_REQUEST,
         monitored_hs_limit: 100,
         event_handler,
         client,
