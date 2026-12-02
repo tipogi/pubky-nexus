@@ -1,5 +1,6 @@
 mod homeserver;
 mod key_based;
+mod stop_signal;
 
 pub use homeserver::HsEventProcessor;
 pub(crate) use homeserver::HsMapping;

@@ -35,6 +35,14 @@ events_limit = 50
 key_based_events_limit = 50
 # Users read per /events-stream request in a key-based run (max: 50)
 key_based_users_per_request = 50
+# /events-stream requests a run of the external loop keeps in flight on its homeserver
+external_fetch_concurrency = 1
+# Users whose events a run of the external loop handles at once
+external_handle_concurrency = 2
+# Users and retried events the whole watcher writes to Neo4j and Redis at once. The Neo4j
+# pool holds 16 connections and `nexusd run` shares it with the API and the jobs, so 8
+# leaves the other 8 for API reads, the planning of a run and the resolver.
+write_permits = 8
 # Maximum number of monitored external homeservers.
 monitored_homeservers_limit = 50
 primary_hs_monitoring_interval_ms = 5000

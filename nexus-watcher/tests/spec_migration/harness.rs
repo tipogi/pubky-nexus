@@ -30,7 +30,9 @@ use nexus_watcher::events::{DefaultEventHandler, EventHandler, Moderation};
 use nexus_watcher::homeserver::{HomeserverClient, PubkyHomeserverClient};
 use nexus_watcher::service::indexer::{KeyBasedEventProcessor, TEventProcessor};
 use nexus_watcher::service::runner::{UserNotFoundBackoff, UserResumePoints};
-use nexus_watcher::service::{HsEventProcessorRunner, TEventProcessorRunner, KEY_BASED_RUN_BUDGET};
+use nexus_watcher::service::{
+    HsEventProcessorRunner, TEventProcessorRunner, WritePermits, KEY_BASED_RUN_BUDGET,
+};
 use nexus_watcher::EventProcessorError;
 use pubky::{ClientId, Keypair, PubkySession};
 use pubky_social_specs::legacy_v0::traits::{HasIdPath, HasPath, HashId, TimestampId};
@@ -157,6 +159,9 @@ impl SpecMigrationTest {
             homeserver_id: self.external.clone(),
             limit: 100,
             users_per_request: DEFAULT_KEY_BASED_USERS_PER_REQUEST,
+            fetch_concurrency: 1,
+            handle_concurrency: 1,
+            write_permits: WritePermits::new(1),
             event_handler: self.handler.clone(),
             client: self.client.clone(),
             user_not_found_backoff: self.not_found_backoff.clone(),
@@ -181,6 +186,7 @@ impl SpecMigrationTest {
             shutdown_rx: self.shutdown_rx.clone(),
             config: EventRetryConfig::default(),
             store: self.retry_queue.clone(),
+            write_permits: WritePermits::new(1),
         })
         .run()
         .await

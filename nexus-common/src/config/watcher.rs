@@ -14,6 +14,12 @@ pub const DEFAULT_EVENTS_LIMIT: u16 = 1_000;
 pub const DEFAULT_KEY_BASED_EVENTS_LIMIT: u16 = 50;
 /// Default for [WatcherConfig::key_based_users_per_request]
 pub const DEFAULT_KEY_BASED_USERS_PER_REQUEST: u16 = 50;
+/// Default for [WatcherConfig::external_fetch_concurrency]
+pub const DEFAULT_EXTERNAL_FETCH_CONCURRENCY: u16 = 1;
+/// Default for [WatcherConfig::external_handle_concurrency]
+pub const DEFAULT_EXTERNAL_HANDLE_CONCURRENCY: u16 = 2;
+/// Default for [WatcherConfig::write_permits]
+pub const DEFAULT_WRITE_PERMITS: u16 = 8;
 /// Default for [WatcherConfig::monitored_homeservers_limit]
 pub const DEFAULT_MONITORED_HOMESERVERS_LIMIT: usize = 50;
 /// Default for [WatcherConfig::primary_hs_monitoring_interval_ms]
@@ -127,6 +133,36 @@ pub struct WatcherConfig {
     )]
     pub key_based_users_per_request: u16,
 
+    /// `/events-stream` requests a run of the external loop keeps in flight on its
+    /// homeserver. At least 1.
+    #[serde(
+        default = "default_external_fetch_concurrency",
+        deserialize_with = "deserialize_external_fetch_concurrency"
+    )]
+    pub external_fetch_concurrency: u16,
+
+    /// Users whose events a run of the external loop handles at once. Each user's events
+    /// are still handled one after the other, in the order the homeserver sent them.
+    /// At least 1.
+    #[serde(
+        default = "default_external_handle_concurrency",
+        deserialize_with = "deserialize_external_handle_concurrency"
+    )]
+    pub external_handle_concurrency: u16,
+
+    /// Users and retried events the whole watcher writes to Neo4j and Redis at once,
+    /// however many runs are going: a user with new events holds one permit while their
+    /// batch is handled, and the retry processor one per event. At least 1.
+    ///
+    /// Size it for the Neo4j pool, which holds 16 connections. `nexusd run` starts the
+    /// API, the watcher and the jobs in one process, on one pool, so the default of 8
+    /// leaves the other 8 for API reads, the planning of a run and the resolver.
+    #[serde(
+        default = "default_write_permits",
+        deserialize_with = "deserialize_write_permits"
+    )]
+    pub write_permits: u16,
+
     /// Maximum number of monitored homeservers
     pub monitored_homeservers_limit: usize,
 
@@ -209,6 +245,9 @@ impl Default for WatcherConfig {
             events_limit: DEFAULT_EVENTS_LIMIT,
             key_based_events_limit: DEFAULT_KEY_BASED_EVENTS_LIMIT,
             key_based_users_per_request: DEFAULT_KEY_BASED_USERS_PER_REQUEST,
+            external_fetch_concurrency: DEFAULT_EXTERNAL_FETCH_CONCURRENCY,
+            external_handle_concurrency: DEFAULT_EXTERNAL_HANDLE_CONCURRENCY,
+            write_permits: DEFAULT_WRITE_PERMITS,
             monitored_homeservers_limit: DEFAULT_MONITORED_HOMESERVERS_LIMIT,
             primary_hs_monitoring_interval_ms: DEFAULT_PRIMARY_HS_MONITORING_INTERVAL_MS,
             external_hs_monitoring_interval_ms: DEFAULT_EXTERNAL_HS_MONITORING_INTERVAL_MS,
@@ -241,6 +280,18 @@ fn default_key_based_users_per_request() -> u16 {
     DEFAULT_KEY_BASED_USERS_PER_REQUEST
 }
 
+fn default_external_fetch_concurrency() -> u16 {
+    DEFAULT_EXTERNAL_FETCH_CONCURRENCY
+}
+
+fn default_external_handle_concurrency() -> u16 {
+    DEFAULT_EXTERNAL_HANDLE_CONCURRENCY
+}
+
+fn default_write_permits() -> u16 {
+    DEFAULT_WRITE_PERMITS
+}
+
 fn deserialize_events_limit<'de, D: Deserializer<'de>>(d: D) -> Result<u16, D::Error> {
     check_limit(u16::deserialize(d)?, "events_limit", MAX_EVENTS_LIMIT)
 }
@@ -261,6 +312,26 @@ fn deserialize_key_based_users_per_request<'de, D: Deserializer<'de>>(
         "key_based_users_per_request",
         MAX_KEY_BASED_USERS_PER_REQUEST,
     )
+}
+
+fn deserialize_external_fetch_concurrency<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<u16, D::Error> {
+    check_limit(u16::deserialize(d)?, "external_fetch_concurrency", u16::MAX)
+}
+
+fn deserialize_external_handle_concurrency<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<u16, D::Error> {
+    check_limit(
+        u16::deserialize(d)?,
+        "external_handle_concurrency",
+        u16::MAX,
+    )
+}
+
+fn deserialize_write_permits<'de, D: Deserializer<'de>>(d: D) -> Result<u16, D::Error> {
+    check_limit(u16::deserialize(d)?, "write_permits", u16::MAX)
 }
 
 fn deserialize_nonzero_interval_ms<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {

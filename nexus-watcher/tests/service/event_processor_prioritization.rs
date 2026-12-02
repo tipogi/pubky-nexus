@@ -17,7 +17,7 @@ use nexus_watcher::events::retry::{InitialBackoff, RedisRetryStore, RetrySchedul
 use nexus_watcher::events::{DefaultEventHandler, EventHandler};
 use nexus_watcher::service::runner::{HomeserverBackoff, UserNotFoundBackoff, UserResumePoints};
 use nexus_watcher::service::{
-    KeyBasedEventProcessorRunner, TEventProcessorRunner, KEY_BASED_RUN_BUDGET,
+    KeyBasedEventProcessorRunner, TEventProcessorRunner, WritePermits, KEY_BASED_RUN_BUDGET,
 };
 use pubky_social_specs::PubkyId;
 use std::path::PathBuf;
@@ -47,6 +47,9 @@ async fn test_event_processor_runner_primary_homeserver_excluded() -> Result<(),
     let runner = KeyBasedEventProcessorRunner {
         limit: 1000,
         users_per_request: DEFAULT_KEY_BASED_USERS_PER_REQUEST,
+        fetch_concurrency: 1,
+        handle_concurrency: 1,
+        write_permits: WritePermits::new(1),
         monitored_hs_limit: HS_IDS.len(),
         event_handler,
         client,
@@ -104,6 +107,9 @@ async fn test_event_processor_runner_blacklisted_homeserver_excluded() -> Result
     let runner = KeyBasedEventProcessorRunner {
         limit: 1000,
         users_per_request: DEFAULT_KEY_BASED_USERS_PER_REQUEST,
+        fetch_concurrency: 1,
+        handle_concurrency: 1,
+        write_permits: WritePermits::new(1),
         monitored_hs_limit: 100,
         event_handler,
         client,

@@ -4,7 +4,7 @@ use crate::events::EventHandler;
 use crate::homeserver::HomeserverClient;
 use crate::service::indexer::{KeyBasedEventProcessor, TEventProcessor};
 use crate::service::stats::{ProcessedStats, ProcessorRunStatus, RunAllProcessorsStats};
-use crate::service::KEY_BASED_RUN_BUDGET;
+use crate::service::{WritePermits, KEY_BASED_RUN_BUDGET};
 use crate::METER_NAME;
 use nexus_common::models::homeserver::{Homeserver, HsBlacklist};
 use nexus_common::types::DynError;
@@ -71,6 +71,19 @@ pub struct KeyBasedEventProcessorRunner {
     /// See [WatcherConfig::key_based_users_per_request]
     pub users_per_request: u16,
 
+    /// `/events-stream` requests each processor run keeps in flight, see
+    /// [`KeyBasedEventProcessor::fetch_concurrency`]. The external loop's is
+    /// [WatcherConfig::external_fetch_concurrency].
+    pub fetch_concurrency: usize,
+
+    /// Users each processor run handles at once, see
+    /// [`KeyBasedEventProcessor::handle_concurrency`]. The external loop's is
+    /// [WatcherConfig::external_handle_concurrency].
+    pub handle_concurrency: usize,
+
+    /// The watcher's cap on database writers, shared with every processor this runner builds
+    pub write_permits: WritePermits,
+
     /// See [WatcherConfig::monitored_homeservers_limit]
     pub monitored_hs_limit: usize,
 
@@ -102,17 +115,22 @@ pub struct KeyBasedEventProcessorRunner {
 }
 
 impl KeyBasedEventProcessorRunner {
-    /// Creates a runner configured by `config`, sharing the given client, handler and scheduler
+    /// Creates the external loop's runner as `config` asks, sharing the given client, handler,
+    /// scheduler and write permits
     pub fn new(
         config: &WatcherConfig,
         client: Arc<dyn HomeserverClient>,
         event_handler: Arc<dyn EventHandler>,
         retry_scheduler: Arc<RetryScheduler>,
+        write_permits: WritePermits,
         shutdown_rx: Receiver<bool>,
     ) -> Self {
         Self {
             limit: config.key_based_events_limit,
             users_per_request: config.key_based_users_per_request,
+            fetch_concurrency: usize::from(config.external_fetch_concurrency),
+            handle_concurrency: usize::from(config.external_handle_concurrency),
+            write_permits,
             monitored_hs_limit: config.monitored_homeservers_limit,
             event_handler,
             client,
@@ -156,6 +174,9 @@ impl TEventProcessorRunner for KeyBasedEventProcessorRunner {
             homeserver_id,
             limit: self.limit,
             users_per_request: self.users_per_request,
+            fetch_concurrency: self.fetch_concurrency,
+            handle_concurrency: self.handle_concurrency,
+            write_permits: self.write_permits.clone(),
             event_handler: self.event_handler.clone(),
             client: self.client.clone(),
             user_not_found_backoff: self.user_not_found_backoff.clone(),

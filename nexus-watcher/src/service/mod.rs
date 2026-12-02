@@ -4,6 +4,7 @@ pub mod runner;
 pub mod stats;
 mod task_runner;
 pub mod user_hs_resolver;
+mod write_permits;
 
 /// Module exports
 pub use constants::{
@@ -15,6 +16,7 @@ pub use indexer::{
 pub use runner::{HsEventProcessorRunner, KeyBasedEventProcessorRunner, TEventProcessorRunner};
 pub(crate) use task_runner::{run_periodic_tasks, PeriodicTask};
 pub use user_hs_resolver::UserHsResolverRunner;
+pub use write_permits::{WritePermit, WritePermits};
 
 use crate::events::retry::{RetryProcessor, RetryScheduler};
 use crate::events::{DefaultEventHandler, EventHandler};
@@ -75,6 +77,8 @@ impl NexusWatcher {
     /// current iteration and exit.
     ///
     /// The tasks share one [`HomeserverClient`], one event handler and one retry scheduler.
+    /// The external loop and the retry processor also share one [`WritePermits`], the cap on
+    /// how many of their users and events are written at once.
     ///
     /// Expects [`PubkyConnector`] to be initialised.
     pub async fn start(shutdown_rx: Receiver<bool>, config: WatcherConfig) -> Result<(), DynError> {
@@ -94,6 +98,7 @@ impl NexusWatcher {
         let event_handler: Arc<dyn EventHandler> =
             Arc::new(DefaultEventHandler::from_config(&config, client.clone()));
         let retry_scheduler = Arc::new(RetryScheduler::from_config(&config));
+        let write_permits = WritePermits::from_config(&config);
 
         let hs_runner = Arc::new(HsEventProcessorRunner::new(
             &config,
@@ -107,6 +112,7 @@ impl NexusWatcher {
             client.clone(),
             event_handler.clone(),
             retry_scheduler,
+            write_permits.clone(),
             shutdown_rx.clone(),
         ));
         let user_hs_resolver_runner = Arc::new(UserHsResolverRunner::from_config(
@@ -119,6 +125,7 @@ impl NexusWatcher {
         let retry_processor = Arc::new(RetryProcessor::new(
             &config,
             event_handler,
+            write_permits,
             shutdown_rx.clone(),
         ));
 

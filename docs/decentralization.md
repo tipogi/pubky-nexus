@@ -129,6 +129,35 @@ HS answers `404` to (it does not know one of the users) is asked again in halves
 so the unknown user is found alone and backed off, and the others are still read.
 `1` reads one user per request.
 
+### `external_fetch_concurrency` / `external_handle_concurrency`
+
+> How wide a run of the external loop works on its homeserver:
+> `external_fetch_concurrency` is the `/events-stream` requests it keeps in flight,
+> `external_handle_concurrency` the users whose events it handles at once.
+
+Both are at least `1`, validated at deserialize time. Each user's events are
+handled one after the other, in the order the HS sent them, whatever the values.
+A user with no new events touches neither database.
+
+*Tuning:* a higher `external_fetch_concurrency` sends an HS more requests at once;
+a higher `external_handle_concurrency` writes more users at once, up to
+`write_permits`. When a run stops (shutdown, its budget, an error that ends it),
+it starts no other user, drops the requests in flight and lets the users it
+started finish the event they are on. The users it left come first in its next run.
+
+### `write_permits`
+
+> Users and retried events the whole watcher writes to Neo4j and Redis at once,
+> however many runs are going. A user with new events holds one permit while their
+> batch is handled, and the retry processor one per event.
+
+At least `1`, validated at deserialize time.
+
+*Tuning:* size it for the Neo4j pool, which holds 16 connections. `nexusd run`
+starts the API, the watcher and the jobs in one process, on one pool, so the
+default of `8` leaves the other 8 for API reads, the planning of a run and the
+resolver.
+
 ### `initial_backoff_secs` / `max_backoff_secs` — offline-HS backoff
 
 > Per-HS exponential backoff for third-party HSs found to be **offline/unreachable**
@@ -337,6 +366,9 @@ avoid hammering an HS for content that may not exist yet.
 | `monitored_homeservers_limit` | `[watcher]` | `usize` | `50` |
 | `key_based_events_limit` | `[watcher]` | `u16` | `50` (max `100`) |
 | `key_based_users_per_request` | `[watcher]` | `u16` | `50` (max `50`) |
+| `external_fetch_concurrency` | `[watcher]` | `u16` | `1` |
+| `external_handle_concurrency` | `[watcher]` | `u16` | `2` |
+| `write_permits` | `[watcher]` | `u16` | `8` |
 | `initial_backoff_secs` | `[watcher]` | `u64` s | `60` |
 | `max_backoff_secs` | `[watcher]` | `u64` s | `3600` |
 | `hs_resolver_interval_ms` | `[watcher]` | `u64` ms | `10000` |

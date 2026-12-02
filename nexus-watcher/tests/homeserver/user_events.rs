@@ -8,8 +8,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::profile;
+use crate::event_processor::posts::utils::find_post_counts;
+use crate::event_processor::tags::utils::find_post_tag;
+use crate::event_processor::users::utils::find_user_counts;
 use crate::event_processor::utils::watcher::{
-    retrieve_and_handle_event_line, unrank_user, WatcherTest,
+    retrieve_and_handle_event_line, unrank_user, HomeserverHashIdPath, WatcherTest,
 };
 use crate::service::utils::create_mock_handler;
 use chrono::Utc;
@@ -19,9 +22,11 @@ use nexus_common::types::DynError;
 use nexus_common::DEFAULT_KEY_BASED_USERS_PER_REQUEST;
 use nexus_watcher::service::indexer::{KeyBasedEventProcessor, TEventProcessor};
 use nexus_watcher::service::runner::{UserNotFoundBackoff, UserResumePoints};
-use nexus_watcher::service::KEY_BASED_RUN_BUDGET;
+use nexus_watcher::service::{WritePermits, KEY_BASED_RUN_BUDGET};
 use pubky::{Keypair, PublicKey};
-use pubky_social_specs::legacy_v0::{PubkyAppPost, PubkyAppPostKind};
+use pubky_social_specs::legacy_v0::{
+    post_uri_builder, PubkyAppPost, PubkyAppPostKind, PubkyAppTag,
+};
 use pubky_social_specs::PubkyId;
 use pubky_testnet::pubky_homeserver::{
     ConfigToml, GlobPattern, HttpMethod, LimitKeyType, MockDataDir, PathLimit,
@@ -71,13 +76,9 @@ async fn test_user_events_come_from_the_homeserver_after_the_cursor() -> Result<
     Ok(())
 }
 
-/// Signs a user up on `hs`, binds them to it in the graph so its key-based runs read them,
-/// and writes two posts there. Returns the user's ID and the URIs of the two posts, in the
-/// order they were written.
-async fn user_with_two_posts_on(
-    test: &mut WatcherTest,
-    hs: &PubkyId,
-) -> Result<(String, [String; 2]), DynError> {
+/// Signs a user up on `hs` and binds them to it in the graph, so its key-based runs read
+/// them. Returns the user's keypair and ID.
+async fn user_on(test: &WatcherTest, hs: &PubkyId) -> Result<(Keypair, String), DynError> {
     let user_kp = Keypair::random();
     let user_id = user_kp.public_key().z32();
     test.register_user_in_hs(&user_kp, &hs.to_public_key()?)
@@ -96,14 +97,29 @@ async fn user_with_two_posts_on(
     user.put_to_graph().await?;
     set_user_homeserver(&user_id, hs).await?;
 
-    let post = PubkyAppPost {
-        content: "Watcher:GroupRead:Post".to_string(),
+    Ok((user_kp, user_id))
+}
+
+/// A short post with `content`.
+fn short_post(content: &str) -> PubkyAppPost {
+    PubkyAppPost {
+        content: content.to_string(),
         kind: PubkyAppPostKind::Short,
         parent: None,
         embed: None,
         attachments: None,
         lock: None,
-    };
+    }
+}
+
+/// Signs a user up on `hs` as [`user_on`] does and writes two posts there. Returns the
+/// user's ID and the URIs of the two posts, in the order they were written.
+async fn user_with_two_posts_on(
+    test: &mut WatcherTest,
+    hs: &PubkyId,
+) -> Result<(String, [String; 2]), DynError> {
+    let (user_kp, user_id) = user_on(test, hs).await?;
+    let post = short_post("Watcher:GroupRead:Post");
     let mut post_uris = Vec::new();
     for _ in 0..2 {
         let (post_id, _) = test.create_post(&user_kp, &post).await?;
@@ -142,6 +158,9 @@ async fn test_users_read_in_one_group_get_their_own_events_and_cursors() -> Resu
         homeserver_id: hs.clone(),
         limit: 100,
         users_per_request: DEFAULT_KEY_BASED_USERS_PER_REQUEST,
+        fetch_concurrency: 1,
+        handle_concurrency: 1,
+        write_permits: WritePermits::new(1),
         event_handler: handler.clone(),
         client,
         user_not_found_backoff: Arc::new(UserNotFoundBackoff::default()),
@@ -176,6 +195,98 @@ async fn test_users_read_in_one_group_get_their_own_events_and_cursors() -> Resu
             event_cursors[2][1]
         ],
         "each cursor must be at its own user's last event"
+    );
+
+    Ok(())
+}
+
+/// What the tags and follows of [`counts_after_users_tag_and_follow`] left in the index.
+#[derive(Debug, PartialEq)]
+struct TagAndFollowCounts {
+    /// Taggers of the label on the post
+    taggers: usize,
+    /// Tags the post counts
+    post_tags: u32,
+    /// Followers the post's author counts
+    followers: u32,
+}
+
+/// Six users of one external homeserver each tag the same post with the same label and
+/// follow its author, then one key-based run reads them through the real client and handler,
+/// `handle_concurrency` users at once. Returns the counts the run left on the post and its
+/// author.
+async fn counts_after_users_tag_and_follow(
+    test: &mut WatcherTest,
+    handle_concurrency: usize,
+) -> Result<TagAndFollowCounts, DynError> {
+    const LABEL: &str = "concurrent";
+
+    let author_kp = Keypair::random();
+    let author_id = test.create_user(&author_kp, &profile("author")).await?;
+    let post = short_post("Watcher:ConcurrentUsers:Post");
+    let (post_id, _) = test.create_post(&author_kp, &post).await?;
+
+    let hs = PubkyId::from(test.testnet.create_random_homeserver().await?.public_key());
+    Homeserver::new(hs.clone()).put_to_graph().await?;
+    for _ in 0..6 {
+        let (user_kp, _) = user_on(test, &hs).await?;
+        let tag = PubkyAppTag {
+            uri: post_uri_builder(author_id.clone(), post_id.clone()),
+            label: LABEL.to_string(),
+            created_at: Utc::now().timestamp_millis(),
+        };
+        test.put(&user_kp, &tag.hs_path(), tag).await?;
+        test.create_follow(&user_kp, &author_id).await?;
+    }
+
+    Arc::new(KeyBasedEventProcessor {
+        homeserver_id: hs,
+        limit: 100,
+        users_per_request: DEFAULT_KEY_BASED_USERS_PER_REQUEST,
+        fetch_concurrency: 1,
+        handle_concurrency,
+        write_permits: WritePermits::new(handle_concurrency),
+        event_handler: test.event_processor_runner.event_handler.clone(),
+        client: test.event_processor_runner.client.clone(),
+        user_not_found_backoff: Arc::new(UserNotFoundBackoff::default()),
+        hs_blacklist: HsBlacklist::default(),
+        retry_scheduler: test.event_processor_runner.retry_scheduler.clone(),
+        shutdown_rx: test.event_processor_runner.shutdown_rx.clone(),
+        user_resume_points: Arc::new(UserResumePoints::default()),
+        budget: KEY_BASED_RUN_BUDGET,
+    })
+    .run()
+    .await
+    .map_err(|e| format!("{e:?}"))?;
+
+    let taggers = find_post_tag(&author_id, &post_id, LABEL)
+        .await?
+        .map_or(0, |tag| tag.taggers_count);
+    Ok(TagAndFollowCounts {
+        taggers,
+        post_tags: find_post_counts(&author_id, &post_id).await.tags,
+        followers: find_user_counts(&author_id).await.followers,
+    })
+}
+
+/// Users of one homeserver who tag the same post and follow the same user, handled four at
+/// once, leave the tag and follow counts that handling them one at a time leaves.
+#[tokio_shared_rt::test(shared)]
+async fn test_users_handled_at_once_leave_the_counts_of_users_handled_in_turn(
+) -> Result<(), DynError> {
+    let mut test = WatcherTest::setup(None).await?;
+
+    let in_turn = counts_after_users_tag_and_follow(&mut test, 1).await?;
+    let at_once = counts_after_users_tag_and_follow(&mut test, 4).await?;
+
+    assert_eq!(at_once, in_turn);
+    assert_eq!(
+        in_turn,
+        TagAndFollowCounts {
+            taggers: 6,
+            post_tags: 6,
+            followers: 6
+        }
     );
 
     Ok(())
