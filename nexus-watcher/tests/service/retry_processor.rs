@@ -34,6 +34,7 @@ use nexus_watcher::events::retry::{
 };
 use nexus_watcher::events::{handlers, DefaultEventHandler, EventHandler};
 use nexus_watcher::service::{HsEventProcessor, Run, RunOutcome};
+use pubky::PublicKey;
 use pubky_social_specs::legacy_v0::traits::{HashId as _, TimestampId};
 use pubky_social_specs::legacy_v0::{
     blob_uri_builder, file_uri_builder as v0_file_uri_builder, follow_uri_builder,
@@ -74,8 +75,8 @@ fn create_test_config(
 const TEST_HOMESERVER_ID: &str = HS_IDS[0];
 
 /// [`TEST_HOMESERVER_ID`] as the handler takes it.
-fn test_homeserver_id() -> PubkyId {
-    PubkyId::try_from(TEST_HOMESERVER_ID).expect("a valid key")
+fn test_hs_pubkey() -> PublicKey {
+    PublicKey::try_from_z32(TEST_HOMESERVER_ID).expect("a valid key")
 }
 
 /// Test helper to create a test RetryEvent with a valid URI
@@ -2125,12 +2126,8 @@ async fn seed_v0_user_with_content(
     let files = tempfile::TempDir::new()?;
     let handler = default_handler(client.clone(), &files, store.clone());
     for uri in &event_uris {
-        retrieve_and_handle_event_line(
-            &format!("PUT {uri}"),
-            &test_homeserver_id(),
-            handler.clone(),
-        )
-        .await?;
+        retrieve_and_handle_event_line(&format!("PUT {uri}"), &test_hs_pubkey(), handler.clone())
+            .await?;
     }
     Ok(SeededContent {
         user_id,
@@ -2442,7 +2439,7 @@ async fn test_a_failed_migration_step_comes_out_of_the_handler_as_flip_failed() 
     );
     retrieve_and_handle_event_line(
         &format!("PUT {post_uri}"),
-        &test_homeserver_id(),
+        &test_hs_pubkey(),
         handler.clone(),
     )
     .await?;
@@ -2451,7 +2448,7 @@ async fn test_a_failed_migration_step_comes_out_of_the_handler_as_flip_failed() 
 
     let err = retrieve_and_handle_event_line(
         &format!("PUT {flip_uri}"),
-        &test_homeserver_id(),
+        &test_hs_pubkey(),
         handler.clone(),
     )
     .await
@@ -2488,8 +2485,7 @@ async fn test_a_failed_migration_step_comes_out_of_the_handler_as_flip_failed() 
         find_post_details(&user_id, &post_id).await?.content,
         "Retry:FlipFailed:Post"
     );
-    retrieve_and_handle_event_line(&format!("PUT {flip_uri}"), &test_homeserver_id(), handler)
-        .await?;
+    retrieve_and_handle_event_line(&format!("PUT {flip_uri}"), &test_hs_pubkey(), handler).await?;
 
     assert_eq!(find_user_epoch(&user_id).await.as_deref(), Some("v1"));
     assert_eq!(find_user_uri(&user_id).await, Some(flip_uri));
@@ -3030,7 +3026,7 @@ async fn test_pubky_app_dels_of_a_v0_user_are_deferred_while_their_flip_is_queue
     let handler = default_handler(client.clone(), &files, store.clone());
     retrieve_and_handle_event_line(
         &format!("PUT {post_uri}"),
-        &test_homeserver_id(),
+        &test_hs_pubkey(),
         handler.clone(),
     )
     .await?;
@@ -3066,7 +3062,7 @@ async fn test_pubky_app_dels_of_a_v0_user_are_deferred_while_their_flip_is_queue
         // What the runner queued: a missing dependency naming the flip
         let err = retrieve_and_handle_event_line(
             &format!("DEL {uri}"),
-            &test_homeserver_id(),
+            &test_hs_pubkey(),
             handler.clone(),
         )
         .await
@@ -3142,7 +3138,7 @@ async fn test_a_social_v1_write_behind_a_failed_flip_is_held_and_indexed_once_th
     let handler = default_handler(client.clone(), &files, store.clone());
     retrieve_and_handle_event_line(
         &format!("PUT {post_uri}"),
-        &test_homeserver_id(),
+        &test_hs_pubkey(),
         handler.clone(),
     )
     .await?;
@@ -3249,7 +3245,7 @@ async fn test_deferred_dels_are_ignored_and_leave_the_queue_once_the_flip_lands(
     );
     retrieve_and_handle_event_line(
         &format!("PUT {post_uri}"),
-        &test_homeserver_id(),
+        &test_hs_pubkey(),
         handler.clone(),
     )
     .await?;
@@ -3330,7 +3326,7 @@ async fn held_del_queue(
     );
     retrieve_and_handle_event_line(
         &format!("PUT {post_uri}"),
-        &test_homeserver_id(),
+        &test_hs_pubkey(),
         handler.clone(),
     )
     .await?;

@@ -1075,8 +1075,9 @@ async fn test_run_polls_and_fetches_through_the_client() -> Result<()> {
         store.clone(),
     ));
 
+    let hs_pubkey = random_pk();
     let homeserver = Homeserver {
-        id: random_pubky_id(),
+        id: PubkyId::from(hs_pubkey.clone()),
         cursor: 0,
     };
     homeserver.put_to_index().await?;
@@ -1089,7 +1090,8 @@ async fn test_run_polls_and_fetches_through_the_client() -> Result<()> {
     let cursor = stored_cursor(&hs_id).await?;
     // Uncapped: the shared event log is append-only and unbounded.
     let (event_lines, _) = EventLine::get_from_index(None, usize::MAX).await?;
-    retrieve_and_handle_event_line(&format!("DEL {profile_uri}"), &hs_id, event_handler).await?;
+    retrieve_and_handle_event_line(&format!("DEL {profile_uri}"), &hs_pubkey, event_handler)
+        .await?;
 
     let stored_line = EventLine::new(&format!("PUT {profile_uri}"), &hs_id);
     assert!(
@@ -1147,10 +1149,7 @@ async fn test_handler_from_config_resolves_homeservers_through_its_client() -> R
     else {
         panic!("the file event should parse");
     };
-    let err = handler
-        .handle(&event, &random_pubky_id())
-        .await
-        .unwrap_err();
+    let err = handler.handle(&event, &random_pk()).await.unwrap_err();
 
     assert!(
         matches!(&err, EventProcessorError::HsBlacklisted { hs_id } if *hs_id == blacklisted_hs.to_string()),

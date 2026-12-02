@@ -28,7 +28,7 @@ pub struct MockEventProcessor {
 #[async_trait::async_trait]
 impl Run<Event, EventProcessorError> for MockEventProcessor {
     async fn handle(&self, event: &Event) -> Result<(), EventProcessorError> {
-        self.event_handler.handle(event, &self.homeserver_id).await
+        self.event_handler.handle(event, &self.hs_pubkey).await
     }
 
     fn slow_run_threshold(&self) -> Option<Duration> {

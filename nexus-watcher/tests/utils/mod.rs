@@ -1,6 +1,7 @@
 use nexus_watcher::errors::EventProcessorError;
 use nexus_watcher::events::Event;
 use nexus_watcher::events::{EventHandler, Moderation};
+use pubky::PublicKey;
 use pubky_social_specs::PubkyId;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -45,7 +46,7 @@ impl EventHandler for MockEventHandler {
     async fn handle(
         &self,
         event: &Event,
-        homeserver_id: &PubkyId,
+        hs_pubkey: &PublicKey,
     ) -> Result<(), EventProcessorError> {
         // Increment invocation counter on every call
         *self.handle_count.lock().unwrap() += 1;
@@ -53,7 +54,7 @@ impl EventHandler for MockEventHandler {
         self.handled_homeserver_ids
             .lock()
             .unwrap()
-            .push(homeserver_id.to_string());
+            .push(PubkyId::from(hs_pubkey.clone()).to_string());
 
         match &self.target_uri_substring {
             Some(s) if !event.uri.contains(s) => Ok(()),

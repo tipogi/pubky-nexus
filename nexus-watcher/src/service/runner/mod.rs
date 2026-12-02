@@ -24,7 +24,6 @@ mod tests {
     use nexus_common::types::DynError;
     use nexus_common::utils::test_utils::random_pk;
     use pubky::PublicKey;
-    use pubky_social_specs::PubkyId;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
@@ -38,7 +37,7 @@ mod tests {
         async fn handle(
             &self,
             _event: &Event,
-            _homeserver_id: &PubkyId,
+            _hs_pubkey: &PublicKey,
         ) -> Result<(), EventProcessorError> {
             Ok(())
         }
@@ -49,7 +48,6 @@ mod tests {
     struct SlowProcessor {
         handler: Arc<dyn EventHandler>,
         hs_pubkey: PublicKey,
-        homeserver_id: PubkyId,
         work: Duration,
         slow_run_threshold: Duration,
         running: AtomicUsize,
@@ -58,11 +56,9 @@ mod tests {
 
     impl SlowProcessor {
         fn new(work: Duration, slow_run_threshold: Duration) -> Self {
-            let hs_pubkey = random_pk();
             Self {
                 handler: Arc::new(NoopHandler),
-                homeserver_id: PubkyId::from(hs_pubkey.clone()),
-                hs_pubkey,
+                hs_pubkey: random_pk(),
                 work,
                 slow_run_threshold,
                 running: AtomicUsize::new(0),
@@ -79,7 +75,7 @@ mod tests {
     #[async_trait::async_trait]
     impl Run<Event, EventProcessorError> for SlowProcessor {
         async fn handle(&self, event: &Event) -> Result<(), EventProcessorError> {
-            self.handler.handle(event, &self.homeserver_id).await
+            self.handler.handle(event, &self.hs_pubkey).await
         }
 
         fn instance_name(&self) -> &'static str {
@@ -215,13 +211,12 @@ mod tests {
     struct BudgetProcessor {
         handler: Arc<dyn EventHandler>,
         hs_pubkey: PublicKey,
-        homeserver_id: PubkyId,
     }
 
     #[async_trait::async_trait]
     impl Run<Event, EventProcessorError> for BudgetProcessor {
         async fn handle(&self, event: &Event) -> Result<(), EventProcessorError> {
-            self.handler.handle(event, &self.homeserver_id).await
+            self.handler.handle(event, &self.hs_pubkey).await
         }
 
         fn instance_name(&self) -> &'static str {
@@ -240,11 +235,9 @@ mod tests {
     /// A run that stops at its budget is reported as such, apart from success and failure.
     #[tokio::test]
     async fn a_spent_budget_is_its_own_run_status() {
-        let hs_pubkey = random_pk();
         let processor = Arc::new(BudgetProcessor {
             handler: Arc::new(NoopHandler),
-            homeserver_id: PubkyId::from(hs_pubkey.clone()),
-            hs_pubkey,
+            hs_pubkey: random_pk(),
         });
 
         let result = processor.run().await;

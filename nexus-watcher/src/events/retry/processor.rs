@@ -6,6 +6,7 @@ use crate::events::{Event, ParseResult};
 use chrono::{DateTime, Utc};
 use nexus_common::config::EventRetryConfig;
 use nexus_common::WatcherConfig;
+use pubky::PublicKey;
 use pubky_social_specs::PubkyId;
 use tokio::sync::watch::Receiver;
 use tracing::{debug, error, info, warn};
@@ -110,7 +111,7 @@ impl RetryProcessor {
         // An entry that can't be retried is removed and the batch continues. The fetched
         // RetryEvent deserialized fine, so its nonce is trustworthy and the removal stays
         // conditional: a newer entry for the same URI must survive.
-        let (event, origin_homeserver_id) = match retry_target(&retry_event) {
+        let (event, origin_hs_pubkey) = match retry_target(&retry_event) {
             Ok(target) => target,
             Err(unretryable) => {
                 unretryable.log(index_key, &retry_event);
@@ -129,7 +130,7 @@ impl RetryProcessor {
         // with the entry.
         if !self
             .event_handler
-            .retries(&event, &origin_homeserver_id)
+            .retries(&event, &origin_hs_pubkey)
             .await?
         {
             return self
@@ -145,7 +146,7 @@ impl RetryProcessor {
         // Call event_handler directly to get the actual error (bypassing handle_event/handle_error)
         let event_handle_res = self
             .event_handler
-            .handle(&event, &origin_homeserver_id)
+            .handle(&event, &origin_hs_pubkey)
             .await
             .inspect_err(|e| {
                 // In case of error, log it before the error itself is classified and handled
@@ -382,7 +383,7 @@ fn event_line(retry_event: &RetryEvent) -> String {
 
 /// The event a queued entry asks to retry and the homeserver it was read from, whose key the
 /// event line is stored with, or why the entry can't be retried.
-fn retry_target(retry_event: &RetryEvent) -> Result<(Event, PubkyId), Unretryable> {
+fn retry_target(retry_event: &RetryEvent) -> Result<(Event, PublicKey), Unretryable> {
     let event = match Event::from_parts(retry_event.event_type, retry_event.event_uri.clone()) {
         Ok(ParseResult::Parsed(event)) => event,
         Ok(ParseResult::Skipped(reason)) => return Err(Unretryable::SkippedByDesign(reason)),
@@ -396,7 +397,7 @@ fn retry_target(retry_event: &RetryEvent) -> Result<(Event, PubkyId), Unretryabl
     let origin_hs_pubkey = PubkyId::try_from(&retry_event.origin_homeserver_id)
         .and_then(|hs_id| hs_id.to_public_key())
         .map_err(|_| Unretryable::OriginNotAKey)?;
-    Ok((event, PubkyId::from(origin_hs_pubkey)))
+    Ok((event, origin_hs_pubkey))
 }
 
 /// Calculate exponential backoff
@@ -489,7 +490,7 @@ mod tests {
         async fn handle(
             &self,
             _event: &Event,
-            _homeserver_id: &PubkyId,
+            _hs_pubkey: &PublicKey,
         ) -> Result<(), EventProcessorError> {
             self.store.put(&self.newer).await?;
             Ok(())
@@ -573,7 +574,7 @@ mod tests {
         let (event, origin) = retry_target(&entry(URI, HS)).expect("a sound entry is retried");
         assert_eq!(event.uri, URI);
         assert_eq!(event.event_type, EventType::Put);
-        assert_eq!(origin.as_ref(), HS);
+        assert_eq!(origin.z32(), HS);
 
         let mute = format!("pubky://{USER}/pub/pubky.app/mutes/{USER}");
         let cases = [
@@ -628,7 +629,7 @@ mod tests {
         async fn handle(
             &self,
             _event: &Event,
-            _homeserver_id: &PubkyId,
+            _hs_pubkey: &PublicKey,
         ) -> Result<(), EventProcessorError> {
             Err(self.error.clone())
         }

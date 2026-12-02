@@ -70,6 +70,8 @@ pub struct WatcherTest {
     pub testnet: Testnet,
     /// The homeserver ID
     pub homeserver_id: PubkyId,
+    /// The homeserver's key, which the handler reads from
+    pub hs_pubkey: PublicKey,
     /// The homeserver's admin server, which serves the WebDAV used by [`Self::put_as_admin`]
     pub admin_socket: SocketAddr,
     /// The Pubky client the watcher under test uses, over the testnet's SDK client. The
@@ -184,11 +186,12 @@ impl WatcherTest {
 
         // Initialize the test-scoped EventProcessorRunner; mirrors the standard processor behavior
         let event_processor_runner =
-            Self::create_test_event_processor_runner(hs_pubkey, files_path, client.clone());
+            Self::create_test_event_processor_runner(hs_pubkey.clone(), files_path, client.clone());
 
         Ok(Self {
             testnet,
             homeserver_id,
+            hs_pubkey,
             admin_socket,
             client,
             event_processor_runner,
@@ -503,17 +506,17 @@ impl WatcherTest {
 /// # Arguments
 /// * `event_line` - A string slice that represents the URI of the event to be retrieved
 ///   from the homeserver. It contains the event type and the homeserver uri
-/// * `homeserver_id` - The homeserver the event is handled as read from
+/// * `hs_pubkey` - The homeserver the event is handled as read from
 ///
 /// # Errors
 /// Throws an error if event parsing fails
 pub async fn retrieve_and_handle_event_line(
     event_line: &str,
-    homeserver_id: &PubkyId,
+    hs_pubkey: &PublicKey,
     event_handler: Arc<dyn EventHandler>,
 ) -> Result<(), EventProcessorError> {
     match Event::from_event_line(event_line)? {
-        EventLineOutcome::Parsed(event) => event_handler.handle(&event, homeserver_id).await,
+        EventLineOutcome::Parsed(event) => event_handler.handle(&event, hs_pubkey).await,
         EventLineOutcome::Skipped | EventLineOutcome::Unrecognized { .. } => Ok(()),
     }
 }

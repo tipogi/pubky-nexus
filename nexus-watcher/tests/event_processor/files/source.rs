@@ -10,12 +10,12 @@ use chrono::Utc;
 use nexus_common::models::file::FileDetails;
 use nexus_common::models::traits::Collection;
 use nexus_common::models::user::UserIngestor;
-use nexus_common::utils::test_utils::random_pubky_id;
+use nexus_common::utils::test_utils::{random_pk, random_pubky_id};
 use nexus_watcher::events::retry::event::RetryEvent;
 use nexus_watcher::events::retry::{IndexKey, RetryScheduler};
 use nexus_watcher::events::{DefaultEventHandler, EventHandler};
 use nexus_watcher::EventProcessorError;
-use pubky::Keypair;
+use pubky::{Keypair, PublicKey};
 use pubky_social_specs::legacy_v0::traits::{HasIdPath, HashId, TimestampId};
 use pubky_social_specs::legacy_v0::{
     blob_uri_builder, file_uri_builder, post_uri_builder, PubkyAppBlob, PubkyAppFile, PubkyAppUser,
@@ -83,18 +83,18 @@ async fn handle_over_mock(
     files_path: &Path,
 ) -> Result<(EventProcessorError, Vec<String>)> {
     let (err, client, _) =
-        handle_delivered_over_mock(owner_id, file, files_path, &random_pubky_id()).await?;
+        handle_delivered_over_mock(owner_id, file, files_path, &random_pk()).await?;
     Ok((err, client.blob_fetches().await))
 }
 
-/// Handles the PUT of `file` for `owner_id`, delivered by `homeserver`, through the real
+/// Handles the PUT of `file` for `owner_id`, delivered by `hs_pubkey`, through the real
 /// handler over a mock homeserver that serves only the metadata, and returns the error, the
 /// mock, which recorded what it was asked for, and the URI of the file's metadata.
 async fn handle_delivered_over_mock(
     owner_id: &str,
     file: &PubkyAppFile,
     files_path: &Path,
-    homeserver: &PubkyId,
+    hs_pubkey: &PublicKey,
 ) -> Result<(EventProcessorError, Arc<MockHomeserverClient>, String)> {
     let file_uri = file_uri_builder(owner_id.to_string(), file.create_id());
     let client = Arc::new(
@@ -109,7 +109,7 @@ async fn handle_delivered_over_mock(
         files_path.to_path_buf(),
         new_in_memory_store(),
     ));
-    let err = retrieve_and_handle_event_line(&format!("PUT {file_uri}"), homeserver, handler)
+    let err = retrieve_and_handle_event_line(&format!("PUT {file_uri}"), hs_pubkey, handler)
         .await
         .expect_err("a file with an unreadable source must be rejected");
     Ok((err, client, file_uri))
@@ -123,12 +123,13 @@ async fn test_a_users_own_blob_is_asked_of_the_homeserver_that_delivered_the_fil
     setup().await?;
     let files = tempfile::TempDir::new()?;
     let owner_id = random_pubky_id().to_string();
-    let homeserver = random_pubky_id();
+    let hs_pubkey = random_pk();
+    let homeserver = PubkyId::from(hs_pubkey.clone());
     let blob_uri = blob_uri_builder(owner_id.clone(), "0032SSN7Q4EVG".to_string());
     let file = file_with_src(blob_uri.clone());
 
     let (_, client, file_uri) =
-        handle_delivered_over_mock(&owner_id, &file, files.path(), &homeserver).await?;
+        handle_delivered_over_mock(&owner_id, &file, files.path(), &hs_pubkey).await?;
 
     let delivering = Some(homeserver.to_string());
     assert_eq!(
@@ -145,12 +146,13 @@ async fn test_another_users_blob_is_left_to_its_owners_record() -> Result<()> {
     setup().await?;
     let files = tempfile::TempDir::new()?;
     let owner_id = random_pubky_id().to_string();
-    let homeserver = random_pubky_id();
+    let hs_pubkey = random_pk();
+    let homeserver = PubkyId::from(hs_pubkey.clone());
     let blob_uri = blob_uri_builder(random_pubky_id().to_string(), "0032SSN7Q4EVG".to_string());
     let file = file_with_src(blob_uri.clone());
 
     let (_, client, file_uri) =
-        handle_delivered_over_mock(&owner_id, &file, files.path(), &homeserver).await?;
+        handle_delivered_over_mock(&owner_id, &file, files.path(), &hs_pubkey).await?;
 
     assert_eq!(
         client.fetched_from().await,
@@ -236,7 +238,7 @@ async fn test_file_whose_blob_does_not_match_its_id_is_dropped() -> Result<()> {
     let file_uri = file_uri_builder(user_id.clone(), file_id.clone());
     let err = retrieve_and_handle_event_line(
         &format!("PUT {file_uri}"),
-        &test.homeserver_id,
+        &test.hs_pubkey,
         test.event_processor_runner.event_handler.clone(),
     )
     .await

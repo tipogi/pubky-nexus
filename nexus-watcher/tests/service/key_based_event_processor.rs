@@ -472,7 +472,7 @@ impl EventHandler for CountingHandler {
     async fn handle(
         &self,
         _event: &Event,
-        _homeserver_id: &PubkyId,
+        _hs_pubkey: &PublicKey,
     ) -> Result<(), EventProcessorError> {
         self.handled.fetch_add(1, Ordering::SeqCst);
         Ok(())
@@ -1559,7 +1559,7 @@ impl EventHandler for ShutdownOnFirstHandle {
     async fn handle(
         &self,
         _event: &Event,
-        _homeserver_id: &PubkyId,
+        _hs_pubkey: &PublicKey,
     ) -> Result<(), EventProcessorError> {
         if self.handle_count.fetch_add(1, Ordering::SeqCst) == 0 {
             let _ = self.shutdown_tx.send(true);

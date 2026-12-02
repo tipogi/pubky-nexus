@@ -42,7 +42,7 @@ async fn test_content_comes_from_the_homeserver_asked_not_the_one_the_record_nam
     unrank_user(&user_id).await?;
     retrieve_and_handle_event_line(
         &format!("DEL pubky://{user_id}{PROFILE_PATH}"),
-        &test.homeserver_id,
+        &test.hs_pubkey,
         test.event_processor_runner.event_handler.clone(),
     )
     .await?;
