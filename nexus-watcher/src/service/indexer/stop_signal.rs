@@ -13,12 +13,12 @@ use super::RunOutcome;
 use crate::errors::EventProcessorError;
 
 /// Why and whether a key-based run stops before it has read all its users: shutdown, its
-/// budget, or the first error that ends it.
+/// budget, the first error that ends it, or a panic in one user's turn.
 ///
 /// Once set, the run starts no other fetch and no other user, and the users it started
 /// finish the event they are on.
 pub(super) struct StopSignal {
-    /// Set by the budget or an error. Shutdown is read from [`Self::shutdown_rx`].
+    /// Set by the budget, an error or a panic. Shutdown is read from [`Self::shutdown_rx`].
     stopped: AtomicBool,
     /// Wakes [`Self::stopped`] when the flag is set
     waker: AtomicWaker,
@@ -50,6 +50,8 @@ impl StopSignal {
 
     /// Stops the run if its budget is spent. Called after a piece of work, never before, so
     /// a run makes progress even when finding its users or a fetch alone spent the budget.
+    /// The one fetch it is called within is the halving of a group that answered `404`,
+    /// which may take many requests.
     pub(super) fn check_budget(&self) {
         if Instant::now() >= self.deadline {
             self.budget_spent.store(true, Ordering::SeqCst);
@@ -62,6 +64,12 @@ impl StopSignal {
     pub(super) fn fail(&self, error: EventProcessorError) {
         // A later error of the same run is logged where it happened
         let _ = self.error.set(error);
+        self.set();
+    }
+
+    /// Stops the run because one of its users panicked. No error is kept: once the users
+    /// it started are done, the run unwinds with that panic.
+    pub(super) fn stop_for_panic(&self) {
         self.set();
     }
 

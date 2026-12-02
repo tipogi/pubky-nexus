@@ -59,10 +59,17 @@ fn has_failure_code(error: &neo4rs::Error, code: &str) -> bool {
         // `Graph::run` reports the server FAILURE as a typed error.
         neo4rs::Error::Neo4j(e) => e.code() == code,
         // `Graph::execute` sends only RUN; the write fails on PULL, and neo4rs 0.8 reports
-        // that FAILURE as `UnexpectedMessage` holding its Debug output, code included.
-        neo4rs::Error::UnexpectedMessage(msg) => msg.contains(code),
+        // that FAILURE as `UnexpectedMessage` holding its Debug output. The `code` key is
+        // matched with its value: the code alone may also stand in the failure's message.
+        neo4rs::Error::UnexpectedMessage(msg) => msg.contains(&failure_code_entry(code)),
         _ => false,
     }
+}
+
+/// The `code` entry of a FAILURE's metadata, as neo4rs 0.8 prints it with `Debug`. A string
+/// value is printed escaped, so this text cannot stand inside another entry's value.
+fn failure_code_entry(code: &str) -> String {
+    format!(r#"BoltString {{ value: "code" }}: String(BoltString {{ value: "{code}" }})"#)
 }
 
 impl From<neo4rs::DeError> for GraphError {
@@ -86,6 +93,20 @@ mod tests {
             !pull_failure("Neo.TransientError.Transaction.DeadlockDetected").should_not_retry_now()
         );
         assert!(pull_failure("Neo.ClientError.Statement.SyntaxError").should_not_retry_now());
+    }
+
+    /// A failure of another code that names the deadlock code in its message keeps its own
+    /// class.
+    #[test]
+    fn a_code_in_the_message_of_another_failure_does_not_change_its_class() {
+        let message = format!("Invalid input '{DEADLOCK_CODE}': expected a clause");
+        let syntax_error = GraphError::QueryFailed(neo4rs::Error::UnexpectedMessage(format!(
+            "unexpected response for PULL: Ok(Failure(Failure {{ metadata: BoltMap {{ value: {{{}, \
+             BoltString {{ value: \"message\" }}: String(BoltString {{ value: {message:?} }})}} }} }}))",
+            failure_code_entry("Neo.ClientError.Statement.SyntaxError"),
+        )));
+
+        assert!(syntax_error.should_not_retry_now(), "{syntax_error}");
     }
 
     #[test]

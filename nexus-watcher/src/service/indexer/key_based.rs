@@ -1,10 +1,15 @@
 use std::{
-    collections::{HashMap, HashSet},
+    any::Any,
+    collections::HashMap,
+    future::Future,
+    panic::{resume_unwind, AssertUnwindSafe},
+    pin::Pin,
     sync::{Arc, LazyLock},
+    task::{Context, Poll},
     time::Duration,
 };
 
-use futures::{future, stream, StreamExt};
+use futures::{future, stream, FutureExt, StreamExt};
 
 use crate::errors::EventProcessorError;
 use crate::events::Event;
@@ -16,7 +21,8 @@ use opentelemetry::{global, KeyValue};
 use pubky::{EventCursor, PublicKey};
 use pubky_social_specs::PubkyId;
 use tokio::sync::watch::Receiver;
-use tracing::{debug, error, info, warn};
+use tokio::task::JoinHandle;
+use tracing::{debug, error, info, warn, Instrument};
 
 use super::homeserver::HsMapping;
 use super::stop_signal::StopSignal;
@@ -79,15 +85,46 @@ impl UserOutcome {
     }
 }
 
-/// Event processor for third-party (external) HSs, where the user-specific `/events-stream`
-/// endpoint is used
+/// How a user's turn ended, or the panic that ended it.
+type UserTurn = Result<(PublicKey, UserOutcome), Box<dyn Any + Send>>;
+
+/// The fetch of a group, running on a task of its own, so the homeserver's answer is read
+/// when it comes, also while the run is handling other users and does not poll this. A
+/// request left unpolled that long fails by its own timeout, though its answer came.
+///
+/// Dropping it aborts the task. A fetch holds only its HTTP request, and makes no Neo4j or
+/// Redis call that an abort could cut short.
+struct FetchTask(JoinHandle<Vec<(PlannedUser, Fetched)>>);
+
+impl Future for FetchTask {
+    type Output = Vec<(PlannedUser, Fetched)>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut self.0).poll(cx).map(|joined| match joined {
+            Ok(fetched) => fetched,
+            // A panic in the fetch is the run's, as when the fetch ran on the run's task
+            Err(error) if error.is_panic() => resume_unwind(error.into_panic()),
+            // Only a runtime that is shutting down cancels the task: its users are left
+            // without an outcome
+            Err(_) => Vec::new(),
+        })
+    }
+}
+
+impl Drop for FetchTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Event processor for a homeserver read per key, through the user-specific `/events-stream`
+/// endpoint: a third-party (external) HS, or the primary when it is read per key
 pub struct KeyBasedEventProcessor {
     /// The HS endpoint this processor fetches events from
     pub homeserver_id: PubkyId,
 
-    /// Events asked for per user. A request asks for this many for each of the
-    /// [`Self::users_per_request`] users it may read, as one limit over the whole response,
-    /// so one busy user cannot take the response from the others.
+    /// Events asked for per user. A request asks for this many for each user it reads, as
+    /// one limit over the whole response.
     pub limit: u16,
 
     /// Users read per `/events-stream` request, see
@@ -120,7 +157,8 @@ pub struct KeyBasedEventProcessor {
     pub shutdown_rx: Receiver<bool>,
 
     /// The users this homeserver's runs left unfinished, so a run that stops leaves the next
-    /// run the users it did not finish
+    /// run the users it did not finish: first the ones it never started, then the ones it
+    /// cut short
     pub user_resume_points: Arc<UserResumePoints>,
 
     /// How long a run may spend on this homeserver, so it cannot hold up the other
@@ -179,14 +217,23 @@ impl TEventProcessor for KeyBasedEventProcessor {
         let groups = plan_groups(&users, self.users_per_request);
         let outcomes = self.fetch_and_handle(groups, &stop).await;
 
-        let finished: HashSet<&PublicKey> = outcomes
+        // The users the run never started come before the ones it cut short. Were the
+        // ones cut short first again, a few users whose events are slow to handle would
+        // take every handle slot of every run, and the users behind them would never start.
+        let outcome_of: HashMap<&PublicKey, UserOutcome> = outcomes
             .iter()
-            .filter(|(_, outcome)| outcome.is_finished())
-            .map(|(user_pk, _)| user_pk)
+            .map(|(user_pk, outcome)| (user_pk, *outcome))
             .collect();
-        let unfinished: Vec<String> = users
+        let never_started = users
             .iter()
-            .filter(|user| !finished.contains(&user.pk))
+            .filter(|user| !outcome_of.contains_key(&user.pk));
+        let cut_short = users.iter().filter(|user| {
+            outcome_of
+                .get(&user.pk)
+                .is_some_and(|outcome| !outcome.is_finished())
+        });
+        let unfinished: Vec<String> = never_started
+            .chain(cut_short)
             .map(|user| user.pk.z32())
             .collect();
 
@@ -237,16 +284,21 @@ impl KeyBasedEventProcessor {
         Ok(planned)
     }
 
-    /// The fetch and handle stages, on the run's own task: up to [`Self::fetch_concurrency`]
-    /// requests in flight, each for one of `groups`, and up to [`Self::handle_concurrency`]
-    /// users handled at once, each by one future that takes the user's events in order.
-    /// Returns how each user it started ended.
+    /// The fetch and handle stages: up to [`Self::fetch_concurrency`] requests in flight,
+    /// each for one of `groups` and each on a [`FetchTask`], and up to
+    /// [`Self::handle_concurrency`] users handled at once on the run's own task, each by
+    /// one future that takes the user's events in order. Returns how each user it started
+    /// ended.
     ///
-    /// Once `stop` is set, no other group is fetched and no other user is started. The
-    /// requests in flight are dropped: a fetch holds only its HTTP request, and makes no
-    /// Neo4j or Redis call that a drop could cut short. The users in flight are not: the
-    /// stream ends only when each of them has returned, after the event they were on and
-    /// their cursor write.
+    /// Once `stop` is set, no other group is fetched and no other user is started. What the
+    /// requests in flight answer is not used, and they are aborted when the stages end: a
+    /// fetch holds only its HTTP request, and makes no Neo4j or Redis call that an abort
+    /// could cut short. The users in flight are never dropped: the stream ends only when
+    /// each of them has returned, after the event they were on and their cursor write.
+    ///
+    /// A panic in one user's turn stops the run the same way. It is caught, so the unwind
+    /// does not drop the other users in the middle of a database call, and resumed once
+    /// they have returned: the run then ends as a panic.
     async fn fetch_and_handle(
         self: &Arc<Self>,
         groups: Vec<Vec<PlannedUser>>,
@@ -256,14 +308,23 @@ impl KeyBasedEventProcessor {
             let (this, stop) = (self.clone(), stop.clone());
             move |group| {
                 let (this, stop) = (this.clone(), stop.clone());
-                async move { this.fetch_group_or_stop(group, &stop).await }
+                let fetch = async move { this.fetch_group_or_stop(group, &stop).await };
+                FetchTask(tokio::spawn(fetch.in_current_span()))
             }
         };
         let handle = {
             let (this, stop) = (self.clone(), stop.clone());
             move |(user, fetched)| {
                 let (this, stop) = (this.clone(), stop.clone());
-                async move { this.handle_fetched_user(user, fetched, &stop).await }
+                async move {
+                    let turn = AssertUnwindSafe(this.finish_user_turn(user, fetched, &stop))
+                        .catch_unwind()
+                        .await;
+                    if turn.is_err() {
+                        stop.stop_for_panic();
+                    }
+                    turn
+                }
             }
         };
         let stopped = {
@@ -271,7 +332,7 @@ impl KeyBasedEventProcessor {
             async move { stop.stopped().await }
         };
 
-        stream::iter(groups)
+        let turns: Vec<UserTurn> = stream::iter(groups)
             .take_while(not_stopped(stop))
             .map(fetch)
             .buffer_unordered(self.fetch_concurrency.max(1))
@@ -283,7 +344,12 @@ impl KeyBasedEventProcessor {
             .map(handle)
             .buffer_unordered(self.handle_concurrency.max(1))
             .collect()
-            .await
+            .await;
+
+        turns
+            .into_iter()
+            .map(|turn| turn.unwrap_or_else(|panic| resume_unwind(panic)))
+            .collect()
     }
 
     /// Fetches a group as [`Self::fetch_group`] does. An error that stops the run sets
@@ -293,8 +359,10 @@ impl KeyBasedEventProcessor {
         group: Vec<PlannedUser>,
         stop: &StopSignal,
     ) -> Vec<(PlannedUser, Fetched)> {
-        match self.fetch_group(group).await {
+        match self.fetch_group(group, stop).await {
             Ok(fetched) => fetched,
+            // The run stopped while the request was in flight, so its answer is not used
+            Err(_) if stop.is_set() => Vec::new(),
             Err(err) => {
                 error!(
                     action = "abort_hs", ?err,
@@ -336,12 +404,11 @@ impl KeyBasedEventProcessor {
         Ok(users)
     }
 
-    /// The `limit` of a group's request: [`Self::limit`] events for each user a request may
-    /// read, at most what a homeserver can be asked for.
-    fn group_limit(&self) -> u16 {
-        let asked = u32::from(self.limit) * u32::from(self.users_per_request.max(1));
-        u16::try_from(asked.min(u32::from(MAX_EVENTS_STREAM_LIMIT)))
-            .unwrap_or(MAX_EVENTS_STREAM_LIMIT)
+    /// The `limit` of a request for `users` users: [`Self::limit`] events for each of them,
+    /// at most what a homeserver can be asked for.
+    fn group_limit(&self, users: usize) -> u16 {
+        let events = usize::from(self.limit).saturating_mul(users);
+        u16::try_from(events).unwrap_or(MAX_EVENTS_STREAM_LIMIT)
     }
 
     /// The fetch stage: fetches the new events of a group's users and gives each user what
@@ -354,43 +421,51 @@ impl KeyBasedEventProcessor {
     /// ends as [`Fetched::NotFound`] and the others are still read. Any other failure is the
     /// whole group's: one that stops the run is returned, and after any other the group's
     /// users are left for the next run.
+    ///
+    /// For a group of n users the halving makes up to 2n - 1 requests, so the run's budget
+    /// is read after each of them while parts are left to ask. Once `stop` is set, those
+    /// parts are not asked, and their users are left without an outcome.
     #[tracing::instrument(name = "dx.user_events.fetch", skip_all, fields(users = group.len()))]
     async fn fetch_group(
         &self,
         group: Vec<PlannedUser>,
+        stop: &StopSignal,
     ) -> Result<Vec<(PlannedUser, Fetched)>, EventProcessorError> {
         let mut fetched = Vec::with_capacity(group.len());
         // The parts still to ask, the next one last
         let mut parts = vec![group];
 
         while let Some(mut part) = parts.pop() {
-            let err = match self.fetch_events_by_user(&part).await {
+            match self.fetch_events_by_user(&part).await {
                 Ok(batches) => {
                     let batches = batches.into_iter().map(Fetched::Events);
                     fetched.extend(part.into_iter().zip(batches));
-                    continue;
                 }
-                Err(err) => err,
-            };
-
-            if err.should_not_retry_now() {
-                return Err(err);
+                Err(err) if err.should_not_retry_now() => return Err(err),
+                Err(err) if !err.is_not_found() => {
+                    error!(
+                        users = part.len(),
+                        action = "skip_users",
+                        ?err,
+                        "Got error while fetching users' events; continuing with the next users",
+                    );
+                    fetched.extend(part.into_iter().map(|user| (user, Fetched::GroupFailed)));
+                }
+                Err(_) if part.len() > 1 => {
+                    let second_half = part.split_off(part.len() / 2);
+                    parts.push(second_half);
+                    parts.push(part);
+                }
+                Err(err) => fetched.extend(part.pop().map(|user| (user, Fetched::NotFound(err)))),
             }
 
-            if !err.is_not_found() {
-                error!(
-                    users = part.len(),
-                    action = "skip_users",
-                    ?err,
-                    "Got error while fetching users' events; continuing with the next users",
-                );
-                fetched.extend(part.into_iter().map(|user| (user, Fetched::GroupFailed)));
-            } else if part.len() > 1 {
-                let second_half = part.split_off(part.len() / 2);
-                parts.push(second_half);
-                parts.push(part);
-            } else if let Some(user) = part.pop() {
-                fetched.push((user, Fetched::NotFound(err)));
+            // Never read after a group's only request: what that one fetched is handled
+            // even when the fetch alone spent the budget
+            if !parts.is_empty() {
+                stop.check_budget();
+                if stop.is_set() {
+                    break;
+                }
             }
         }
 
@@ -409,7 +484,7 @@ impl KeyBasedEventProcessor {
             .collect();
         let stream_events = self
             .client
-            .user_group_events(&self.homeserver_id, &users, self.group_limit())
+            .user_group_events(&self.homeserver_id, &users, self.group_limit(users.len()))
             .await?;
 
         split_by_owner(self.homeserver_id.as_ref(), group, stream_events)
@@ -421,14 +496,17 @@ impl KeyBasedEventProcessor {
     /// other error is the user's alone and is logged.
     ///
     /// Never dropped before it returns: a stop is read from `stop` between two events.
-    async fn handle_fetched_user(
+    async fn finish_user_turn(
         &self,
         user: PlannedUser,
         fetched: Fetched,
         stop: &StopSignal,
     ) -> (PublicKey, UserOutcome) {
         let outcome = match fetched {
-            Fetched::Events(stream_events) => self.handle_user(&user, stream_events, stop).await,
+            Fetched::Events(stream_events) => {
+                self.index_under_write_permit(&user, stream_events, stop)
+                    .await
+            }
             Fetched::NotFound(err) => {
                 warn!(
                     user_id = %user.pk.z32(), action = "skip_user", ?err,
@@ -455,11 +533,11 @@ impl KeyBasedEventProcessor {
         (user.pk, outcome)
     }
 
-    /// Handles the events fetched for a single user, under one write permit for the whole
+    /// Indexes the events fetched for a single user, under one write permit for the whole
     /// batch. A user with no new events, as most are, ends here without a permit and
     /// without touching a database.
     #[tracing::instrument(name = "dx.user_events.process", skip_all, fields(user_id = %user.pk.z32()))]
-    async fn handle_user(
+    async fn index_under_write_permit(
         &self,
         user: &PlannedUser,
         stream_events: Vec<HsStreamEvent>,
@@ -472,7 +550,10 @@ impl KeyBasedEventProcessor {
         let user_id = user.pk.z32();
         let _permit = self.write_permits.acquire().await;
 
-        match self.handle_batch(user, &user_id, stream_events, stop).await {
+        match self
+            .index_batch_and_store_cursor(user, &user_id, stream_events, stop)
+            .await
+        {
             Ok(outcome) => outcome,
             Err(err) if err.should_not_retry_now() => {
                 error!(
@@ -494,7 +575,7 @@ impl KeyBasedEventProcessor {
 
     /// Runs the events fetched for a single user through their checks and handlers, then
     /// stores the cursor reached.
-    async fn handle_batch(
+    async fn index_batch_and_store_cursor(
         &self,
         user: &PlannedUser,
         user_id: &str,
@@ -663,7 +744,7 @@ fn not_stopped<T>(stop: &Arc<StopSignal>) -> impl FnMut(&T) -> future::Ready<boo
 /// [`KeyBasedEventProcessor::validate_user_id`] checks each event's owner as the batch is
 /// handled, so the events before a foreign one are handled and their cursor kept. In a larger
 /// group an event whose owner is not in it belongs to no batch, so the whole response is
-/// refused with [`EventProcessorError::UserIdMismatch`].
+/// refused with [`EventProcessorError::EventOwnerNotInGroup`].
 fn split_by_owner(
     hs_id: &str,
     group: &[PlannedUser],
@@ -681,9 +762,9 @@ fn split_by_owner(
     let mut batches = vec![Vec::new(); group.len()];
     for stream_event in stream_events {
         let Some(&index) = batch_of.get(stream_event.owner()) else {
-            return Err(EventProcessorError::UserIdMismatch {
+            return Err(EventProcessorError::EventOwnerNotInGroup {
                 hs_id: hs_id.into(),
-                expected_user_id: format!("any of the {} users asked for", group.len()),
+                users_asked: group.len(),
                 event_user_id: stream_event.owner().z32(),
             });
         };

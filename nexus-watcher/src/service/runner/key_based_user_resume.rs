@@ -17,8 +17,8 @@ pub struct UserResumePoints {
 
 impl UserResumePoints {
     /// Orders `users` for a run: first the users the homeserver's last run left unfinished,
-    /// in the order that run would have taken them, then the others by key. A user left
-    /// unfinished who is no longer among `users` is passed over.
+    /// in the order it recorded them, then the others by key. A user left unfinished who is
+    /// no longer among `users` is passed over.
     pub async fn order(&self, hs_id: &str, users: &mut [(PublicKey, EventCursor)]) {
         let inner = self.inner.lock().await;
         let turn_of: HashMap<&str, usize> = inner
@@ -36,9 +36,10 @@ impl UserResumePoints {
         });
     }
 
-    /// Records the users the homeserver's run did not finish, in the turn order
-    /// [`Self::order`] gave them, so the user who has waited longest stays first. None means
-    /// the run finished every user, and the next one starts from the first.
+    /// Records the users the homeserver's run did not finish, in the order its next run
+    /// takes them: the run puts the users it never started before the ones it cut short, so
+    /// no user it cut short keeps the others waiting. None means the run finished every
+    /// user, and the next one starts from the first.
     pub async fn record_unfinished(&self, hs_id: &str, unfinished: Vec<String>) {
         let mut inner = self.inner.lock().await;
         if unfinished.is_empty() {

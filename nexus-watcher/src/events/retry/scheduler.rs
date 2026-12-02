@@ -78,6 +78,7 @@ impl RetryScheduler {
             | EventProcessorError::FetchSizeExceeded(_, _)
             | EventProcessorError::DataAnomaly(..)
             | EventProcessorError::UserIdMismatch { .. }
+            | EventProcessorError::EventOwnerNotInGroup { .. }
             | EventProcessorError::EventCursorOutOfOrder { .. } => false,
 
             // Whatever the source: a data anomaly inside a flip step reaches the queue, where

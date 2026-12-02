@@ -37,6 +37,17 @@ pub enum EventProcessorError {
         event_user_id: String,
     },
 
+    /// A homeserver answered a request for a group of users with an event of a user who is
+    /// not in the group. The event can be given to none of them, so the whole response is
+    /// refused. Classed as [`Self::UserIdMismatch`] is: never enqueued and never a run stop.
+    /// No cursor moved, so the next run asks for the group's users again.
+    #[error("HS returned an event of a user outside the group asked for: hs_id={hs_id}, users_asked={users_asked}, received={event_user_id}")]
+    EventOwnerNotInGroup {
+        hs_id: String,
+        users_asked: usize,
+        event_user_id: String,
+    },
+
     /// An external HS returned a per-user event cursor at or below the cursor
     /// floor: the user's stored cursor, or an earlier event in the same batch.
     #[error("HS returned an out-of-order event cursor: hs_id={hs_id}, user_id={user_id}, cursor={cursor}, cursor_floor={cursor_floor}")]

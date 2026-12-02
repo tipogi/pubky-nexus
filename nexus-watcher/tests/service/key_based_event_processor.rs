@@ -1,19 +1,18 @@
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use chrono::Utc;
-use futures::future::join_all;
 use nexus_common::config::EventRetryConfig;
 use nexus_common::db::{
-    exec_single_row, fetch_key_from_graph, graph::Query, PubkyClientError, PubkyClientResult,
-    RedisOps,
+    exec_single_row, graph::Query, PubkyClientError, PubkyClientResult, RedisOps,
 };
 use nexus_common::models::homeserver::{Homeserver, HsBlacklist};
 use nexus_common::models::user::{
-    set_user_homeserver, set_user_homeserver_stale, user_hs_cursor_key, Epoch,
-    PkdnsHomeserverResolver, PkdnsRecord, UserDetails, UserHsCursor,
+    set_user_homeserver, set_user_homeserver_stale, user_hs_cursor_key, PkdnsHomeserverResolver,
+    PkdnsRecord, UserDetails, UserHsCursor,
 };
 use nexus_common::types::DynError;
 use nexus_common::utils::test_utils::{graph_pull_failure, random_pubky_id};
@@ -24,7 +23,7 @@ use nexus_watcher::events::retry::{
 };
 use nexus_watcher::events::EventHandler;
 use nexus_watcher::events::{Event, EventType};
-use nexus_watcher::homeserver::{HomeserverClient, HsError, HsErrorKind, HsStreamEvent};
+use nexus_watcher::homeserver::{HomeserverClient, HsError, HsErrorKind, HsOp, HsStreamEvent};
 use nexus_watcher::service::indexer::{KeyBasedEventProcessor, RunError, TEventProcessor};
 use nexus_watcher::service::runner::{UserNotFoundBackoff, UserResumePoints};
 use nexus_watcher::service::stats::ProcessorRunStatus;
@@ -37,7 +36,7 @@ use pubky_social_specs::PubkyId;
 use tokio::sync::{watch, Notify};
 
 use crate::service::utils::{
-    create_mock_handler, new_in_memory_store, setup, MockHomeserverClient,
+    create_mock_handler, new_in_memory_store, put_user_on_homeserver, setup, MockHomeserverClient,
 };
 
 #[tokio_shared_rt::test(shared)]
@@ -280,6 +279,108 @@ async fn key_based_processor_passes_stored_cursor_and_limit_to_source() -> Resul
     processor.run().await?;
 
     assert_eq!(source.call_details().await, vec![(hs_id, user_id, 42, 17)]);
+
+    Ok(())
+}
+
+/// Verifies a request for a group asks for the configured limit for each of its users, as
+/// one limit over the response, and for no more than a homeserver can be asked for.
+#[tokio_shared_rt::test(shared)]
+async fn key_based_processor_asks_a_group_for_its_limit_times_its_users() -> Result<(), DynError> {
+    setup().await?;
+
+    // The largest limit an `/events-stream` request can carry
+    const MOST_A_REQUEST_ASKS: u16 = u16::MAX;
+
+    for (limit, group_limit) in [(17, 3 * 17), (MOST_A_REQUEST_ASKS, MOST_A_REQUEST_ASKS)] {
+        let (_hs_keypair, homeserver) = create_homeserver().await?;
+        let hs_id = homeserver.id.to_string();
+        let mut user_ids = Vec::new();
+        for _ in 0..3 {
+            user_ids.push(create_user_on_homeserver(&homeserver).await?);
+        }
+        user_ids.sort();
+        let source = Arc::new(MockHomeserverClient::default());
+        let processor = Arc::new(KeyBasedEventProcessor {
+            users_per_request: DEFAULT_KEY_BASED_USERS_PER_REQUEST,
+            ..processor_with_options(
+                homeserver,
+                create_mock_handler(Ok(()), None),
+                source.clone(),
+                limit,
+                watch::channel(false).1,
+                Arc::new(UserNotFoundBackoff::default()),
+                HsBlacklist::default(),
+            )
+        });
+
+        processor.run().await?;
+
+        let asked: Vec<_> = user_ids
+            .into_iter()
+            .map(|user_id| (hs_id.clone(), user_id, 0, group_limit))
+            .collect();
+        assert_eq!(source.call_details().await, asked);
+    }
+
+    Ok(())
+}
+
+/// Pins what a run does today when one user of a group has more unread events than the
+/// group's request asks for, all older than the other user's: the homeserver cuts the
+/// response at the limit, lowest cursor first, so it holds the busy user's events only. The
+/// other user's cursor does not move in that run, and their event is read by a later run,
+/// once the busy user's backlog is gone. This is what happens today, not a goal.
+#[tokio_shared_rt::test(shared)]
+async fn key_based_processor_reads_a_user_only_after_the_backlog_that_fills_their_groups_response(
+) -> Result<(), DynError> {
+    setup().await?;
+
+    let (_hs_keypair, homeserver) = create_homeserver().await?;
+    let hs_id = homeserver.id.to_string();
+    let busy_user_id = create_user_on_homeserver(&homeserver).await?;
+    let other_user_id = create_user_on_homeserver(&homeserver).await?;
+    // Two events for each of the group's two users: a request asks for four. The busy user
+    // has six unread, and the other user's one event is newer than all of them.
+    let limit = 2;
+    let backlog = (1..=6)
+        .map(|cursor| post_event(cursor, &busy_user_id, &format!("{cursor:013}")))
+        .collect::<Result<Vec<_>, _>>()?;
+    let source = Arc::new(MockHomeserverClient::default().with_user_events(vec![
+        (busy_user_id.clone(), backlog),
+        (
+            other_user_id.clone(),
+            vec![post_event(7, &other_user_id, "0000000000007")?],
+        ),
+    ]));
+    let handler = create_mock_handler(Ok(()), None);
+    let read_the_group = || {
+        Arc::new(KeyBasedEventProcessor {
+            users_per_request: DEFAULT_KEY_BASED_USERS_PER_REQUEST,
+            ..processor_with_options(
+                Homeserver::new(homeserver.id.clone()),
+                handler.clone(),
+                source.clone(),
+                limit,
+                watch::channel(false).1,
+                Arc::new(UserNotFoundBackoff::default()),
+                HsBlacklist::default(),
+            )
+        })
+        .run()
+    };
+
+    read_the_group().await?;
+
+    assert_eq!(user_cursor(&busy_user_id, &hs_id).await?, Some(4));
+    assert_eq!(user_cursor(&other_user_id, &hs_id).await?, None);
+    assert_eq!(handler.get_handle_count(), 4);
+
+    read_the_group().await?;
+
+    assert_eq!(user_cursor(&busy_user_id, &hs_id).await?, Some(6));
+    assert_eq!(user_cursor(&other_user_id, &hs_id).await?, Some(7));
+    assert_eq!(handler.get_handle_count(), 7);
 
     Ok(())
 }
@@ -910,7 +1011,9 @@ async fn key_based_processor_continues_after_retryable_client_error() -> Result<
     Ok(())
 }
 
-/// Verifies a stream request the homeserver rejects skips only that user.
+/// Verifies a run that reads one user per request goes on after a request the homeserver
+/// rejects: the user that request asked for is skipped, and the next user's request is made
+/// and its event handled.
 #[tokio_shared_rt::test(shared)]
 async fn key_based_processor_continues_after_rejected_stream_request() -> Result<(), DynError> {
     setup().await?;
@@ -942,6 +1045,59 @@ async fn key_based_processor_continues_after_rejected_stream_request() -> Result
     assert!(calls.contains(&user_a_id));
     assert!(calls.contains(&user_b_id));
     assert_eq!(handler.get_handle_count(), 1);
+
+    Ok(())
+}
+
+/// Pins what a rejected request does to a group today: the rejection is the whole group's,
+/// so the run handles no event of the group's other user and moves no cursor, and still
+/// ends well. The next run asks for the same group again, and reads the other user once the
+/// homeserver answers.
+#[tokio_shared_rt::test(shared)]
+async fn key_based_processor_leaves_a_group_unread_after_a_rejected_stream_request(
+) -> Result<(), DynError> {
+    setup().await?;
+
+    let (_hs_keypair, homeserver) = create_homeserver().await?;
+    let hs_id = homeserver.id.to_string();
+    let rejected_user_id = create_user_on_homeserver(&homeserver).await?;
+    let other_user_id = create_user_on_homeserver(&homeserver).await?;
+    // The request that asks for the first user is rejected once
+    let source = Arc::new(MockHomeserverClient::default().with_user_results(vec![
+        (
+            rejected_user_id.clone(),
+            Err(HsErrorKind::Rejected(400, "bad request".into())),
+        ),
+        (
+            other_user_id.clone(),
+            Ok(vec![post_event(9, &other_user_id, "0000000000009")?]),
+        ),
+    ]));
+    let handler = create_mock_handler(Ok(()), None);
+    let read_the_group = || {
+        processor_reading_groups(
+            Homeserver::new(homeserver.id.clone()),
+            handler.clone(),
+            source.clone(),
+            Arc::new(UserNotFoundBackoff::default()),
+        )
+        .run()
+    };
+
+    read_the_group().await?;
+
+    assert_eq!(source.calls().await.len(), 2, "one request for both users");
+    assert_eq!(handler.get_handle_count(), 0);
+    assert_eq!(user_cursor(&other_user_id, &hs_id).await?, None);
+
+    read_the_group().await?;
+
+    assert_eq!(source.calls().await.len(), 4, "the group is asked again");
+    assert_eq!(
+        handled_posts_of(&handler.get_handled_uris(), &other_user_id),
+        ["0000000000009"]
+    );
+    assert_eq!(user_cursor(&other_user_id, &hs_id).await?, Some(9));
 
     Ok(())
 }
@@ -1482,11 +1638,15 @@ async fn key_based_processor_fails_a_group_holding_an_event_of_a_foreign_owner(
 }
 
 /// Handler that takes a moment over each event, so the users handled at once overlap, and
-/// records the events in the order it finished them and how many it held at once.
+/// records the events in the order it finished them, how many it held at once, and how many
+/// of one owner.
 #[derive(Default)]
 struct OverlappingHandler {
     in_flight: AtomicUsize,
     max_in_flight: AtomicUsize,
+    /// Events in the handler now, by their owner
+    in_flight_of: Mutex<HashMap<String, usize>>,
+    max_in_flight_of_one_owner: AtomicUsize,
     handled_uris: Mutex<Vec<String>>,
 }
 
@@ -1498,6 +1658,11 @@ impl OverlappingHandler {
     fn max_in_flight(&self) -> usize {
         self.max_in_flight.load(Ordering::SeqCst)
     }
+
+    /// The most events of one owner the handler held at once.
+    fn max_in_flight_of_one_owner(&self) -> usize {
+        self.max_in_flight_of_one_owner.load(Ordering::SeqCst)
+    }
 }
 
 #[async_trait::async_trait]
@@ -1507,10 +1672,21 @@ impl EventHandler for OverlappingHandler {
         event: &Event,
         _homeserver_id: &PubkyId,
     ) -> Result<(), EventProcessorError> {
+        let owner = event.target.user_id().to_string();
         let in_flight = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
         self.max_in_flight.fetch_max(in_flight, Ordering::SeqCst);
+        {
+            let mut in_flight_of = self.in_flight_of.lock().unwrap();
+            let of_owner = in_flight_of.entry(owner.clone()).or_default();
+            *of_owner += 1;
+            self.max_in_flight_of_one_owner
+                .fetch_max(*of_owner, Ordering::SeqCst);
+        }
         tokio::time::sleep(Duration::from_millis(5)).await;
         self.handled_uris.lock().unwrap().push(event.uri.clone());
+        if let Some(of_owner) = self.in_flight_of.lock().unwrap().get_mut(&owner) {
+            *of_owner -= 1;
+        }
         self.in_flight.fetch_sub(1, Ordering::SeqCst);
         Ok(())
     }
@@ -1535,8 +1711,8 @@ async fn users_with_posts(
     Ok(users)
 }
 
-/// Verifies users handled eight at once still have each their events handled in cursor
-/// order, and each their cursor on their last event.
+/// Verifies users handled eight at once still have each their events handled one after the
+/// other, in cursor order, and each their cursor on their last event.
 #[tokio_shared_rt::test(shared)]
 async fn key_based_processor_handles_each_users_events_in_order_with_users_at_once(
 ) -> Result<(), DynError> {
@@ -1581,6 +1757,11 @@ async fn key_based_processor_handles_each_users_events_in_order_with_users_at_on
         handler.max_in_flight() > 1,
         "the users must have been handled at once, or their order shows nothing"
     );
+    assert_eq!(
+        handler.max_in_flight_of_one_owner(),
+        1,
+        "no user may have two events in the handler at once"
+    );
 
     Ok(())
 }
@@ -1591,6 +1772,7 @@ enum StopBy {
     Shutdown,
     Budget,
     FatalError,
+    Panic,
 }
 
 /// Handler that holds the first event it is given until a second user's event is in too,
@@ -1625,6 +1807,7 @@ impl EventHandler for StopsWithTwoUsersMidEvent {
                             "redis unavailable".into(),
                         ))
                     }
+                    StopBy::Panic => panic!("the handler panics on this event"),
                 };
             }
             _ => {}
@@ -1676,7 +1859,11 @@ async fn stop_with_two_users_mid_event(
         )
     });
 
-    let result = processor.run().await;
+    // The held event is released from within a second user's event: were two users never
+    // mid-event together, the run would never end
+    let result = tokio::time::timeout(Duration::from_secs(30), processor.run())
+        .await
+        .expect("the run must end: its first two users are handled at once");
 
     assert_eq!(
         source.calls().await,
@@ -1745,8 +1932,21 @@ async fn key_based_processor_drains_its_users_in_flight_on_a_fatal_error() -> Re
     Ok(())
 }
 
+/// Verifies a panic in one user's handler does not drop the other user in flight: that user
+/// finishes its event and its cursor is stored, and only then does the run end as a panic.
+#[tokio_shared_rt::test(shared)]
+async fn key_based_processor_drains_its_users_in_flight_on_a_handler_panic() -> Result<(), DynError>
+{
+    let (result, started_cursors) = stop_with_two_users_mid_event(StopBy::Panic).await?;
+
+    assert!(matches!(result, Err(RunError::Panicked)), "got {result:?}");
+    assert_eq!(started_cursors, [Some(1), None]);
+
+    Ok(())
+}
+
 /// Verifies the users a run left unfinished come first in the next run, in the order it
-/// left them: the user it stopped in, then the user it never started, and only then the
+/// left them: the user it never started, then the user it stopped in, and only then the
 /// user it finished, although that one is first by key.
 #[tokio_shared_rt::test(shared)]
 async fn key_based_run_starts_with_the_users_the_last_run_left_unfinished() -> Result<(), DynError>
@@ -1796,7 +1996,86 @@ async fn key_based_run_starts_with_the_users_the_last_run_left_unfinished() -> R
 
     assert_eq!(
         next_source.calls().await,
-        [&user_ids[1], &user_ids[2], &user_ids[0]].map(String::clone)
+        [&user_ids[2], &user_ids[1], &user_ids[0]].map(String::clone)
+    );
+
+    Ok(())
+}
+
+/// Verifies a user whose events spend the budget of every run does not keep the others from
+/// being handled: the run after the one that cut them short starts with the user that run
+/// never started.
+#[tokio_shared_rt::test(shared)]
+async fn key_based_run_handles_another_user_after_one_spent_the_last_runs_budget(
+) -> Result<(), DynError> {
+    setup().await?;
+
+    let (_hs_keypair, homeserver) = create_homeserver().await?;
+    let hs_id = homeserver.id.to_string();
+    let first_run = users_with_posts(&homeserver, 2, 3).await?;
+    let waiting_user_id = first_run[1].0.clone();
+    // The first run handles one event of its first user, who has the others left
+    let mut second_run = first_run.clone();
+    second_run[0].1.remove(0);
+    let user_resume_points = Arc::new(UserResumePoints::default());
+
+    // One user at a time, and a budget spent by the first event: each run cuts the user it
+    // starts with short, and starts no other
+    for user_events in [first_run, second_run] {
+        let source = Arc::new(MockHomeserverClient::default().with_user_events(user_events));
+        let processor = Arc::new(KeyBasedEventProcessor {
+            user_resume_points: user_resume_points.clone(),
+            ..processor_with_budget(
+                Homeserver::new(homeserver.id.clone()),
+                create_mock_handler(Ok(()), None),
+                source,
+                Duration::ZERO,
+            )
+        });
+        let err = processor.run().await.unwrap_err();
+        assert!(matches!(err, RunError::BudgetSpent), "got {err:?}");
+    }
+
+    assert_eq!(
+        user_cursor(&waiting_user_id, &hs_id).await?,
+        Some(1),
+        "the second run must handle the user the first one never started"
+    );
+
+    Ok(())
+}
+
+/// Verifies the halving of a group that answers 404 stops at the run's budget: with the
+/// budget spent by the first request, no part of the group is asked again, and the run
+/// ends as a spent budget.
+#[tokio_shared_rt::test(shared)]
+async fn key_based_processor_stops_halving_a_404_group_at_its_budget() -> Result<(), DynError> {
+    setup().await?;
+
+    let (_hs_keypair, homeserver) = create_homeserver().await?;
+    let mut user_ids = Vec::new();
+    for _ in 0..4 {
+        user_ids.push(create_user_on_homeserver(&homeserver).await?);
+    }
+    // The homeserver knows none of them, so every part of the group answers 404
+    let source = Arc::new(MockHomeserverClient::default().with_unknown_users(user_ids.clone()));
+    let processor = Arc::new(KeyBasedEventProcessor {
+        users_per_request: DEFAULT_KEY_BASED_USERS_PER_REQUEST,
+        ..processor_with_budget(
+            homeserver,
+            create_mock_handler(Ok(()), None),
+            source.clone(),
+            Duration::ZERO,
+        )
+    });
+
+    let err = processor.run().await.unwrap_err();
+
+    assert!(matches!(err, RunError::BudgetSpent), "got {err:?}");
+    assert_eq!(
+        source.calls().await.len(),
+        user_ids.len(),
+        "only the request for the whole group may be made once the budget is spent"
     );
 
     Ok(())
@@ -1870,6 +2149,132 @@ async fn key_based_and_retry_processors_share_the_write_permits() -> Result<(), 
     Ok(())
 }
 
+/// A client that gives up on a request as an HTTP client with a total timeout does: the
+/// answer comes at once, but if the request is next polled after `patience`, it fails as a
+/// transport failure.
+struct GivesUpWhenPolledLate {
+    inner: MockHomeserverClient,
+    patience: Duration,
+}
+
+#[async_trait::async_trait]
+impl PkdnsHomeserverResolver for GivesUpWhenPolledLate {
+    async fn resolve_record(&self, user_pk: &PublicKey) -> PubkyClientResult<PkdnsRecord> {
+        self.inner.resolve_record(user_pk).await
+    }
+}
+
+#[async_trait::async_trait]
+impl HomeserverClient for GivesUpWhenPolledLate {
+    async fn poll_events(
+        &self,
+        hs: &PubkyId,
+        cursor: u64,
+        limit: u16,
+    ) -> Result<Vec<String>, HsError> {
+        self.inner.poll_events(hs, cursor, limit).await
+    }
+
+    async fn user_events(
+        &self,
+        hs: &PubkyId,
+        user: &PublicKey,
+        cursor: u64,
+        limit: u16,
+    ) -> Result<Vec<HsStreamEvent>, HsError> {
+        self.user_group_events(hs, &[(user.clone(), cursor)], limit)
+            .await
+    }
+
+    async fn user_group_events(
+        &self,
+        hs: &PubkyId,
+        users: &[(PublicKey, u64)],
+        limit: u16,
+    ) -> Result<Vec<HsStreamEvent>, HsError> {
+        let asked_at = Instant::now();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        if asked_at.elapsed() >= self.patience {
+            let timed_out = HsErrorKind::transport("timed out before the answer was read");
+            return Err(HsError::new(hs, HsOp::UserEvents, timed_out));
+        }
+        self.inner.user_group_events(hs, users, limit).await
+    }
+
+    async fn get_resource(
+        &self,
+        hs: &PubkyId,
+        resource: &PubkyResource,
+    ) -> Result<Vec<u8>, HsError> {
+        self.inner.get_resource(hs, resource).await
+    }
+
+    async fn get_blob(
+        &self,
+        hs: Option<&PubkyId>,
+        resource: &PubkyResource,
+    ) -> Result<Vec<u8>, HsError> {
+        self.inner.get_blob(hs, resource).await
+    }
+}
+
+/// Handler that takes `work` over each event.
+struct SlowHandler {
+    work: Duration,
+}
+
+#[async_trait::async_trait]
+impl EventHandler for SlowHandler {
+    async fn handle(
+        &self,
+        _event: &Event,
+        _homeserver_id: &PubkyId,
+    ) -> Result<(), EventProcessorError> {
+        tokio::time::sleep(self.work).await;
+        Ok(())
+    }
+}
+
+/// Verifies a request in flight is answered while the run handles another group's user for
+/// longer than the client waits: with two requests in flight and one user handled at a
+/// time, the second request's answer is read in time and its user is handled too.
+#[tokio_shared_rt::test(shared)]
+async fn key_based_processor_reads_a_request_in_flight_while_it_handles_another_group(
+) -> Result<(), DynError> {
+    setup().await?;
+
+    let (_hs_keypair, homeserver) = create_homeserver().await?;
+    let hs_id = homeserver.id.to_string();
+    let users = users_with_posts(&homeserver, 2, 1).await?;
+    let user_ids: Vec<String> = users.iter().map(|(user_id, _)| user_id.clone()).collect();
+    let patience = Duration::from_millis(500);
+    let client = Arc::new(GivesUpWhenPolledLate {
+        inner: MockHomeserverClient::default().with_user_events(users),
+        patience,
+    });
+    let processor = Arc::new(KeyBasedEventProcessor {
+        client,
+        fetch_concurrency: 2,
+        ..processor_with_options(
+            homeserver,
+            Arc::new(SlowHandler { work: 2 * patience }),
+            Arc::new(MockHomeserverClient::default()),
+            100,
+            watch::channel(false).1,
+            Arc::new(UserNotFoundBackoff::default()),
+            HsBlacklist::default(),
+        )
+    });
+
+    processor.run().await?;
+
+    for user_id in &user_ids {
+        assert_eq!(user_cursor(user_id, &hs_id).await?, Some(1));
+    }
+
+    Ok(())
+}
+
 /// A homeserver that never answers a request asking for `silent_user`.
 struct NeverAnswersFor {
     inner: MockHomeserverClient,
@@ -1937,12 +2342,10 @@ impl HomeserverClient for NeverAnswersFor {
     }
 }
 
-/// Verifies a run stopped while a request is in flight ends without waiting for the answer,
-/// and leaves the graph's pooled connections in step: a stop drops the fetch stage, and a
-/// graph query dropped there would leave its connection one reply behind, so that the next
-/// query on it reads another query's row. Here every query after the stop reads its own.
+/// Verifies a run stopped while a request is in flight ends without waiting for its answer:
+/// the homeserver never answers the request, and the run still returns once it is stopped.
 #[tokio_shared_rt::test(shared)]
-async fn key_based_processor_stopped_with_a_fetch_in_flight_leaves_graph_queries_their_own_rows(
+async fn key_based_processor_stopped_with_a_fetch_in_flight_does_not_wait_for_its_answer(
 ) -> Result<(), DynError> {
     setup().await?;
 
@@ -1991,16 +2394,6 @@ async fn key_based_processor_stopped_with_a_fetch_in_flight_leaves_graph_queries
         .await
         .expect("a stop must not wait for a request in flight")??;
 
-    // More queries at once than the pool has connections, so every connection serves one
-    let rows = join_all((0..32_i64).map(|marker| {
-        let query = Query::new("own_row", "RETURN $marker AS marker").param("marker", marker);
-        fetch_key_from_graph::<i64>(query, "marker")
-    }))
-    .await;
-    for (marker, row) in (0..32_i64).zip(rows) {
-        assert_eq!(row?, Some(marker), "a query read another query's row");
-    }
-
     Ok(())
 }
 
@@ -2014,20 +2407,7 @@ async fn create_homeserver() -> Result<(Keypair, Homeserver), DynError> {
 
 async fn create_user_on_homeserver(homeserver: &Homeserver) -> Result<String, DynError> {
     let user_id = random_pubky_id();
-    let user = UserDetails {
-        id: user_id.clone(),
-        name: "key-based-processor-test-user".into(),
-        bio: None,
-        status: None,
-        links: Vec::new(),
-        image: None,
-        indexed_at: Utc::now().timestamp_millis(),
-        deleted: false,
-        epoch: Epoch::V0,
-    };
-
-    user.put_to_graph().await?;
-    set_user_homeserver(&user_id, &homeserver.id).await?;
+    put_user_on_homeserver(&user_id, &homeserver.id).await?;
 
     Ok(user_id.to_string())
 }

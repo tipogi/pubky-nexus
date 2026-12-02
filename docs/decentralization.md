@@ -60,10 +60,27 @@ a policy of its own:
 
 A read per key lists the users bound to the primary (`HOSTED_BY`), so a user is
 read once Nexus knows their key (key discovery, or `PUT /v0/ingest/{user_id}`).
+The batch feed reads every event the primary has; with `"key"`, a new user nobody
+follows, tags, mentions or ingests is not indexed, and the moderator's tags are
+read only if `moderation_id` is bound. The watcher warns at start when it is not.
 
-*Switching to `"key"`:* a user's cursor on the primary starts at `0`, whatever the
-batch cursor reached, so every user of the primary is read again from their first
-event. Handlers converge under that replay, but it is a full re-read.
+*Switching to `"key"`:* no migration seeds the per-user cursors, so a user's cursor
+on the primary starts at `0`, whatever the batch cursor reached, and every user of
+the primary is read again from their first event. Handlers converge under that
+replay, so the graph ends the same, but on the way:
+
+- Old follows and tags notify again: a historic delete then put of the same
+  follow or tag is handled as new.
+- The line of every event is appended to the events list a second time, so
+  `/v0/events` readers get the primary's history twice.
+- A user late in the order waits for the pass to reach them before their new
+  events are read.
+
+The watcher logs a warning at start while the mode is `"key"`.
+
+*Switching back to `"batch"`:* the batch cursor does not move while the mode is
+`"key"`, so the batch read replays from the old batch cursor: every event since
+the switch is handled again.
 
 ### `primary_fetch_concurrency` / `primary_handle_concurrency`
 
@@ -148,10 +165,11 @@ many HSs, so this is often set larger than `primary_hs_monitoring_interval_ms`.
 
 ### `key_based_events_limit`
 
-> Events asked for **per user, per run** when pulling from third-party HSs. One
+> Events asked for **per user, per run** in a key-based run: when pulling from
+> third-party HSs, and from the primary with `primary_indexing = "key"`. One
 > request reads up to `key_based_users_per_request` users and asks for this many
-> events for each of them, as one `limit` over the whole response, so a busy user
-> may take more than this share when the others in its request have less.
+> events for each user in it, as one `limit` over the whole response, so a busy
+> user may take more than this share when the others in its request have less.
 
 Validated at deserialize time (`deserialize_key_based_events_limit`).
 
@@ -161,8 +179,9 @@ kept small to bound total work and per-HS request size.
 
 ### `key_based_users_per_request`
 
-> Users read per `/events-stream` request in a key-based run. A homeserver accepts
-> at most 50 users in one request, each with its own cursor.
+> Users read per `/events-stream` request in a key-based run, of a third-party HS
+> or of the primary. A homeserver accepts at most 50 users in one request, each
+> with its own cursor.
 
 Validated at deserialize time (`deserialize_key_based_users_per_request`).
 
@@ -185,20 +204,24 @@ A user with no new events touches neither database.
 a higher `external_handle_concurrency` writes more users at once, up to
 `write_permits`. When a run stops (shutdown, its budget, an error that ends it),
 it starts no other user, drops the requests in flight and lets the users it
-started finish the event they are on. The users it left come first in its next run.
+started finish the event they are on. The users it left come first in its next
+run: those it never started, then those it cut short.
 
 ### `write_permits`
 
-> Users and retried events the whole watcher writes to Neo4j and Redis at once,
+> Writers the watcher's key-based runs and its retry processor have at once,
 > however many runs are going. A user with new events holds one permit while their
 > batch is handled, and the retry processor one per event.
 
-At least `1`, validated at deserialize time.
+At least `1`, validated at deserialize time. The batch read of the primary
+(`primary_indexing = "batch"`) takes no permit, so it is outside this cap.
 
-*Tuning:* size it for the Neo4j pool, which holds 16 connections. `nexusd run`
-starts the API, the watcher and the jobs in one process, on one pool, so the
-default of `8` leaves the other 8 for API reads, the planning of a run and the
-resolver.
+*Tuning:* a permit is a writer, not a database connection: one writer may hold
+more than one connection at a time. Size it with the Neo4j pool in mind. That
+pool has 16 connections, the neo4rs default, which Nexus does not change, and
+`nexusd run` starts the API, the watcher and the jobs in one process, on that one
+pool: writers that fill it leave API reads waiting. The Redis pool is separate,
+and holds twice the CPU cores (the deadpool default).
 
 ### `initial_backoff_secs` / `max_backoff_secs` — offline-HS backoff
 

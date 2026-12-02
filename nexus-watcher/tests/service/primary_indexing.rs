@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use futures::{stream, StreamExt, TryStreamExt};
+use nexus_common::db::{exec_single_row, queries};
 use nexus_common::models::post::PostDetails;
 use nexus_common::models::user::UserHsCursor;
 use nexus_common::types::DynError;
@@ -15,7 +16,7 @@ use nexus_common::{PrimaryIndexing, WatcherConfig};
 use nexus_watcher::service::stats::{ProcessedStats, ProcessorRunStatus};
 use nexus_watcher::service::user_hs_resolver::get_user_ids_by_homeserver;
 use nexus_watcher::service::{primary_runner, TEventProcessorRunner, WritePermits};
-use pubky::Keypair;
+use pubky::{Keypair, ResourcePath};
 use pubky_social_specs::legacy_v0::{post_uri_builder, PubkyAppTag, PubkyAppUser};
 use pubky_social_specs::PubkyId;
 
@@ -95,20 +96,43 @@ async fn user_with_profile(test: &mut WatcherTest) -> Result<(Keypair, String), 
     Ok((user_kp, user_id))
 }
 
+/// Deletes on the primary what `user_kp` wrote at `paths`, in that order, then their
+/// profile, and has a tick of `task` read the deletes, so the test leaves the index without
+/// what it put there.
+async fn cleanup(
+    test: &mut WatcherTest,
+    task: &PrimaryTask,
+    user_kp: &Keypair,
+    paths: &[&ResourcePath],
+) -> Result<(), DynError> {
+    for path in paths {
+        test.del(user_kp, path).await?;
+    }
+    test.cleanup_user(user_kp).await?;
+    tick(task).await?;
+
+    // A user bound to a homeserver is left as a tombstone by their profile's delete
+    exec_single_row(queries::del::delete_user(&user_kp.public_key().z32())).await?;
+
+    Ok(())
+}
+
 #[tokio_shared_rt::test(shared)]
 async fn test_primary_read_per_key_indexes_a_post() -> Result<(), DynError> {
     let mut test = primary_homeserver().await?;
+    let task = key_task(&test);
     let (author_kp, author_id) = user_with_profile(&mut test).await?;
     let post = short_post("Watcher:PrimaryIndexing:Post");
-    let (post_id, _) = test.create_post(&author_kp, &post).await?;
+    let (post_id, post_path) = test.create_post(&author_kp, &post).await?;
 
-    tick(&key_task(&test)).await?;
+    tick(&task).await?;
 
-    let indexed = PostDetails::get_by_id(&author_id, &post_id)
-        .await?
-        .expect("the post must be indexed");
-    assert_eq!(indexed.content, post.content);
+    let indexed = PostDetails::get_by_id(&author_id, &post_id).await?;
     let author_cursor = UserHsCursor::read(&[&author_id], &test.homeserver_id).await?;
+    cleanup(&mut test, &task, &author_kp, &[&post_path]).await?;
+
+    let indexed = indexed.expect("the post must be indexed");
+    assert_eq!(indexed.content, post.content);
     assert_ne!(
         author_cursor,
         [0],
@@ -127,7 +151,7 @@ async fn test_primary_read_per_key_indexes_a_tag() -> Result<(), DynError> {
     let (author_kp, author_id) = user_with_profile(&mut test).await?;
     let (tagger_kp, tagger_id) = user_with_profile(&mut test).await?;
     let post = short_post("Watcher:PrimaryIndexing:TaggedPost");
-    let (post_id, _) = test.create_post(&author_kp, &post).await?;
+    let (post_id, post_path) = test.create_post(&author_kp, &post).await?;
     // The post is indexed before its tag is written: a run handles its users at once, and a
     // tag handled before its post waits in the retry queue
     tick(&task).await?;
@@ -136,13 +160,17 @@ async fn test_primary_read_per_key_indexes_a_tag() -> Result<(), DynError> {
         label: LABEL.to_string(),
         created_at: Utc::now().timestamp_millis(),
     };
-    test.put(&tagger_kp, &tag.hs_path(), tag).await?;
+    let tag_path = tag.hs_path();
+    test.put(&tagger_kp, &tag_path, tag).await?;
 
     tick(&task).await?;
 
-    let indexed = find_post_tag(&author_id, &post_id, LABEL)
-        .await?
-        .expect("the tag must be indexed");
+    let indexed = find_post_tag(&author_id, &post_id, LABEL).await?;
+    // The tag leaves the index before the post it is on
+    cleanup(&mut test, &task, &tagger_kp, &[&tag_path]).await?;
+    cleanup(&mut test, &task, &author_kp, &[&post_path]).await?;
+
+    let indexed = indexed.expect("the tag must be indexed");
     assert_eq!(indexed.taggers, [tagger_id]);
 
     Ok(())
@@ -151,13 +179,19 @@ async fn test_primary_read_per_key_indexes_a_tag() -> Result<(), DynError> {
 #[tokio_shared_rt::test(shared)]
 async fn test_primary_read_per_key_indexes_a_follow() -> Result<(), DynError> {
     let mut test = primary_homeserver().await?;
+    let task = key_task(&test);
     let (follower_kp, follower_id) = user_with_profile(&mut test).await?;
-    let (_, followee_id) = user_with_profile(&mut test).await?;
-    test.create_follow(&follower_kp, &followee_id).await?;
+    let (followee_kp, followee_id) = user_with_profile(&mut test).await?;
+    let follow_path = test.create_follow(&follower_kp, &followee_id).await?;
 
-    tick(&key_task(&test)).await?;
+    tick(&task).await?;
 
-    assert!(find_follow_relationship(&follower_id, &followee_id).await?);
+    let follows = find_follow_relationship(&follower_id, &followee_id).await?;
+    // The follow leaves the index before the user it points at
+    cleanup(&mut test, &task, &follower_kp, &[&follow_path]).await?;
+    cleanup(&mut test, &task, &followee_kp, &[]).await?;
+
+    assert!(follows);
 
     Ok(())
 }
@@ -177,12 +211,10 @@ async fn test_primary_read_per_key_indexes_a_delete() -> Result<(), DynError> {
     test.del(&author_kp, &post_path).await?;
     tick(&task).await?;
 
-    assert!(
-        PostDetails::get_by_id(&author_id, &post_id)
-            .await?
-            .is_none(),
-        "the deleted post must leave the index"
-    );
+    let indexed = PostDetails::get_by_id(&author_id, &post_id).await?;
+    cleanup(&mut test, &task, &author_kp, &[]).await?;
+
+    assert!(indexed.is_none(), "the deleted post must leave the index");
 
     Ok(())
 }

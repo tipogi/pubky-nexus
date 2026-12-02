@@ -3,13 +3,15 @@ use std::sync::Arc;
 use nexus_common::WatcherConfig;
 use tokio::sync::{Semaphore, SemaphorePermit};
 
-/// The cap on how many users and retried events the whole watcher writes to Neo4j and Redis
-/// at once, however many runs are going, so the pools both are read through are never asked
-/// for more than they hold. See
+/// The cap on how many writers the watcher's key-based runs and its retry processor have at
+/// once, however many runs are going: a writer is a user whose batch is being handled, or a
+/// retried event. It bounds the load they put on the Neo4j and Redis pools; it is not a
+/// count of connections, since one writer may hold more than one. See
 /// [`WatcherConfig::write_permits`](nexus_common::WatcherConfig::write_permits).
 ///
 /// One is built per process and shared: a key-based run takes a permit for each user with
-/// new events, for the whole of their batch, and the retry processor one per event.
+/// new events, for the whole of their batch, and the retry processor one per event. The
+/// batch read of the primary homeserver takes none.
 #[derive(Debug, Clone)]
 pub struct WritePermits(Arc<Semaphore>);
 

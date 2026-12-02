@@ -8,25 +8,27 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::profile;
-use crate::event_processor::posts::utils::find_post_counts;
+use crate::event_processor::posts::utils::{find_post_counts, short_post};
 use crate::event_processor::tags::utils::find_post_tag;
 use crate::event_processor::users::utils::find_user_counts;
 use crate::event_processor::utils::watcher::{
     retrieve_and_handle_event_line, unrank_user, HomeserverHashIdPath, WatcherTest,
 };
-use crate::service::utils::create_mock_handler;
+use crate::service::utils::{create_mock_handler, new_in_memory_store, put_user_on_homeserver};
 use chrono::Utc;
+use nexus_common::config::EventRetryConfig;
+use nexus_common::db::{exec_single_row, queries};
 use nexus_common::models::homeserver::{Homeserver, HsBlacklist};
-use nexus_common::models::user::{set_user_homeserver, Epoch, UserDetails, UserHsCursor};
+use nexus_common::models::user::UserHsCursor;
 use nexus_common::types::DynError;
 use nexus_common::DEFAULT_KEY_BASED_USERS_PER_REQUEST;
+use nexus_watcher::events::retry::{InitialBackoff, RetryProcessor, RetryScheduler};
+use nexus_watcher::events::EventHandler;
 use nexus_watcher::service::indexer::{KeyBasedEventProcessor, TEventProcessor};
 use nexus_watcher::service::runner::{UserNotFoundBackoff, UserResumePoints};
 use nexus_watcher::service::{WritePermits, KEY_BASED_RUN_BUDGET};
 use pubky::{Keypair, PublicKey};
-use pubky_social_specs::legacy_v0::{
-    post_uri_builder, PubkyAppPost, PubkyAppPostKind, PubkyAppTag,
-};
+use pubky_social_specs::legacy_v0::{post_uri_builder, PubkyAppTag};
 use pubky_social_specs::PubkyId;
 use pubky_testnet::pubky_homeserver::{
     ConfigToml, GlobPattern, HttpMethod, LimitKeyType, MockDataDir, PathLimit,
@@ -80,35 +82,48 @@ async fn test_user_events_come_from_the_homeserver_after_the_cursor() -> Result<
 /// them. Returns the user's keypair and ID.
 async fn user_on(test: &WatcherTest, hs: &PubkyId) -> Result<(Keypair, String), DynError> {
     let user_kp = Keypair::random();
-    let user_id = user_kp.public_key().z32();
+    let user_id = PubkyId::from(user_kp.public_key());
     test.register_user_in_hs(&user_kp, &hs.to_public_key()?)
         .await?;
-    let user = UserDetails {
-        id: PubkyId::try_from(user_id.as_str())?,
-        name: "Watcher:GroupRead:User".into(),
-        bio: None,
-        status: None,
-        links: Vec::new(),
-        image: None,
-        indexed_at: Utc::now().timestamp_millis(),
-        deleted: false,
-        epoch: Epoch::V0,
-    };
-    user.put_to_graph().await?;
-    set_user_homeserver(&user_id, hs).await?;
+    put_user_on_homeserver(&user_id, hs).await?;
 
-    Ok((user_kp, user_id))
+    Ok((user_kp, user_id.to_string()))
 }
 
-/// A short post with `content`.
-fn short_post(content: &str) -> PubkyAppPost {
-    PubkyAppPost {
-        content: content.to_string(),
-        kind: PubkyAppPostKind::Short,
-        parent: None,
-        embed: None,
-        attachments: None,
-        lock: None,
+/// Deletes from the graph the users [`user_on`] or [`put_user_on_homeserver`] put there,
+/// with every relationship they have.
+async fn delete_users<'a>(user_ids: impl IntoIterator<Item = &'a String>) -> Result<(), DynError> {
+    for user_id in user_ids {
+        exec_single_row(queries::del::delete_user(user_id)).await?;
+    }
+
+    Ok(())
+}
+
+/// A key-based processor over `hs` that reads it through `test`'s client, its users in one
+/// group, and hands their events to `event_handler`, `handle_concurrency` users at once.
+fn group_processor(
+    test: &WatcherTest,
+    hs: &PubkyId,
+    event_handler: Arc<dyn EventHandler>,
+    handle_concurrency: usize,
+) -> KeyBasedEventProcessor {
+    let shared = &test.event_processor_runner;
+    KeyBasedEventProcessor {
+        homeserver_id: hs.clone(),
+        limit: 100,
+        users_per_request: DEFAULT_KEY_BASED_USERS_PER_REQUEST,
+        fetch_concurrency: 1,
+        handle_concurrency,
+        write_permits: WritePermits::new(handle_concurrency),
+        event_handler,
+        client: shared.client.clone(),
+        user_not_found_backoff: Arc::new(UserNotFoundBackoff::default()),
+        hs_blacklist: HsBlacklist::default(),
+        retry_scheduler: shared.retry_scheduler.clone(),
+        shutdown_rx: shared.shutdown_rx.clone(),
+        user_resume_points: Arc::new(UserResumePoints::default()),
+        budget: KEY_BASED_RUN_BUDGET,
     }
 }
 
@@ -127,6 +142,14 @@ async fn user_with_two_posts_on(
     }
 
     Ok((user_id, [post_uris[0].clone(), post_uris[1].clone()]))
+}
+
+/// The URIs among `handled_uris` that are `user_id`'s, in the order they were handled.
+fn handled_by<'a>(handled_uris: &'a [String], user_id: &str) -> Vec<&'a String> {
+    handled_uris
+        .iter()
+        .filter(|uri| uri.contains(user_id))
+        .collect()
 }
 
 /// Several users of one homeserver, each with events of their own and a cursor of their
@@ -154,39 +177,28 @@ async fn test_users_read_in_one_group_get_their_own_events_and_cursors() -> Resu
     UserHsCursor::write(&read_id, &hs, event_cursors[2][1]).await?;
 
     let handler = create_mock_handler(Ok(()), None);
-    Arc::new(KeyBasedEventProcessor {
-        homeserver_id: hs.clone(),
-        limit: 100,
-        users_per_request: DEFAULT_KEY_BASED_USERS_PER_REQUEST,
-        fetch_concurrency: 1,
-        handle_concurrency: 1,
-        write_permits: WritePermits::new(1),
-        event_handler: handler.clone(),
-        client,
-        user_not_found_backoff: Arc::new(UserNotFoundBackoff::default()),
-        hs_blacklist: HsBlacklist::default(),
-        retry_scheduler: test.event_processor_runner.retry_scheduler.clone(),
-        shutdown_rx: test.event_processor_runner.shutdown_rx.clone(),
-        user_resume_points: Arc::new(UserResumePoints::default()),
-        budget: KEY_BASED_RUN_BUDGET,
-    })
-    .run()
-    .await
-    .map_err(|e| format!("{e:?}"))?;
+    Arc::new(group_processor(&test, &hs, handler.clone(), 1))
+        .run()
+        .await
+        .map_err(|e| format!("{e:?}"))?;
 
     let handled_uris = handler.get_handled_uris();
-    let handled_of = |user_id: &str| -> Vec<&String> {
-        handled_uris
-            .iter()
-            .filter(|uri| uri.contains(user_id))
-            .collect()
-    };
-    assert_eq!(handled_of(&unread_id), [&unread_posts[0], &unread_posts[1]]);
-    assert_eq!(handled_of(&half_read_id), [&half_read_posts[1]]);
-    assert!(handled_of(&read_id).is_empty(), "{handled_uris:?}");
-    assert_eq!(handled_uris.len(), 3, "{handled_uris:?}");
-
     let cursors = UserHsCursor::read(&[&unread_id, &half_read_id, &read_id], &hs).await?;
+    delete_users([&unread_id, &half_read_id, &read_id]).await?;
+
+    assert_eq!(
+        handled_by(&handled_uris, &unread_id),
+        [&unread_posts[0], &unread_posts[1]]
+    );
+    assert_eq!(
+        handled_by(&handled_uris, &half_read_id),
+        [&half_read_posts[1]]
+    );
+    assert!(
+        handled_by(&handled_uris, &read_id).is_empty(),
+        "{handled_uris:?}"
+    );
+    assert_eq!(handled_uris.len(), 3, "{handled_uris:?}");
     assert_eq!(
         cursors,
         [
@@ -195,6 +207,72 @@ async fn test_users_read_in_one_group_get_their_own_events_and_cursors() -> Resu
             event_cursors[2][1]
         ],
         "each cursor must be at its own user's last event"
+    );
+
+    Ok(())
+}
+
+/// A group with one user the homeserver does not host is still read, through the real
+/// client: the homeserver answers 404 to the request for the whole group, the run asks for
+/// its halves, and so the other users' events are handled and their cursors advance. Only
+/// the user the homeserver does not host is backed off.
+#[tokio_shared_rt::test(shared)]
+async fn test_users_grouped_with_one_the_homeserver_does_not_host_are_still_read(
+) -> Result<(), DynError> {
+    let mut test = WatcherTest::setup(None).await?;
+    let hs = PubkyId::from(test.testnet.create_random_homeserver().await?.public_key());
+    Homeserver::new(hs.clone()).put_to_graph().await?;
+    let (first_id, first_posts) = user_with_two_posts_on(&mut test, &hs).await?;
+    let (second_id, second_posts) = user_with_two_posts_on(&mut test, &hs).await?;
+    // Bound to the homeserver in the graph, and never signed up there
+    let unknown = PubkyId::from(Keypair::random().public_key());
+    put_user_on_homeserver(&unknown, &hs).await?;
+    let user_ids = [&first_id, &second_id, &unknown.to_string()];
+
+    // The last event of each hosted user, as the homeserver numbers it
+    let mut last_event_cursors = Vec::new();
+    for user_id in [&first_id, &second_id] {
+        let client = &test.event_processor_runner.client;
+        let events = client.user_events(&hs, &user_id.parse()?, 0, 100).await?;
+        assert_eq!(events.len(), 2, "{events:?}");
+        last_event_cursors.push(events[1].cursor);
+    }
+
+    let handler = create_mock_handler(Ok(()), None);
+    let backoff = Arc::new(UserNotFoundBackoff::default());
+    Arc::new(KeyBasedEventProcessor {
+        user_not_found_backoff: backoff.clone(),
+        ..group_processor(&test, &hs, handler.clone(), 1)
+    })
+    .run()
+    .await
+    .map_err(|e| format!("{e:?}"))?;
+
+    let handled_uris = handler.get_handled_uris();
+    let cursors = UserHsCursor::read(&[&first_id, &second_id], &hs).await?;
+    let mut backed_off = Vec::new();
+    for user_id in user_ids {
+        backed_off.push(backoff.consume_skip(&user_id.parse()?).await);
+    }
+    delete_users(user_ids).await?;
+
+    assert_eq!(
+        handled_by(&handled_uris, &first_id),
+        [&first_posts[0], &first_posts[1]]
+    );
+    assert_eq!(
+        handled_by(&handled_uris, &second_id),
+        [&second_posts[0], &second_posts[1]]
+    );
+    assert_eq!(handled_uris.len(), 4, "{handled_uris:?}");
+    assert_eq!(
+        cursors, last_event_cursors,
+        "each hosted user's cursor must be at their last event"
+    );
+    assert_eq!(
+        backed_off,
+        [false, false, true],
+        "only the user the homeserver does not host may be backed off"
     );
 
     Ok(())
@@ -213,8 +291,11 @@ struct TagAndFollowCounts {
 
 /// Six users of one external homeserver each tag the same post with the same label and
 /// follow its author, then one key-based run reads them through the real client and handler,
-/// `handle_concurrency` users at once. Returns the counts the run left on the post and its
-/// author.
+/// `handle_concurrency` users at once. An event the run left in its retry queue, as it does
+/// one whose graph write deadlocked with another user's, is retried before the counts are
+/// read. Returns the counts this left on the post and its author.
+///
+/// The tags, the follows, the six users, the post and its author are deleted again.
 async fn counts_after_users_tag_and_follow(
     test: &mut WatcherTest,
     handle_concurrency: usize,
@@ -224,36 +305,45 @@ async fn counts_after_users_tag_and_follow(
     let author_kp = Keypair::random();
     let author_id = test.create_user(&author_kp, &profile("author")).await?;
     let post = short_post("Watcher:ConcurrentUsers:Post");
-    let (post_id, _) = test.create_post(&author_kp, &post).await?;
+    let (post_id, post_path) = test.create_post(&author_kp, &post).await?;
 
     let hs = PubkyId::from(test.testnet.create_random_homeserver().await?.public_key());
     Homeserver::new(hs.clone()).put_to_graph().await?;
+    // Each user with the paths of their tag and of their follow
+    let mut users = Vec::new();
     for _ in 0..6 {
-        let (user_kp, _) = user_on(test, &hs).await?;
+        let (user_kp, user_id) = user_on(test, &hs).await?;
         let tag = PubkyAppTag {
             uri: post_uri_builder(author_id.clone(), post_id.clone()),
             label: LABEL.to_string(),
             created_at: Utc::now().timestamp_millis(),
         };
-        test.put(&user_kp, &tag.hs_path(), tag).await?;
-        test.create_follow(&user_kp, &author_id).await?;
+        let tag_path = tag.hs_path();
+        test.put(&user_kp, &tag_path, tag).await?;
+        let follow_path = test.create_follow(&user_kp, &author_id).await?;
+        users.push((user_kp, user_id, [tag_path, follow_path]));
     }
 
+    // A queue of the run's own, due at once, so the retry below finds what the run queued
+    let retry_store = new_in_memory_store();
+    let due_at_once = InitialBackoff {
+        missing_dep_ms: 0,
+        transient_ms: 0,
+    };
+    let event_handler = test.event_processor_runner.event_handler.clone();
     Arc::new(KeyBasedEventProcessor {
-        homeserver_id: hs,
-        limit: 100,
-        users_per_request: DEFAULT_KEY_BASED_USERS_PER_REQUEST,
-        fetch_concurrency: 1,
-        handle_concurrency,
-        write_permits: WritePermits::new(handle_concurrency),
-        event_handler: test.event_processor_runner.event_handler.clone(),
-        client: test.event_processor_runner.client.clone(),
-        user_not_found_backoff: Arc::new(UserNotFoundBackoff::default()),
-        hs_blacklist: HsBlacklist::default(),
-        retry_scheduler: test.event_processor_runner.retry_scheduler.clone(),
+        retry_scheduler: Arc::new(RetryScheduler::new(retry_store.clone(), due_at_once)),
+        ..group_processor(test, &hs, event_handler.clone(), handle_concurrency)
+    })
+    .run()
+    .await
+    .map_err(|e| format!("{e:?}"))?;
+    Arc::new(RetryProcessor {
+        event_handler: event_handler.clone(),
         shutdown_rx: test.event_processor_runner.shutdown_rx.clone(),
-        user_resume_points: Arc::new(UserResumePoints::default()),
-        budget: KEY_BASED_RUN_BUDGET,
+        config: EventRetryConfig::default(),
+        store: retry_store,
+        write_permits: WritePermits::new(1),
     })
     .run()
     .await
@@ -262,11 +352,28 @@ async fn counts_after_users_tag_and_follow(
     let taggers = find_post_tag(&author_id, &post_id, LABEL)
         .await?
         .map_or(0, |tag| tag.taggers_count);
-    Ok(TagAndFollowCounts {
+    let counts = TagAndFollowCounts {
         taggers,
         post_tags: find_post_counts(&author_id, &post_id).await.tags,
         followers: find_user_counts(&author_id).await.followers,
-    })
+    };
+
+    // The six users delete their tag and their follow, and a run that handles them in turn
+    // reads the deletes
+    for (user_kp, _, paths) in &users {
+        for path in paths {
+            test.del(user_kp, path).await?;
+        }
+    }
+    Arc::new(group_processor(test, &hs, event_handler, 1))
+        .run()
+        .await
+        .map_err(|e| format!("{e:?}"))?;
+    delete_users(users.iter().map(|(_, user_id, _)| user_id)).await?;
+    test.cleanup_post(&author_kp, &post_path).await?;
+    test.cleanup_user(&author_kp).await?;
+
+    Ok(counts)
 }
 
 /// Users of one homeserver who tag the same post and follow the same user, handled four at

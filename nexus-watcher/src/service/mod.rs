@@ -25,17 +25,18 @@ use crate::events::retry::{RetryProcessor, RetryScheduler};
 use crate::events::{DefaultEventHandler, EventHandler};
 use crate::homeserver::{HomeserverClient, PubkyHomeserverClient};
 use crate::service::constants::DEFAULT_WATCHER_CONFIG_TOML;
+use crate::service::indexer::HsMapping;
 use crate::service::task_runner::task_results_into_result;
 use crate::NexusWatcherBuilder;
 use nexus_common::db::PubkyConnector;
 use nexus_common::file::ConfigLoader;
 use nexus_common::models::homeserver::Homeserver;
 use nexus_common::types::DynError;
-use nexus_common::WatcherConfig;
+use nexus_common::{PrimaryIndexing, WatcherConfig};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::watch::Receiver;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 pub struct NexusWatcher {}
 
@@ -91,6 +92,9 @@ impl NexusWatcher {
         debug!(?config, "Running NexusWatcher with ");
 
         Homeserver::persist_if_unknown(config.homeserver.clone()).await?;
+        if config.primary_indexing == PrimaryIndexing::Key {
+            warn_of_reading_the_primary_per_key(&config).await?;
+        }
 
         let primary_hs_monitoring_interval_ms = config.primary_hs_monitoring_interval_ms;
         let external_hs_monitoring_interval_ms = config.external_hs_monitoring_interval_ms;
@@ -168,6 +172,31 @@ impl NexusWatcher {
         info!("Nexus Watcher shut down gracefully");
         task_results_into_result(task_results)
     }
+}
+
+/// Warns at start of what [`PrimaryIndexing::Key`] does to a deployment that read the
+/// primary through its batch feed, while no migration seeds the per-user cursors, and of a
+/// moderator this mode does not read.
+async fn warn_of_reading_the_primary_per_key(config: &WatcherConfig) -> Result<(), DynError> {
+    warn!(
+        homeserver = %config.homeserver,
+        "primary_indexing = \"key\": only users bound to the primary homeserver are read, and \
+         each from their own cursor. A user with no stored cursor is read again from their \
+         first event: old follows and tags notify again, their lines are appended to \
+         /v0/events a second time, and a user late in the order waits for the pass. The batch \
+         cursor stays where it is, so going back to \"batch\" replays from it",
+    );
+
+    let moderator = HsMapping::stored(&config.moderation_id, &config.homeserver).await?;
+    if moderator.is_none() {
+        warn!(
+            moderation_id = %config.moderation_id,
+            "The moderator has no homeserver binding, so with primary_indexing = \"key\" \
+             their tags are not read and nothing is taken down until their key is ingested",
+        );
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]

@@ -125,11 +125,36 @@ impl KeyBasedEventProcessorRunner {
         write_permits: WritePermits,
         shutdown_rx: Receiver<bool>,
     ) -> Self {
+        Self::with_concurrency(
+            config,
+            usize::from(config.external_fetch_concurrency),
+            usize::from(config.external_handle_concurrency),
+            client,
+            event_handler,
+            retry_scheduler,
+            write_permits,
+            shutdown_rx,
+        )
+    }
+
+    /// Creates a runner as [`Self::new`] does, whose processors keep `fetch_concurrency`
+    /// requests in flight and handle `handle_concurrency` users at once.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn with_concurrency(
+        config: &WatcherConfig,
+        fetch_concurrency: usize,
+        handle_concurrency: usize,
+        client: Arc<dyn HomeserverClient>,
+        event_handler: Arc<dyn EventHandler>,
+        retry_scheduler: Arc<RetryScheduler>,
+        write_permits: WritePermits,
+        shutdown_rx: Receiver<bool>,
+    ) -> Self {
         Self {
             limit: config.key_based_events_limit,
             users_per_request: config.key_based_users_per_request,
-            fetch_concurrency: usize::from(config.external_fetch_concurrency),
-            handle_concurrency: usize::from(config.external_handle_concurrency),
+            fetch_concurrency,
+            handle_concurrency,
             write_permits,
             monitored_hs_limit: config.monitored_homeservers_limit,
             event_handler,
@@ -205,12 +230,7 @@ impl TEventProcessorRunner for KeyBasedEventProcessorRunner {
     }
 
     async fn post_run(&self, stats: RunAllProcessorsStats) -> ProcessedStats {
-        for individual_run_stat in &stats.stats {
-            let hs_id = &individual_run_stat.hs_id;
-            let duration = individual_run_stat.duration;
-            let status = &individual_run_stat.status;
-            debug!(homeserver = %hs_id, ?duration, ?status, "Event processor run completed");
-        }
+        log_each_run(&stats);
 
         let count_ok = stats.count_ok();
         let count_error = stats.count_error();
@@ -248,6 +268,16 @@ impl TEventProcessorRunner for KeyBasedEventProcessorRunner {
         }
 
         ProcessedStats(stats)
+    }
+}
+
+/// Logs each homeserver's run of a key-based tick: how long it took and how it ended.
+pub(super) fn log_each_run(stats: &RunAllProcessorsStats) {
+    for individual_run_stat in &stats.stats {
+        let hs_id = &individual_run_stat.hs_id;
+        let duration = individual_run_stat.duration;
+        let status = &individual_run_stat.status;
+        debug!(homeserver = %hs_id, ?duration, ?status, "Event processor run completed");
     }
 }
 

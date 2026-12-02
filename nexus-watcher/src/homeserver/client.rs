@@ -9,6 +9,7 @@ use nexus_common::models::user::{pkdns_record_of, PkdnsHomeserverResolver, Pkdns
 use nexus_common::WatcherConfig;
 use opentelemetry::metrics::Counter;
 use opentelemetry::{global, KeyValue};
+use pubky::errors::RequestError;
 use pubky::{EventCursor, Method, Pubky, PubkyResource, PublicKey};
 use pubky_social_specs::PubkyId;
 use tracing::{error, trace, warn};
@@ -27,7 +28,16 @@ const USER_EVENTS_429_BACKOFF_SECS: [u64; 3] = [1, 2, 3];
 /// The largest `limit` an `/events-stream` request can ask for. The homeserver reads it as
 /// a `u16` and caps nothing below that: it replays the events in pages (1,000 a query in
 /// `pubky-homeserver` 0.18) until it has sent `limit` of them.
-pub const MAX_EVENTS_STREAM_LIMIT: u16 = u16::MAX;
+pub(crate) const MAX_EVENTS_STREAM_LIMIT: u16 = u16::MAX;
+
+/// The largest event an `/events-stream` response may hold, so a homeserver cannot make a
+/// read hold events of any size. An event is its type, a `pubky://` URI whose path a
+/// homeserver caps at 972 bytes, a cursor and a content hash: about 1 KiB, far below this.
+const MAX_STREAM_EVENT_BYTES: usize = 64 * 1024;
+
+/// How the SDK's stream error starts when an event is over [`MAX_STREAM_EVENT_BYTES`]. The
+/// SDK (`pubky` 0.18) gives that error no type of its own.
+const SDK_EVENT_TOO_LARGE: &str = "SSE event exceeds the configured limit";
 
 /// Counter for events permanently rejected for exceeding a fetch size limit.
 static REJECTED: LazyLock<Counter<u64>> = LazyLock::new(|| {
@@ -201,13 +211,13 @@ impl PubkyHomeserverClient {
     }
 
     /// One `/events-stream` request for `users`, each from their own cursor, without
-    /// retries. `asked` names them in the log.
+    /// retries. `users_label` names them in the log.
     async fn fetch_stream_events(
         &self,
         hs: &PubkyId,
         users: &[(PublicKey, u64)],
         limit: u16,
-        asked: &str,
+        users_label: &str,
     ) -> Result<Vec<HsStreamEvent>, HsErrorKind> {
         let hs_pk = hs.to_public_key().map_err(HsErrorKind::malformed)?;
         let users = users
@@ -221,26 +231,28 @@ impl PubkyHomeserverClient {
             .add_users(users)
             .map_err(HsErrorKind::from_sdk)?
             .limit(limit)
+            .max_event_bytes(MAX_STREAM_EVENT_BYTES)
             .path("/pub/")
             .subscribe()
             .await
             .map_err(HsErrorKind::from_sdk)
             .inspect_err(|e| error!(error = %e, "Failed to subscribe to event stream"))?;
 
-        read_user_events(&mut stream, limit, hs, asked).await
+        read_user_events(&mut stream, limit, hs, users_label).await
     }
 }
 
-/// Reads at most `limit` events of an `/events-stream` response. A homeserver that holds
-/// the connection open once it has sent them is not waited for; one that has already sent
-/// more than asked is logged, and the excess dropped. Pubky uses SSE framing regardless of
-/// `EventStreamBuilder::live()`, so a failure after the response headers arrives as a
-/// stream item, which fails the read as a transport error.
+/// Reads at most `limit` events of an `/events-stream` response, for the users
+/// `users_label` names in the log. A homeserver that holds the connection open once it has
+/// sent them is not waited for; one that has already sent more than asked is logged, and
+/// the excess dropped. Pubky uses SSE framing regardless of `EventStreamBuilder::live()`,
+/// so a failure after the response headers arrives as a stream item, which fails the read:
+/// as too large for an event over [`MAX_STREAM_EVENT_BYTES`], else as a transport error.
 async fn read_user_events<S>(
     stream: &mut S,
     limit: u16,
     hs: &PubkyId,
-    asked: impl Display,
+    users_label: impl Display,
 ) -> Result<Vec<HsStreamEvent>, HsErrorKind>
 where
     S: Stream<Item = pubky::Result<pubky::Event>> + Unpin,
@@ -251,7 +263,7 @@ where
         let Some(result) = stream.next().await else {
             break;
         };
-        let event = result.map_err(HsErrorKind::transport)?;
+        let event = result.map_err(stream_failure)?;
         events.push(HsStreamEvent::from(event));
     }
 
@@ -260,7 +272,7 @@ where
         events.len() == limit && matches!(stream.next().now_or_never(), Some(Some(Ok(_))));
     if sent_more {
         error!(
-            %asked,
+            asked = %users_label,
             hs_pk = %hs,
             limit,
             "Event stream returned more than the requested limit; ignoring the excess"
@@ -268,6 +280,23 @@ where
     }
 
     Ok(events)
+}
+
+/// Classifies an error an `/events-stream` response gave in place of an event.
+fn stream_failure(error: pubky::Error) -> HsErrorKind {
+    let event_too_large = matches!(
+        &error,
+        pubky::Error::Request(RequestError::Validation { message })
+            if message.starts_with(SDK_EVENT_TOO_LARGE)
+    );
+    if !event_too_large {
+        return HsErrorKind::transport(error);
+    }
+
+    // The SDK stops reading the event at the cap, so all that is known of its size is
+    // that it is over it
+    let max = MAX_STREAM_EVENT_BYTES as u64;
+    HsErrorKind::TooLarge { got: max + 1, max }
 }
 
 #[async_trait::async_trait]
@@ -296,10 +325,10 @@ impl HomeserverClient for PubkyHomeserverClient {
         cursor: u64,
         limit: u16,
     ) -> Result<Vec<HsStreamEvent>, HsError> {
-        let asked = user.z32();
+        let users_label = user.z32();
         let users = [(user.clone(), cursor)];
-        user_events_with(hs, &asked, || {
-            self.fetch_stream_events(hs, &users, limit, &asked)
+        user_events_with(hs, &users_label, || {
+            self.fetch_stream_events(hs, &users, limit, &users_label)
         })
         .await
     }
@@ -310,9 +339,9 @@ impl HomeserverClient for PubkyHomeserverClient {
         users: &[(PublicKey, u64)],
         limit: u16,
     ) -> Result<Vec<HsStreamEvent>, HsError> {
-        let asked = format!("{} users", users.len());
-        user_events_with(hs, &asked, || {
-            self.fetch_stream_events(hs, users, limit, &asked)
+        let users_label = format!("{} users", users.len());
+        user_events_with(hs, &users_label, || {
+            self.fetch_stream_events(hs, users, limit, &users_label)
         })
         .await
     }
@@ -354,19 +383,19 @@ async fn poll_events_with(
         .map_err(|kind| HsError::new(hs, HsOp::PollEvents, kind))
 }
 
-/// Fetches the events of the users `asked` names with `fetch`, retrying while rate limited,
-/// and labels a failure as the `/events-stream` request's, which decides that it stops the
-/// homeserver's run.
+/// Fetches the events of the users `users_label` names with `fetch`, retrying while rate
+/// limited, and labels a failure as the `/events-stream` request's, which decides that it
+/// stops the homeserver's run.
 async fn user_events_with<F, Fut>(
     hs: &PubkyId,
-    asked: impl Display,
+    users_label: impl Display,
     fetch: F,
 ) -> Result<Vec<HsStreamEvent>, HsError>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<Vec<HsStreamEvent>, HsErrorKind>>,
 {
-    retry_rate_limited(asked, fetch)
+    retry_rate_limited(users_label, fetch)
         .await
         .map_err(|kind| HsError::new(hs, HsOp::UserEvents, kind))
 }
@@ -410,9 +439,12 @@ fn asked_of(hs: Option<&PubkyId>, resource: &PubkyResource) -> PubkyId {
 }
 
 /// Calls `fetch` and, while it is rate limited, again after each of
-/// [`USER_EVENTS_429_BACKOFF_SECS`]. Returns the last 429 once they run out. `asked` names
-/// in the log the users the fetch is for.
-async fn retry_rate_limited<T, F, Fut>(asked: impl Display, mut fetch: F) -> Result<T, HsErrorKind>
+/// [`USER_EVENTS_429_BACKOFF_SECS`]. Returns the last 429 once they run out. `users_label`
+/// names in the log the users the fetch is for.
+async fn retry_rate_limited<T, F, Fut>(
+    users_label: impl Display,
+    mut fetch: F,
+) -> Result<T, HsErrorKind>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<T, HsErrorKind>>,
@@ -428,7 +460,7 @@ where
         };
 
         warn!(
-            %asked, retry_after_secs = backoff_secs,
+            asked = %users_label, retry_after_secs = backoff_secs,
             "Homeserver rate-limited user event fetch; retrying",
         );
         tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
@@ -905,6 +937,28 @@ mod tests {
             .unwrap_err();
 
         assert!(matches!(kind, HsErrorKind::Transport(_)), "{kind:?}");
+    }
+
+    /// An event over the size cap fails the read as too large, in the error the SDK ends
+    /// the stream with.
+    #[tokio::test]
+    async fn user_event_over_the_size_cap_fails_the_read_as_too_large() {
+        let error = pubky::Error::from(RequestError::Validation {
+            message: format!(
+                "SSE event exceeds the configured limit of {MAX_STREAM_EVENT_BYTES} bytes"
+            ),
+        });
+        let user = pubky::Keypair::random().public_key();
+        let mut stream = futures::stream::iter([stream_event(1), Err(error)]);
+
+        let kind = read_user_events(&mut stream, 10, &hs_id(), &user)
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(kind, HsErrorKind::TooLarge { max, .. } if max == MAX_STREAM_EVENT_BYTES as u64),
+            "{kind:?}"
+        );
     }
 
     // --- user_events_with ---

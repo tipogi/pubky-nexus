@@ -137,9 +137,23 @@ pub struct WatcherConfig {
     /// error backs the primary off for at most [Self::primary_max_backoff_secs]. The primary
     /// takes no slot of [Self::monitored_homeservers_limit].
     ///
-    /// A user's cursor on the primary starts at 0, whatever the batch cursor reached: a
-    /// deployment that switches to `"key"` reads every user of the primary again from their
-    /// first event.
+    /// `"key"` reads only the users bound to the primary (a `HOSTED_BY` edge), so a user of
+    /// the primary is read only once Nexus knows their key. The batch feed reads every
+    /// event the primary has. A new user nobody follows, tags, mentions or ingests is not
+    /// indexed, and neither are the tags of [Self::moderation_id] while that key is not
+    /// bound.
+    ///
+    /// Switching a deployment to `"key"`: no migration seeds the per-user cursors, so a
+    /// user's cursor on the primary starts at 0, whatever the batch cursor reached, and
+    /// every user of the primary is read again from their first event. The graph ends the
+    /// same, but on the way:
+    /// - old follows and tags notify again;
+    /// - the line of every event is appended to `/v0/events` a second time;
+    /// - a user late in the order waits for the pass to reach them before their new events
+    ///   are read.
+    ///
+    /// The batch cursor does not move in this mode, so switching back to `"batch"` replays
+    /// from the old batch cursor: every event since the switch is handled again.
     #[serde(default)]
     pub primary_indexing: PrimaryIndexing,
 
@@ -148,9 +162,10 @@ pub struct WatcherConfig {
     #[serde(deserialize_with = "deserialize_events_limit")]
     pub events_limit: u16,
 
-    /// Events per user a key-based (external) homeserver is asked for per run. One request
-    /// reads [Self::key_based_users_per_request] users and asks for this many events for
-    /// each of them, as one limit over the whole response.
+    /// Events per user a homeserver is asked for in a key-based run: an external
+    /// homeserver's, and the primary's with [Self::primary_indexing] `"key"`. One request
+    /// reads up to [Self::key_based_users_per_request] users and asks for this many events
+    /// for each user in it, as one limit over the whole response.
     /// Must not exceed [MAX_KEY_BASED_EVENTS_LIMIT].
     #[serde(
         default = "default_key_based_events_limit",
@@ -158,7 +173,8 @@ pub struct WatcherConfig {
     )]
     pub key_based_events_limit: u16,
 
-    /// Users read per `/events-stream` request in a key-based run.
+    /// Users read per `/events-stream` request in a key-based run, an external homeserver's
+    /// or the primary's.
     /// Must not exceed [MAX_KEY_BASED_USERS_PER_REQUEST].
     #[serde(
         default = "default_key_based_users_per_request",
@@ -170,7 +186,7 @@ pub struct WatcherConfig {
     /// homeserver. At least 1.
     #[serde(
         default = "default_external_fetch_concurrency",
-        deserialize_with = "deserialize_external_fetch_concurrency"
+        deserialize_with = "deserialize_at_least_one"
     )]
     pub external_fetch_concurrency: u16,
 
@@ -179,20 +195,25 @@ pub struct WatcherConfig {
     /// At least 1.
     #[serde(
         default = "default_external_handle_concurrency",
-        deserialize_with = "deserialize_external_handle_concurrency"
+        deserialize_with = "deserialize_at_least_one"
     )]
     pub external_handle_concurrency: u16,
 
-    /// Users and retried events the whole watcher writes to Neo4j and Redis at once,
-    /// however many runs are going: a user with new events holds one permit while their
-    /// batch is handled, and the retry processor one per event. At least 1.
+    /// Writers the watcher's key-based runs and its retry processor have at once, however
+    /// many runs are going: a user with new events holds one permit while their batch is
+    /// handled, and the retry processor one per event. At least 1. The batch read of the
+    /// primary ([Self::primary_indexing] `"batch"`) takes no permit, so it is outside this
+    /// cap.
     ///
-    /// Size it for the Neo4j pool, which holds 16 connections. `nexusd run` starts the
-    /// API, the watcher and the jobs in one process, on one pool, so the default of 8
-    /// leaves the other 8 for API reads, the planning of a run and the resolver.
+    /// A permit is a writer, not a database connection: one writer may hold more than one
+    /// connection at a time. Size it with the Neo4j pool in mind. That pool has 16
+    /// connections, the neo4rs default, which Nexus does not change, and `nexusd run`
+    /// starts the API, the watcher and the jobs in one process, on that one pool: writers
+    /// that fill it leave API reads waiting. The Redis pool is separate, and holds twice
+    /// the CPU cores (the deadpool default).
     #[serde(
         default = "default_write_permits",
-        deserialize_with = "deserialize_write_permits"
+        deserialize_with = "deserialize_at_least_one"
     )]
     pub write_permits: u16,
 
@@ -200,7 +221,7 @@ pub struct WatcherConfig {
     /// [Self::primary_indexing] `"key"`. At least 1.
     #[serde(
         default = "default_primary_fetch_concurrency",
-        deserialize_with = "deserialize_primary_fetch_concurrency"
+        deserialize_with = "deserialize_at_least_one"
     )]
     pub primary_fetch_concurrency: u16,
 
@@ -209,7 +230,7 @@ pub struct WatcherConfig {
     /// other, and [Self::write_permits] still caps the writers. At least 1.
     #[serde(
         default = "default_primary_handle_concurrency",
-        deserialize_with = "deserialize_primary_handle_concurrency"
+        deserialize_with = "deserialize_at_least_one"
     )]
     pub primary_handle_concurrency: u16,
 
@@ -382,34 +403,12 @@ fn deserialize_key_based_users_per_request<'de, D: Deserializer<'de>>(
     )
 }
 
-fn deserialize_external_fetch_concurrency<'de, D: Deserializer<'de>>(
-    d: D,
-) -> Result<u16, D::Error> {
-    check_limit(u16::deserialize(d)?, "external_fetch_concurrency", u16::MAX)
-}
-
-fn deserialize_external_handle_concurrency<'de, D: Deserializer<'de>>(
-    d: D,
-) -> Result<u16, D::Error> {
-    check_limit(
-        u16::deserialize(d)?,
-        "external_handle_concurrency",
-        u16::MAX,
-    )
-}
-
-fn deserialize_write_permits<'de, D: Deserializer<'de>>(d: D) -> Result<u16, D::Error> {
-    check_limit(u16::deserialize(d)?, "write_permits", u16::MAX)
-}
-
-fn deserialize_primary_fetch_concurrency<'de, D: Deserializer<'de>>(d: D) -> Result<u16, D::Error> {
-    check_limit(u16::deserialize(d)?, "primary_fetch_concurrency", u16::MAX)
-}
-
-fn deserialize_primary_handle_concurrency<'de, D: Deserializer<'de>>(
-    d: D,
-) -> Result<u16, D::Error> {
-    check_limit(u16::deserialize(d)?, "primary_handle_concurrency", u16::MAX)
+/// For a concurrency setting or the write permits: any count but 0.
+fn deserialize_at_least_one<'de, D: Deserializer<'de>>(d: D) -> Result<u16, D::Error> {
+    match u16::deserialize(d)? {
+        0 => Err(D::Error::custom("must be at least 1")),
+        value => Ok(value),
+    }
 }
 
 fn deserialize_nonzero_interval_ms<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
