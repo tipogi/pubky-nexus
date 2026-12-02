@@ -49,7 +49,7 @@ impl HsEventProcessorRunner {
             client,
             resolver,
             shutdown_rx,
-            primary_homeserver: config.homeserver.clone(),
+            primary_homeserver: PubkyId::from(config.homeserver.clone()),
             retry_scheduler,
         }
     }

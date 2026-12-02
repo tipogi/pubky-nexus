@@ -114,7 +114,7 @@ impl KeyBasedEventProcessorRunner {
             event_handler,
             client,
             shutdown_rx,
-            primary_homeserver: config.homeserver.clone(),
+            primary_homeserver: PubkyId::from(config.homeserver.clone()),
             hs_blacklist: HsBlacklist::from_config(&config.stack),
             backoff: HomeserverBackoff::from_config(config),
             user_not_found_backoff: Arc::new(UserNotFoundBackoff::default()),

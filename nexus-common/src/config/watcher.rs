@@ -1,9 +1,10 @@
 use super::file::ConfigLoader;
 use super::{default_stack, FeaturesConfig, StackConfig};
 use async_trait::async_trait;
+use pubky::PublicKey;
 use pubky_social_specs::legacy_v0::VALIDATION_LIMITS;
 use pubky_social_specs::PubkyId;
-use serde::{de::Error, Deserialize, Deserializer, Serialize};
+use serde::{de::Error, Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt::Debug;
 
 // Testnet homeserver key
@@ -96,8 +97,13 @@ impl Default for EventRetryConfig {
 /// Configuration settings for the Nexus Watcher service
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct WatcherConfig {
-    /// Default, prioritized homeserver
-    pub homeserver: PubkyId,
+    /// Default, prioritized homeserver. Read and written as its bare z-base-32 key; a value
+    /// that is no public key fails the config load.
+    #[serde(
+        serialize_with = "serialize_homeserver",
+        deserialize_with = "deserialize_homeserver"
+    )]
+    pub homeserver: PublicKey,
 
     /// Maximum number of events to fetch per run from the primary homeserver.
     /// Must not exceed [MAX_EVENTS_LIMIT].
@@ -183,8 +189,8 @@ impl Default for WatcherConfig {
     /// This implementation is not secure as it may panic if the homeserver
     /// identifier fails to parse, but it ensures a valid initial state
     fn default() -> Self {
-        let homeserver = PubkyId::try_from(HOMESERVER_PUBKY)
-            .expect("Hardcoded homeserver should be a valid pubky id");
+        let homeserver = PublicKey::try_from_z32(HOMESERVER_PUBKY)
+            .expect("Hardcoded homeserver should be a valid public key");
         let moderation_id = PubkyId::try_from(DEFAULT_MODERATION_ID)
             .expect("Hardcoded default moderation should be a valid pubky id");
         Self {
@@ -219,6 +225,20 @@ fn default_external_hs_monitoring_interval_ms() -> u64 {
 
 fn default_key_based_events_limit() -> u16 {
     DEFAULT_KEY_BASED_EVENTS_LIMIT
+}
+
+/// Writes the primary homeserver as its bare z-base-32 key, the form the config file holds.
+fn serialize_homeserver<S: Serializer>(hs_pubkey: &PublicKey, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(&hs_pubkey.z32())
+}
+
+/// Reads the primary homeserver from the same text a [`PubkyId`] accepts, which must also be a
+/// public key.
+fn deserialize_homeserver<'de, D: Deserializer<'de>>(d: D) -> Result<PublicKey, D::Error> {
+    let hs_id = PubkyId::deserialize(d)?;
+    hs_id
+        .to_public_key()
+        .map_err(|e| D::Error::custom(format!("homeserver {hs_id} is no public key: {e}")))
 }
 
 fn deserialize_events_limit<'de, D: Deserializer<'de>>(d: D) -> Result<u16, D::Error> {
