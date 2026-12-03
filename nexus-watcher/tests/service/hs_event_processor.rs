@@ -10,7 +10,7 @@ use nexus_common::utils::test_utils::{default_ingestor_tests, random_pk, random_
 use nexus_common::WatcherConfig;
 use nexus_watcher::errors::{EventProcessorError, HsRequestError};
 use nexus_watcher::events::retry::{IndexKey, InitialBackoff, RetryScheduler, RetryStore};
-use nexus_watcher::events::{DefaultEventHandler, Event, EventHandler};
+use nexus_watcher::events::{DefaultEventHandler, Event, Handler};
 use nexus_watcher::service::{HsEventProcessor, Run, RunError};
 use pubky::{Keypair, PublicKey};
 use pubky_social_specs::legacy_v0::traits::{HashId, TimestampId};
@@ -19,7 +19,7 @@ use pubky_social_specs::legacy_v0::{
 };
 use pubky_social_specs::PubkyId;
 use pubky_watcher::run::{EventLineOutcome, FromEventLine};
-use pubky_watcher::HsErrorKind;
+use pubky_watcher::{EventHandler, HsErrorKind};
 use tokio::sync::watch;
 
 use crate::event_processor::utils::default_moderation_tests;
@@ -83,7 +83,7 @@ async fn create_user_hosted_on(user_id: &str, hs_id: Option<&str>) {
 /// calling `process_event_lines` directly with constructed event lines.
 fn build_processor(
     store: Arc<dyn RetryStore>,
-    event_handler: Arc<dyn EventHandler>,
+    event_handler: Arc<Handler>,
     shutdown_rx: watch::Receiver<bool>,
 ) -> Arc<HsEventProcessor> {
     build_processor_with_client(
@@ -98,7 +98,7 @@ fn build_processor(
 fn build_processor_with_client(
     client: MockHomeserverClient,
     store: Arc<dyn RetryStore>,
-    event_handler: Arc<dyn EventHandler>,
+    event_handler: Arc<Handler>,
     shutdown_rx: watch::Receiver<bool>,
 ) -> Arc<HsEventProcessor> {
     let retry_scheduler = Arc::new(RetryScheduler::new(
@@ -133,7 +133,7 @@ fn build_processor_with_client(
 async fn build_processor_at_cursor(
     cursor: u64,
     store: Arc<dyn RetryStore>,
-    event_handler: Arc<dyn EventHandler>,
+    event_handler: Arc<Handler>,
     shutdown_rx: watch::Receiver<bool>,
 ) -> Result<Arc<HsEventProcessor>> {
     build_processor_at_cursor_with_client(
@@ -151,7 +151,7 @@ async fn build_processor_at_cursor_with_client(
     cursor: u64,
     client: MockHomeserverClient,
     store: Arc<dyn RetryStore>,
-    event_handler: Arc<dyn EventHandler>,
+    event_handler: Arc<Handler>,
     shutdown_rx: watch::Receiver<bool>,
 ) -> Result<Arc<HsEventProcessor>> {
     let hs_pubkey = random_pk();
@@ -188,7 +188,7 @@ async fn build_processor_at_cursor_with_client(
 /// the queue the scheduler writes.
 fn processor_with_client(
     homeserver: Homeserver,
-    event_handler: Arc<dyn EventHandler>,
+    event_handler: Arc<Handler>,
     client: Arc<MockHomeserverClient>,
     store: Arc<dyn RetryStore>,
 ) -> Arc<HsEventProcessor> {
@@ -1067,7 +1067,7 @@ async fn test_run_polls_and_fetches_through_the_client() -> Result<()> {
     );
     let files = tempfile::TempDir::new()?;
     let store = new_in_memory_store();
-    let event_handler: Arc<dyn EventHandler> = Arc::new(DefaultEventHandler::new(
+    let event_handler: Arc<Handler> = Arc::new(DefaultEventHandler::new(
         default_moderation_tests(),
         default_ingestor_tests(),
         client.clone(),

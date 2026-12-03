@@ -1,7 +1,7 @@
 use super::{Cycle, HomeserverBackoff, UserNotFoundBackoff, UserResumePoints};
 use crate::errors::EventProcessorError;
 use crate::events::retry::RetryScheduler;
-use crate::events::{Event, EventHandler};
+use crate::events::{Event, Handler};
 use crate::service::indexer::{KeyBasedEventProcessor, NexusEventProcessor};
 use crate::service::stats::{CycleReport, CycleStats, TurnStatus};
 use crate::service::KEY_BASED_RUN_BUDGET;
@@ -73,7 +73,7 @@ pub struct KeyBasedEventProcessorRunner {
     /// See [WatcherConfig::monitored_homeservers_limit]
     pub monitored_hs_limit: usize,
 
-    pub event_handler: Arc<dyn EventHandler>,
+    pub event_handler: Arc<Handler>,
     /// Client the processors this runner builds read users' event streams through
     pub client: Arc<dyn StreamReader>,
     pub shutdown_rx: Receiver<bool>,
@@ -105,7 +105,7 @@ impl KeyBasedEventProcessorRunner {
     pub fn new(
         config: &WatcherConfig,
         client: Arc<dyn StreamReader>,
-        event_handler: Arc<dyn EventHandler>,
+        event_handler: Arc<Handler>,
         retry_scheduler: Arc<RetryScheduler>,
         shutdown_rx: Receiver<bool>,
     ) -> Self {

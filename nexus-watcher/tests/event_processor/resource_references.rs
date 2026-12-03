@@ -1024,7 +1024,7 @@ async fn put_after_an_interrupted_delete_publishes_its_references_again() -> Res
 fn spawn_event_line(
     line: String,
     hs_pubkey: pubky::PublicKey,
-    handler: std::sync::Arc<dyn nexus_watcher::events::EventHandler>,
+    handler: std::sync::Arc<nexus_watcher::events::Handler>,
 ) -> tokio::task::JoinHandle<Result<(), nexus_watcher::EventProcessorError>> {
     tokio::spawn(async move { retrieve_and_handle_event_line(&line, &hs_pubkey, handler).await })
 }

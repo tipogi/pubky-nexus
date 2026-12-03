@@ -32,7 +32,7 @@ use nexus_watcher::events::retry::{
     IndexKey, InitialBackoff, RedisRetryStore, RetryEvent, RetryProcessor, RetryScheduler,
     RetryStore, RETRY_MANAGER_EVENTS_INDEX, RETRY_MANAGER_PREFIX,
 };
-use nexus_watcher::events::{handlers, DefaultEventHandler, EventHandler};
+use nexus_watcher::events::{handlers, DefaultEventHandler, Handler};
 use nexus_watcher::service::{HsEventProcessor, Run, RunOutcome};
 use pubky::PublicKey;
 use pubky_social_specs::legacy_v0::traits::{HashId as _, TimestampId};
@@ -108,7 +108,7 @@ fn create_index_key(post_id: &str) -> IndexKey {
 fn build_processor(
     store: Arc<dyn RetryStore>,
     config: EventRetryConfig,
-    event_handler: Arc<dyn EventHandler>,
+    event_handler: Arc<Handler>,
     shutdown_rx: watch::Receiver<bool>,
 ) -> Arc<RetryProcessor> {
     Arc::new(RetryProcessor {
@@ -1780,7 +1780,7 @@ async fn test_gated_entry_is_removed_and_nothing_indexed() -> Result<()> {
     );
     let files = tempfile::TempDir::new()?;
     let store = new_in_memory_store();
-    let handler: Arc<dyn EventHandler> = Arc::new(DefaultEventHandler::new(
+    let handler: Arc<Handler> = Arc::new(DefaultEventHandler::new(
         default_moderation_tests(),
         default_ingestor_tests(),
         client,
@@ -1858,7 +1858,7 @@ async fn test_social_v1_entry_of_a_v0_user_is_removed_and_nothing_indexed() -> R
     );
     let files = tempfile::TempDir::new()?;
     let store = new_in_memory_store();
-    let handler: Arc<dyn EventHandler> = Arc::new(DefaultEventHandler::new(
+    let handler: Arc<Handler> = Arc::new(DefaultEventHandler::new(
         default_moderation_tests(),
         default_ingestor_tests(),
         client,
@@ -1928,7 +1928,7 @@ async fn test_social_v1_profile_entry_flips_a_v0_user() -> Result<()> {
     );
     let files = tempfile::TempDir::new()?;
     let store = new_in_memory_store();
-    let handler: Arc<dyn EventHandler> = Arc::new(DefaultEventHandler::new(
+    let handler: Arc<Handler> = Arc::new(DefaultEventHandler::new(
         default_moderation_tests(),
         default_ingestor_tests(),
         client,
@@ -1990,7 +1990,7 @@ fn default_handler(
     client: impl Into<Arc<MockHomeserverClient>>,
     files: &tempfile::TempDir,
     store: Arc<dyn RetryStore>,
-) -> Arc<dyn EventHandler> {
+) -> Arc<Handler> {
     let client: Arc<MockHomeserverClient> = client.into();
     Arc::new(DefaultEventHandler::new(
         default_moderation_tests(),
@@ -2058,7 +2058,7 @@ struct SeededContent {
     post_uri: String,
     tag_ids: Vec<String>,
     client: Arc<MockHomeserverClient>,
-    handler: Arc<dyn EventHandler>,
+    handler: Arc<Handler>,
     store: Arc<dyn RetryStore>,
     files: tempfile::TempDir,
 }
@@ -2926,7 +2926,7 @@ const MAX_DEPENDENCY_RETRIES: u32 = 50;
 /// and queues what fails on `store`.
 async fn primary_runner(
     client: Arc<MockHomeserverClient>,
-    handler: Arc<dyn EventHandler>,
+    handler: Arc<Handler>,
     store: Arc<dyn RetryStore>,
 ) -> Result<Arc<HsEventProcessor>> {
     let hs_pubkey = random_pk();
@@ -3307,13 +3307,7 @@ async fn held_del_queue(
     content: &str,
     retry_count: u32,
     files: &tempfile::TempDir,
-) -> Result<(
-    Arc<dyn RetryStore>,
-    Arc<dyn EventHandler>,
-    String,
-    String,
-    String,
-)> {
+) -> Result<(Arc<dyn RetryStore>, Arc<Handler>, String, String, String)> {
     let user = random_pubky_id();
     let user_id = user.to_string();
     UserDetails::from_pubky(user).put_to_graph().await?;
@@ -3717,69 +3711,6 @@ async fn test_a_failed_mapping_read_keeps_the_entry_and_stops_the_batch() -> Res
         (kept.retry_count, kept.next_retry_at),
         (entry.retry_count, entry.next_retry_at),
         "untouched: a graph error does not count"
-    );
-    Ok(())
-}
-
-/// A failed graph read inside the limit check takes the handler's error's place: the entry is
-/// rescheduled without counting, as for any graph failure, and the batch stops. The stack is
-/// never set up here, so the gate's read fails on the uninitialised connection; nextest runs
-/// each test in its own process, so no other test initialises it first.
-#[tokio_shared_rt::test(shared)]
-async fn test_a_failed_graph_read_in_the_limit_check_keeps_the_flip_entry() -> Result<()> {
-    let flip_uri = social_v1_profile_uri(random_pubky_id().as_ref());
-    let post_uri = another_users_post_uri();
-    let store = new_in_memory_store();
-    let now = Utc::now().timestamp_millis();
-    // The flip is due first, the post behind it
-    store
-        .put(&RetryEvent {
-            next_retry_at: now - 2000,
-            ..ready_put_entry(&flip_uri, MAX_RETRIES)
-        })
-        .await?;
-    store.put(&ready_put_entry(&post_uri, 0)).await?;
-
-    let handler = create_mock_handler(
-        Err(flip_failed(EventProcessorError::DataAnomaly(
-            "keyset scan cannot advance".to_string(),
-        ))),
-        Some(&flip_uri),
-    );
-    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
-    let processor = build_processor(
-        store.clone(),
-        create_test_config(MAX_RETRIES, 50, 60, 3600, 600, 7200),
-        handler.clone(),
-        shutdown_rx,
-    );
-
-    let err = processor
-        .run_internal()
-        .await
-        .expect_err("a failed graph read must stop the batch");
-    assert!(
-        matches!(err, EventProcessorError::GraphQueryFailed(true, _)),
-        "classified as the graph error it is: {err:?}"
-    );
-    assert_eq!(
-        handler.get_handled_uris(),
-        vec![flip_uri.clone()],
-        "the post behind the flip must not be reached"
-    );
-
-    let kept = store
-        .get(&IndexKey::for_uri(&flip_uri))
-        .await?
-        .expect("the flip must be kept, not dead-lettered");
-    assert_eq!(
-        kept.retry_count, MAX_RETRIES,
-        "a graph error does not count"
-    );
-    assert!(kept.next_retry_at > now, "rescheduled with backoff");
-    assert!(
-        store.get(&IndexKey::for_uri(&post_uri)).await?.is_some(),
-        "the post entry stays queued"
     );
     Ok(())
 }

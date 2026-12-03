@@ -13,7 +13,7 @@ use nexus_common::models::user::{set_user_homeserver, Epoch, UserDetails};
 use nexus_common::types::DynError;
 use nexus_common::utils::test_utils::{default_ingestor_tests, random_pubky_id};
 use nexus_watcher::events::retry::{InitialBackoff, RedisRetryStore, RetryScheduler, RetryStore};
-use nexus_watcher::events::{DefaultEventHandler, EventHandler};
+use nexus_watcher::events::{DefaultEventHandler, Handler};
 use nexus_watcher::service::runner::{HomeserverBackoff, UserNotFoundBackoff, UserResumePoints};
 use nexus_watcher::service::{Cycle, KeyBasedEventProcessorRunner, KEY_BASED_RUN_BUDGET};
 use pubky::PublicKey;
@@ -28,7 +28,7 @@ async fn test_event_processor_runner_primary_homeserver_excluded() -> Result<(),
 
     let client = Arc::new(MockHomeserverClient::default());
     let store: Arc<dyn RetryStore> = Arc::new(RedisRetryStore::new());
-    let event_handler: Arc<dyn EventHandler> = Arc::new(DefaultEventHandler::new(
+    let event_handler: Arc<Handler> = Arc::new(DefaultEventHandler::new(
         default_moderation_tests(),
         default_ingestor_tests(),
         client.clone(),
@@ -80,7 +80,7 @@ async fn test_event_processor_runner_blacklisted_homeserver_excluded() -> Result
 
     let client = Arc::new(MockHomeserverClient::default());
     let store: Arc<dyn RetryStore> = Arc::new(RedisRetryStore::new());
-    let event_handler: Arc<dyn EventHandler> = Arc::new(DefaultEventHandler::new(
+    let event_handler: Arc<Handler> = Arc::new(DefaultEventHandler::new(
         default_moderation_tests(),
         default_ingestor_tests(),
         client.clone(),

@@ -24,7 +24,7 @@ use super::homeserver::HsMapping;
 const USER_EVENTS_PATH: &str = "/pub/";
 use super::{event_span, handle_error, Run, RunOutcome};
 use crate::events::retry::RetryScheduler;
-use crate::events::EventHandler;
+use crate::events::Handler;
 use crate::service::runner::{UserNotFoundBackoff, UserResumePoints};
 use crate::service::user_hs_resolver;
 use crate::service::KEY_BASED_SLOW_RUN_MARGIN;
@@ -52,7 +52,7 @@ pub struct KeyBasedEventProcessor {
     /// Bounds execution time per user, preventing timeout and starvation.
     pub limit: u16,
 
-    pub event_handler: Arc<dyn EventHandler>,
+    pub event_handler: Arc<Handler>,
     pub client: Arc<dyn StreamReader>,
     pub user_not_found_backoff: Arc<UserNotFoundBackoff>,
 

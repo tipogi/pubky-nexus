@@ -16,7 +16,7 @@ use nexus_common::WatcherConfig;
 use nexus_watcher::errors::{EventProcessorError, HsRequestError};
 use nexus_watcher::events::retry::{InitialBackoff, RetryScheduler};
 use nexus_watcher::events::Event;
-use nexus_watcher::events::EventHandler;
+use nexus_watcher::events::Handler;
 use nexus_watcher::service::indexer::{KeyBasedEventProcessor, Run, RunError};
 use nexus_watcher::service::runner::{UserNotFoundBackoff, UserResumePoints};
 use nexus_watcher::service::stats::TurnStatus;
@@ -24,7 +24,8 @@ use nexus_watcher::service::{Cycle, KeyBasedEventProcessorRunner, KEY_BASED_RUN_
 use pubky::{EventCursor, Keypair, PubkyResource, PublicKey};
 use pubky_social_specs::PubkyId;
 use pubky_watcher::{
-    EventType, FeedReader, HsError, HsErrorKind, ResourceReader, StreamEvent, StreamReader,
+    EventHandler, EventType, FeedReader, HsError, HsErrorKind, ResourceReader, StreamEvent,
+    StreamReader,
 };
 use tokio::sync::watch;
 
@@ -468,7 +469,7 @@ struct CountingHandler {
 }
 
 #[async_trait::async_trait]
-impl EventHandler for CountingHandler {
+impl EventHandler<Event, EventProcessorError> for CountingHandler {
     async fn handle(
         &self,
         _event: &Event,
@@ -1375,7 +1376,7 @@ fn runner(source: Arc<MockHomeserverClient>) -> KeyBasedEventProcessorRunner {
 
 fn processor(
     homeserver: Homeserver,
-    handler: Arc<dyn EventHandler>,
+    handler: Arc<Handler>,
     source: Arc<MockHomeserverClient>,
 ) -> Arc<KeyBasedEventProcessor> {
     let (_shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -1394,7 +1395,7 @@ fn processor(
 /// the per-run processors a test rebuilds (mirroring the long-lived runner backoff).
 fn processor_with_backoff(
     homeserver: Homeserver,
-    handler: Arc<dyn EventHandler>,
+    handler: Arc<Handler>,
     source: Arc<MockHomeserverClient>,
     user_not_found_backoff: Arc<UserNotFoundBackoff>,
 ) -> Arc<KeyBasedEventProcessor> {
@@ -1412,7 +1413,7 @@ fn processor_with_backoff(
 
 fn processor_with_limit(
     homeserver: Homeserver,
-    handler: Arc<dyn EventHandler>,
+    handler: Arc<Handler>,
     source: Arc<MockHomeserverClient>,
     limit: u16,
 ) -> Arc<KeyBasedEventProcessor> {
@@ -1430,7 +1431,7 @@ fn processor_with_limit(
 
 fn processor_with_shutdown(
     homeserver: Homeserver,
-    handler: Arc<dyn EventHandler>,
+    handler: Arc<Handler>,
     source: Arc<MockHomeserverClient>,
     shutdown_rx: watch::Receiver<bool>,
 ) -> Arc<KeyBasedEventProcessor> {
@@ -1447,7 +1448,7 @@ fn processor_with_shutdown(
 
 fn processor_with_budget(
     homeserver: Homeserver,
-    handler: Arc<dyn EventHandler>,
+    handler: Arc<Handler>,
     source: Arc<MockHomeserverClient>,
     budget: Duration,
 ) -> KeyBasedEventProcessor {
@@ -1468,7 +1469,7 @@ fn processor_with_budget(
 
 fn processor_with_options(
     homeserver: Homeserver,
-    handler: Arc<dyn EventHandler>,
+    handler: Arc<Handler>,
     source: Arc<MockHomeserverClient>,
     limit: u16,
     shutdown_rx: watch::Receiver<bool>,
@@ -1580,7 +1581,7 @@ impl ShutdownOnFirstHandle {
 }
 
 #[async_trait::async_trait]
-impl EventHandler for ShutdownOnFirstHandle {
+impl EventHandler<Event, EventProcessorError> for ShutdownOnFirstHandle {
     async fn handle(
         &self,
         _event: &Event,

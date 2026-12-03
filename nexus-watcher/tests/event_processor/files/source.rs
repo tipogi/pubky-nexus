@@ -13,7 +13,7 @@ use nexus_common::models::user::UserIngestor;
 use nexus_common::utils::test_utils::{random_pk, random_pubky_id};
 use nexus_watcher::events::retry::event::RetryEvent;
 use nexus_watcher::events::retry::{IndexKey, RetryScheduler};
-use nexus_watcher::events::{DefaultEventHandler, EventHandler};
+use nexus_watcher::events::{DefaultEventHandler, Handler};
 use nexus_watcher::EventProcessorError;
 use pubky::{Keypair, PublicKey};
 use pubky_social_specs::legacy_v0::traits::{HasIdPath, HashId, TimestampId};
@@ -101,7 +101,7 @@ async fn handle_delivered_over_mock(
     );
     // The mock answers the lookup of the blob owner's homeserver too: none published, so the
     // blacklist check passes and the handler goes on to the blob.
-    let handler: Arc<dyn EventHandler> = Arc::new(DefaultEventHandler::new(
+    let handler: Arc<Handler> = Arc::new(DefaultEventHandler::new(
         default_moderation_tests(),
         Arc::new(UserIngestor::new([], client.clone())),
         client.clone(),
