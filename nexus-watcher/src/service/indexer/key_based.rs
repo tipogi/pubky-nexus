@@ -14,7 +14,7 @@ use opentelemetry::{global, KeyValue};
 use pubky::{EventCursor, PublicKey};
 use pubky_social_specs::PubkyId;
 use pubky_watcher::protocol::{check_stream_cursors, check_stream_user_pubkey};
-use pubky_watcher::{HsOp, ProtocolViolation, StreamEvent, StreamReader};
+use pubky_watcher::{ProtocolViolation, StreamEvent, StreamReader};
 use tokio::sync::watch::Receiver;
 use tracing::{debug, error, info, warn};
 
@@ -22,9 +22,9 @@ use super::homeserver::HsMapping;
 
 /// The paths a user's stream is read under: everything they publish.
 const USER_EVENTS_PATH: &str = "/pub/";
-use super::{event_span, handle_error, homeserver_public_key, Run, RunOutcome};
+use super::{event_span, handle_error, Run, RunOutcome};
 use crate::events::retry::RetryScheduler;
-use crate::events::EventHandler;
+use crate::events::Handler;
 use crate::service::runner::{UserNotFoundBackoff, UserResumePoints};
 use crate::service::user_hs_resolver;
 use crate::service::KEY_BASED_SLOW_RUN_MARGIN;
@@ -43,14 +43,16 @@ static OUT_OF_ORDER_CURSOR_EXTERNAL_HS: LazyLock<Counter<u64>> = LazyLock::new(|
 /// Event processor for third-party (external) HSs, where the user-specific `/events-stream`
 /// endpoint is used
 pub struct KeyBasedEventProcessor {
-    /// The HS endpoint this processor fetches events from
-    pub homeserver_id: PubkyId,
+    /// The HS endpoint this processor fetches events from, for the calls to it
+    pub hs_pubkey: PublicKey,
+    /// [`Self::hs_pubkey`] as text, for Nexus's own data
+    pub hs_id: PubkyId,
 
     /// Max events the homeserver will send before closing the stream.
     /// Bounds execution time per user, preventing timeout and starvation.
     pub limit: u16,
 
-    pub event_handler: Arc<dyn EventHandler>,
+    pub event_handler: Arc<Handler>,
     pub client: Arc<dyn StreamReader>,
     pub user_not_found_backoff: Arc<UserNotFoundBackoff>,
 
@@ -81,13 +83,13 @@ impl Run<Event, EventProcessorError> for KeyBasedEventProcessor {
         "KeyBasedEventProcessor"
     }
 
-    fn hs_pubkey(&self) -> &str {
-        self.homeserver_id.as_ref()
+    fn hs_pubkey(&self) -> &PublicKey {
+        &self.hs_pubkey
     }
 
     /// The handler stores the line with the key of the homeserver the event was read from.
     async fn handle(&self, event: &Event) -> Result<(), EventProcessorError> {
-        self.event_handler.handle(event, &self.homeserver_id).await
+        self.event_handler.handle(event, &self.hs_pubkey).await
     }
 
     async fn handle_error(
@@ -95,13 +97,7 @@ impl Run<Event, EventProcessorError> for KeyBasedEventProcessor {
         event: &Event,
         error: EventProcessorError,
     ) -> Result<(), EventProcessorError> {
-        handle_error(
-            event,
-            error,
-            Some(&self.retry_scheduler),
-            &self.homeserver_id,
-        )
-        .await
+        handle_error(event, error, Some(&self.retry_scheduler), &self.hs_id).await
     }
 
     fn event_span(&self, event: &Event) -> tracing::Span {
@@ -109,7 +105,7 @@ impl Run<Event, EventProcessorError> for KeyBasedEventProcessor {
     }
 
     async fn run_internal(self: Arc<Self>) -> Result<RunOutcome, EventProcessorError> {
-        let hs_id = self.homeserver_id.to_string();
+        let hs_id = self.hs_id.to_string();
 
         // Blacklisted HSs must never be indexed. The runner already excludes
         // them from `homeservers`, so reaching here is unexpected.
@@ -118,9 +114,6 @@ impl Run<Event, EventProcessorError> for KeyBasedEventProcessor {
             return Err(EventProcessorError::HsBlacklisted { hs_id });
         }
 
-        // A format-valid id need not be a curve point, and then no user's stream on it can
-        // be read. That never changes, so the run stops here instead of failing every user.
-        let hs_pk = homeserver_public_key(&self.homeserver_id, HsOp::ReadStream)?;
         let deadline = Instant::now() + self.budget;
 
         let mut users = self
@@ -136,16 +129,16 @@ impl Run<Event, EventProcessorError> for KeyBasedEventProcessor {
         info!(user_count = users.len(), "Found users");
         self.user_resume_points.order(&hs_id, &mut users).await;
 
-        for (index, (user_pk, cursor)) in users.iter().enumerate() {
+        for (index, (user_pubkey, cursor)) in users.iter().enumerate() {
             if *self.shutdown_rx.borrow() {
                 debug!("Shutdown detected; stopping user iteration");
                 return Ok(RunOutcome::Completed);
             }
-            let user_id = user_pk.z32();
+            let user_id = user_pubkey.z32();
 
             // Users whose event fetch previously returned 404 are skipped for an
             // increasing number of runs (see `UserNotFoundBackoff`).
-            if self.user_not_found_backoff.consume_skip(user_pk).await {
+            if self.user_not_found_backoff.consume_skip(user_pubkey).await {
                 debug!(
                     %user_id, action = "skip_user",
                     "Skipping user due to prior 404 (NotFound404) backoff",
@@ -153,8 +146,12 @@ impl Run<Event, EventProcessorError> for KeyBasedEventProcessor {
                 continue;
             }
 
-            match self.process_user(&hs_pk, user_pk, *cursor, deadline).await {
-                Ok(()) => self.user_not_found_backoff.record_success(user_pk).await,
+            match self.process_user(user_pubkey, *cursor, deadline).await {
+                Ok(()) => {
+                    self.user_not_found_backoff
+                        .record_success(user_pubkey)
+                        .await
+                }
                 Err(err) => {
                     if err.should_not_retry_now() {
                         error!(
@@ -165,7 +162,9 @@ impl Run<Event, EventProcessorError> for KeyBasedEventProcessor {
                     }
 
                     if err.is_not_found() {
-                        self.user_not_found_backoff.record_failure(user_pk).await;
+                        self.user_not_found_backoff
+                            .record_failure(user_pubkey)
+                            .await;
                         warn!(
                             %user_id, action = "skip_user", ?err,
                             "User event fetch returned 404; backing off this user for future runs",
@@ -210,7 +209,7 @@ impl KeyBasedEventProcessor {
     async fn resolve_users_with_cursors(
         &self,
     ) -> Result<Vec<(PublicKey, EventCursor)>, EventProcessorError> {
-        let hs_id: &str = self.homeserver_id.as_ref();
+        let hs_id: &str = self.hs_id.as_ref();
         let user_ids = user_hs_resolver::get_user_ids_by_homeserver(hs_id).await?;
         debug!(user_count = user_ids.len(), "Resolved users");
 
@@ -239,21 +238,26 @@ impl KeyBasedEventProcessor {
     ///
     /// Each user gets their own `limit` budget, ensuring fair progress regardless
     /// of how many events other users have produced.
-    #[tracing::instrument(name = "dx.user_events.process", skip_all, fields(user_id = %user_pk.z32()))]
+    #[tracing::instrument(name = "dx.user_events.process", skip_all, fields(user_id = %user_pubkey.z32()))]
     async fn process_user(
         &self,
-        hs_pk: &PublicKey,
-        user_pk: &PublicKey,
+        user_pubkey: &PublicKey,
         cursor: EventCursor,
         deadline: Instant,
     ) -> Result<(), EventProcessorError> {
-        let hs_id: &str = self.homeserver_id.as_ref();
+        let hs_id: &str = self.hs_id.as_ref();
         let stream_events = self
             .client
-            .read_stream(hs_pk, user_pk, cursor, self.limit, USER_EVENTS_PATH)
+            .read_stream(
+                &self.hs_pubkey,
+                user_pubkey,
+                cursor,
+                self.limit,
+                USER_EVENTS_PATH,
+            )
             .await?;
 
-        let user_id = user_pk.z32();
+        let user_id = user_pubkey.z32();
         if stream_events.is_empty() {
             return Ok(());
         }
@@ -262,7 +266,7 @@ impl KeyBasedEventProcessor {
         // mapping may have changed since. Events fetched from a homeserver the user is no
         // longer read on are left alone, cursor included: after a move they may be the
         // wipe of what the user took along.
-        let mapping = HsMapping::stored(&user_id, &self.homeserver_id).await?;
+        let mapping = HsMapping::stored(&user_id, &self.hs_id).await?;
         if !HsMapping::reads_here(mapping.as_ref()) {
             info!(
                 %user_id, ?mapping, action = "skip_user",
@@ -272,7 +276,7 @@ impl KeyBasedEventProcessor {
         }
 
         let (latest_cursor, result) = self
-            .process_user_events(hs_id, user_pk, cursor, stream_events, deadline)
+            .process_user_events(hs_id, user_pubkey, cursor, stream_events, deadline)
             .await;
 
         if let Some(cursor_val) = latest_cursor {

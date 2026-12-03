@@ -1,7 +1,7 @@
-use super::{event_span, handle_error, homeserver_public_key, Run, RunOutcome};
+use super::{event_span, handle_error, Run, RunOutcome};
 use crate::errors::EventProcessorError;
 use crate::events::retry::RetryScheduler;
-use crate::events::{Event, EventHandler};
+use crate::events::{Event, Handler};
 use nexus_common::db::kv::RedisError;
 use nexus_common::db::{fetch_row_from_graph, queries, GraphResult};
 use nexus_common::models::error::ModelError;
@@ -9,10 +9,10 @@ use nexus_common::models::homeserver::Homeserver;
 use nexus_common::models::user::PkdnsHomeserverResolver;
 use opentelemetry::metrics::Counter;
 use opentelemetry::{global, KeyValue};
-use pubky::EventCursor;
+use pubky::{EventCursor, PublicKey};
 use pubky_social_specs::PubkyId;
 use pubky_watcher::protocol::FeedBatch;
-use pubky_watcher::{FeedReader, HsErrorKind, HsOp, ProtocolViolation};
+use pubky_watcher::{FeedReader, HsErrorKind, ProtocolViolation};
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 use tokio::sync::watch::Receiver;
@@ -168,10 +168,12 @@ impl CursorRejection {
 pub struct HsEventProcessor {
     /// The primary HS endpoint this processor fetches events from
     pub homeserver: Homeserver,
+    /// The key of [`Self::homeserver`], for the calls to it
+    pub hs_pubkey: PublicKey,
 
     /// See [WatcherConfig::events_limit]
     pub limit: u16,
-    pub event_handler: Arc<dyn EventHandler>,
+    pub event_handler: Arc<Handler>,
     /// Client the homeserver's events are polled through
     pub client: Arc<dyn FeedReader>,
     /// PKDNS lookup for the homeserver of a user without a `HOSTED_BY` edge
@@ -197,13 +199,13 @@ impl Run<Event, EventProcessorError> for HsEventProcessor {
         "HsEventProcessor"
     }
 
-    fn hs_pubkey(&self) -> &str {
-        self.homeserver.id.as_ref()
+    fn hs_pubkey(&self) -> &PublicKey {
+        &self.hs_pubkey
     }
 
     /// The handler stores the line with the key of the homeserver the event was read from.
     async fn handle(&self, event: &Event) -> Result<(), EventProcessorError> {
-        self.event_handler.handle(event, &self.homeserver.id).await
+        self.event_handler.handle(event, &self.hs_pubkey).await
     }
 
     async fn handle_error(
@@ -343,10 +345,9 @@ impl HsEventProcessor {
     async fn poll_events(&self) -> Result<Vec<String>, EventProcessorError> {
         debug!(cursor = %self.homeserver.cursor, "Polling events");
 
-        let hs = homeserver_public_key(&self.homeserver.id, HsOp::ReadFeed)?;
         let lines = self
             .client
-            .read_feed(&hs, self.stored_cursor(), self.limit)
+            .read_feed(&self.hs_pubkey, self.stored_cursor(), self.limit)
             .await
             .inspect_err(|e| {
                 if matches!(e.kind, HsErrorKind::TooLarge { .. }) {

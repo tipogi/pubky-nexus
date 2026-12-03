@@ -15,7 +15,7 @@ use nexus_watcher::events::retry::event::RetryEvent;
 use nexus_watcher::events::retry::{
     IndexKey, InitialBackoff, RedisRetryStore, RetryScheduler, RetryStore,
 };
-use nexus_watcher::events::{DefaultEventHandler, Event, EventHandler};
+use nexus_watcher::events::{DefaultEventHandler, Event, Handler};
 use nexus_watcher::service::Cycle;
 use nexus_watcher::service::HsEventProcessorRunner;
 use nexus_watcher::service::KeyBasedEventProcessorRunner;
@@ -70,6 +70,8 @@ pub struct WatcherTest {
     pub testnet: Testnet,
     /// The homeserver ID
     pub homeserver_id: PubkyId,
+    /// The homeserver's key, which the handler reads from
+    pub hs_pubkey: PublicKey,
     /// The homeserver's admin server, which serves the WebDAV used by [`Self::put_as_admin`]
     pub admin_socket: SocketAddr,
     /// The Pubky client the watcher under test uses, over the testnet's SDK client. The
@@ -102,13 +104,13 @@ impl WatcherTest {
     /// # Returns
     /// Returns a fully configured `HsEventProcessorRunner` ready for use in tests.
     fn create_test_event_processor_runner(
-        primary_homeserver: PubkyId,
+        primary_hs_pubkey: PublicKey,
         files_path: PathBuf,
         client: Arc<WatcherClient>,
     ) -> HsEventProcessorRunner {
         // One retry queue: the scheduler enqueues to it and the handler's gate reads it
         let store: Arc<dyn RetryStore> = Arc::new(RedisRetryStore::new());
-        let event_handler: Arc<dyn EventHandler> = Arc::new(DefaultEventHandler::new(
+        let event_handler: Arc<Handler> = Arc::new(DefaultEventHandler::new(
             default_moderation_tests(),
             Arc::new(UserIngestor::new([], client.clone())),
             client.clone(),
@@ -132,7 +134,7 @@ impl WatcherTest {
             client: client.clone(),
             resolver: client,
             shutdown_rx,
-            primary_homeserver,
+            primary_hs_pubkey,
             retry_scheduler,
         }
     }
@@ -165,7 +167,8 @@ impl WatcherTest {
 
         // Create a random homeserver with a random public key
         let homeserver = testnet.create_random_homeserver().await?;
-        let homeserver_id = PubkyId::from(homeserver.public_key());
+        let hs_pubkey = homeserver.public_key();
+        let homeserver_id = PubkyId::from(hs_pubkey.clone());
         let admin_socket = homeserver
             .admin_server()
             .map(|admin| admin.listen_socket())
@@ -182,15 +185,13 @@ impl WatcherTest {
         debug!("WatcherTest: Pubky client built");
 
         // Initialize the test-scoped EventProcessorRunner; mirrors the standard processor behavior
-        let event_processor_runner = Self::create_test_event_processor_runner(
-            homeserver_id.clone(),
-            files_path,
-            client.clone(),
-        );
+        let event_processor_runner =
+            Self::create_test_event_processor_runner(hs_pubkey.clone(), files_path, client.clone());
 
         Ok(Self {
             testnet,
             homeserver_id,
+            hs_pubkey,
             admin_socket,
             client,
             event_processor_runner,
@@ -209,7 +210,7 @@ impl WatcherTest {
     pub async fn ensure_event_processing_complete(&mut self) -> Result<()> {
         if self.ensure_event_processing {
             self.event_processor_runner
-                .build_run(self.homeserver_id.as_ref())
+                .build_run(&self.hs_pubkey)
                 .await
                 .map_err(|e| anyhow!(e))?
                 .run()
@@ -219,10 +220,10 @@ impl WatcherTest {
         Ok(())
     }
 
-    /// Reads the events of the users bound to `homeserver_id`, an external homeserver,
+    /// Reads the events of the users bound to `hs_id`, an external homeserver,
     /// the way the watcher does: through a key-based processor sharing the primary
     /// processor's client, handler and retry scheduler.
-    pub async fn process_external_homeserver(&self, homeserver_id: &PubkyId) -> Result<()> {
+    pub async fn process_external_homeserver(&self, hs_id: &PubkyId) -> Result<()> {
         let runner = KeyBasedEventProcessorRunner::new(
             &WatcherConfig::default(),
             self.client.clone(),
@@ -231,7 +232,7 @@ impl WatcherTest {
             self.event_processor_runner.shutdown_rx.clone(),
         );
         runner
-            .build_run(homeserver_id.as_ref())
+            .build_run(&hs_id.to_public_key().map_err(|e| anyhow!(e))?)
             .await
             .map_err(|e| anyhow!(e))?
             .run()
@@ -505,17 +506,17 @@ impl WatcherTest {
 /// # Arguments
 /// * `event_line` - A string slice that represents the URI of the event to be retrieved
 ///   from the homeserver. It contains the event type and the homeserver uri
-/// * `homeserver_id` - The homeserver the event is handled as read from
+/// * `hs_pubkey` - The homeserver the event is handled as read from
 ///
 /// # Errors
 /// Throws an error if event parsing fails
 pub async fn retrieve_and_handle_event_line(
     event_line: &str,
-    homeserver_id: &PubkyId,
-    event_handler: Arc<dyn EventHandler>,
+    hs_pubkey: &PublicKey,
+    event_handler: Arc<Handler>,
 ) -> Result<(), EventProcessorError> {
     match Event::from_event_line(event_line)? {
-        EventLineOutcome::Parsed(event) => event_handler.handle(&event, homeserver_id).await,
+        EventLineOutcome::Parsed(event) => event_handler.handle(&event, hs_pubkey).await,
         EventLineOutcome::Skipped | EventLineOutcome::Unrecognized { .. } => Ok(()),
     }
 }

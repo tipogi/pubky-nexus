@@ -15,7 +15,7 @@ pub(crate) use task_runner::{run_periodic_tasks, PeriodicTask};
 pub use user_hs_resolver::UserHsResolverRunner;
 
 use crate::events::retry::{RetryProcessor, RetryScheduler};
-use crate::events::{DefaultEventHandler, EventHandler};
+use crate::events::{DefaultEventHandler, Handler};
 use crate::service::constants::DEFAULT_WATCHER_CONFIG_TOML;
 use crate::service::task_runner::task_results_into_result;
 use crate::NexusWatcherBuilder;
@@ -23,6 +23,7 @@ use nexus_common::file::ConfigLoader;
 use nexus_common::models::homeserver::Homeserver;
 use nexus_common::types::DynError;
 use nexus_common::WatcherConfig;
+use pubky_social_specs::PubkyId;
 use pubky_watcher::WatcherClient;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -80,14 +81,14 @@ impl NexusWatcher {
     ) -> Result<(), DynError> {
         debug!(?config, "Running NexusWatcher with ");
 
-        Homeserver::persist_if_unknown(config.homeserver.clone()).await?;
+        Homeserver::persist_if_unknown(PubkyId::from(config.homeserver.clone())).await?;
 
         let primary_hs_monitoring_interval_ms = config.primary_hs_monitoring_interval_ms;
         let external_hs_monitoring_interval_ms = config.external_hs_monitoring_interval_ms;
         let hs_resolver_interval_ms = config.hs_resolver_interval_ms;
         let retry_processor_interval_ms = config.retry_processor_interval_ms;
 
-        let event_handler: Arc<dyn EventHandler> = Arc::new(DefaultEventHandler::from_config(
+        let event_handler: Arc<Handler> = Arc::new(DefaultEventHandler::from_config(
             &config,
             client.clone(),
             client.clone(),

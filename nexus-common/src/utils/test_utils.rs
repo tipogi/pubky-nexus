@@ -131,6 +131,10 @@ pub(crate) async fn reference_pause(point: ReferencePause, author: &str) {
     }
 }
 
+/// A canonical z-base32 id whose bytes are no Ed25519 curve point: it parses as a [`PubkyId`],
+/// but never as a [`PublicKey`].
+pub const NOT_A_PUBLIC_KEY: &str = "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyo";
+
 /// Generates a random public key.
 pub fn random_pk() -> PublicKey {
     Keypair::random().public_key()

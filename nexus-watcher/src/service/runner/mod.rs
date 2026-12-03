@@ -17,13 +17,14 @@ mod tests {
     use super::HomeserverBackoff;
     use super::*;
     use crate::errors::EventProcessorError;
-    use crate::events::{Event, EventHandler};
+    use crate::events::{Event, Handler};
     use crate::service::indexer::{NexusEventProcessor, RunError};
     use crate::service::indexer::{Run, RunOutcome};
     use crate::service::stats::{CycleReport, TurnStatus};
     use nexus_common::types::DynError;
-    use nexus_common::utils::test_utils::random_pubky_id;
-    use pubky_social_specs::PubkyId;
+    use nexus_common::utils::test_utils::random_pk;
+    use pubky::PublicKey;
+    use pubky_watcher::EventHandler;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
@@ -33,11 +34,11 @@ mod tests {
     struct NoopHandler;
 
     #[async_trait::async_trait]
-    impl EventHandler for NoopHandler {
+    impl EventHandler<Event, EventProcessorError> for NoopHandler {
         async fn handle(
             &self,
             _event: &Event,
-            _homeserver_id: &PubkyId,
+            _hs_pubkey: &PublicKey,
         ) -> Result<(), EventProcessorError> {
             Ok(())
         }
@@ -46,8 +47,8 @@ mod tests {
     /// Processor whose run takes `work`, and is slow past `slow_run_threshold`. It counts the most
     /// of its runs going at once.
     struct SlowProcessor {
-        handler: Arc<dyn EventHandler>,
-        homeserver_id: PubkyId,
+        handler: Arc<Handler>,
+        hs_pubkey: PublicKey,
         work: Duration,
         slow_run_threshold: Duration,
         running: AtomicUsize,
@@ -58,7 +59,7 @@ mod tests {
         fn new(work: Duration, slow_run_threshold: Duration) -> Self {
             Self {
                 handler: Arc::new(NoopHandler),
-                homeserver_id: random_pubky_id(),
+                hs_pubkey: random_pk(),
                 work,
                 slow_run_threshold,
                 running: AtomicUsize::new(0),
@@ -75,15 +76,15 @@ mod tests {
     #[async_trait::async_trait]
     impl Run<Event, EventProcessorError> for SlowProcessor {
         async fn handle(&self, event: &Event) -> Result<(), EventProcessorError> {
-            self.handler.handle(event, &self.homeserver_id).await
+            self.handler.handle(event, &self.hs_pubkey).await
         }
 
         fn instance_name(&self) -> &'static str {
             "SlowProcessor"
         }
 
-        fn hs_pubkey(&self) -> &str {
-            self.homeserver_id.as_ref()
+        fn hs_pubkey(&self) -> &PublicKey {
+            &self.hs_pubkey
         }
 
         fn slow_run_threshold(&self) -> Option<Duration> {
@@ -99,21 +100,22 @@ mod tests {
         }
     }
 
-    /// Runner over fixed HS IDs that records which ones it was asked to build.
+    /// Runner over fixed homeservers that records which ones it was asked to build.
     struct RecordingRunner {
-        hs_ids: Vec<String>,
+        hs_pubkeys: Vec<PublicKey>,
         poll_limit: usize,
         backoff: HomeserverBackoff,
-        built: Mutex<Vec<String>>,
+        built: Mutex<Vec<PublicKey>>,
         /// The processor every build returns. Builds fail unless it is set.
         processor: Option<Arc<SlowProcessor>>,
         shutdown_rx: Receiver<bool>,
     }
 
     impl RecordingRunner {
-        fn new(hs_ids: &[&str], poll_limit: usize) -> Self {
+        /// A runner over `homeserver_count` random homeservers, in order.
+        fn new(homeserver_count: usize, poll_limit: usize) -> Self {
             Self {
-                hs_ids: hs_ids.iter().map(|id| id.to_string()).collect(),
+                hs_pubkeys: (0..homeserver_count).map(|_| random_pk()).collect(),
                 poll_limit,
                 backoff: HomeserverBackoff::default(),
                 built: Mutex::new(vec![]),
@@ -138,44 +140,47 @@ mod tests {
             self.shutdown_rx.clone()
         }
 
-        async fn build_run(&self, hs_id: &str) -> Result<Arc<NexusEventProcessor>, DynError> {
-            self.built.lock().await.push(hs_id.to_string());
+        async fn build_run(
+            &self,
+            hs_pubkey: &PublicKey,
+        ) -> Result<Arc<NexusEventProcessor>, DynError> {
+            self.built.lock().await.push(hs_pubkey.clone());
             let processor = self.processor.clone().ok_or("not built in this test")?;
             Ok(processor)
         }
 
-        async fn homeservers(&self) -> Result<Vec<String>, DynError> {
-            Ok(self.hs_ids.clone())
+        async fn homeservers(&self) -> Result<Vec<PublicKey>, DynError> {
+            Ok(self.hs_pubkeys.clone())
         }
 
         fn run_limit(&self) -> usize {
             self.poll_limit
         }
 
-        async fn should_skip(&self, hs_id: &str) -> bool {
-            self.backoff.should_skip(hs_id)
+        async fn should_skip(&self, hs_pubkey: &PublicKey) -> bool {
+            self.backoff.should_skip(&hs_pubkey.z32())
         }
     }
 
     #[tokio::test]
     async fn poll_limit_caps_the_homeservers_built() {
-        let runner = RecordingRunner::new(&["hs1", "hs2", "hs3", "hs4"], 2);
+        let runner = RecordingRunner::new(4, 2);
 
         runner.run().await.unwrap();
 
-        assert_eq!(*runner.built.lock().await, ["hs1", "hs2"]);
+        assert_eq!(*runner.built.lock().await, runner.hs_pubkeys[..2]);
     }
 
     #[tokio::test]
     async fn backed_off_homeservers_do_not_use_up_the_poll_limit() {
-        let runner = RecordingRunner::new(&["hs1", "hs2", "hs3", "hs4", "hs5"], 2);
-        runner.backoff.record_failure("hs1");
-        runner.backoff.record_failure("hs2");
+        let runner = RecordingRunner::new(5, 2);
+        runner.backoff.record_failure(&runner.hs_pubkeys[0].z32());
+        runner.backoff.record_failure(&runner.hs_pubkeys[1].z32());
 
         let CycleReport(stats) = runner.run().await.unwrap();
 
         // The two highest-priority HSs are in backoff, so the next two take their slots
-        assert_eq!(*runner.built.lock().await, ["hs3", "hs4"]);
+        assert_eq!(*runner.built.lock().await, runner.hs_pubkeys[2..4]);
         assert_eq!(stats.count_skipped(), 2);
         assert_eq!(stats.count_failed_to_build(), 2);
     }
@@ -184,14 +189,14 @@ mod tests {
     /// once, even when its run is slow: the tick waits for the run to end.
     #[tokio::test(start_paused = true)]
     async fn a_homeserver_never_runs_twice_at_once() {
-        let runner = RecordingRunner::new(&["hs1"], usize::MAX)
+        let runner = RecordingRunner::new(1, usize::MAX)
             .with_processors_taking(Duration::from_millis(300), Duration::from_millis(50));
 
         let CycleReport(first) = runner.run().await.unwrap();
         let CycleReport(second) = runner.run().await.unwrap();
 
         let processor = runner.processor.as_ref().expect("set above");
-        assert_eq!(processor.peak(), 1, "two runs of hs1 were going at once");
+        assert_eq!(processor.peak(), 1, "two runs were going at once");
         assert_eq!(
             first.count_ok() + second.count_ok(),
             2,
@@ -201,22 +206,22 @@ mod tests {
 
     /// Processor whose every run stops at its budget.
     struct BudgetProcessor {
-        handler: Arc<dyn EventHandler>,
-        homeserver_id: PubkyId,
+        handler: Arc<Handler>,
+        hs_pubkey: PublicKey,
     }
 
     #[async_trait::async_trait]
     impl Run<Event, EventProcessorError> for BudgetProcessor {
         async fn handle(&self, event: &Event) -> Result<(), EventProcessorError> {
-            self.handler.handle(event, &self.homeserver_id).await
+            self.handler.handle(event, &self.hs_pubkey).await
         }
 
         fn instance_name(&self) -> &'static str {
             "BudgetProcessor"
         }
 
-        fn hs_pubkey(&self) -> &str {
-            self.homeserver_id.as_ref()
+        fn hs_pubkey(&self) -> &PublicKey {
+            &self.hs_pubkey
         }
 
         async fn run_internal(self: Arc<Self>) -> Result<RunOutcome, EventProcessorError> {
@@ -229,7 +234,7 @@ mod tests {
     async fn a_spent_budget_is_its_own_run_status() {
         let processor = Arc::new(BudgetProcessor {
             handler: Arc::new(NoopHandler),
-            homeserver_id: random_pubky_id(),
+            hs_pubkey: random_pk(),
         });
 
         let result = processor.run().await;
@@ -242,12 +247,12 @@ mod tests {
     /// holds up the homeservers after it for good. Bounding the calls a run makes fixes it.
     #[tokio::test(start_paused = true)]
     async fn a_run_that_never_returns_holds_up_the_homeservers_after_it() {
-        let runner = RecordingRunner::new(&["hs1", "hs2"], usize::MAX)
+        let runner = RecordingRunner::new(2, usize::MAX)
             .with_processors_taking(Duration::MAX, Duration::from_secs(60));
 
         let tick = tokio::time::timeout(Duration::from_secs(24 * 3600), runner.run()).await;
 
         assert!(tick.is_err(), "the tick ended");
-        assert_eq!(*runner.built.lock().await, ["hs1"]);
+        assert_eq!(*runner.built.lock().await, runner.hs_pubkeys[..1]);
     }
 }

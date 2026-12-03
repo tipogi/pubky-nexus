@@ -11,12 +11,12 @@ use nexus_common::models::user::{
     PkdnsHomeserverResolver, PkdnsLookupError, PkdnsRecord, UserDetails, UserHsCursor,
 };
 use nexus_common::types::DynError;
-use nexus_common::utils::test_utils::random_pubky_id;
+use nexus_common::utils::test_utils::{random_pubky_id, NOT_A_PUBLIC_KEY};
 use nexus_common::WatcherConfig;
 use nexus_watcher::errors::{EventProcessorError, HsRequestError};
 use nexus_watcher::events::retry::{InitialBackoff, RetryScheduler};
 use nexus_watcher::events::Event;
-use nexus_watcher::events::EventHandler;
+use nexus_watcher::events::Handler;
 use nexus_watcher::service::indexer::{KeyBasedEventProcessor, Run, RunError};
 use nexus_watcher::service::runner::{UserNotFoundBackoff, UserResumePoints};
 use nexus_watcher::service::stats::TurnStatus;
@@ -24,7 +24,8 @@ use nexus_watcher::service::{Cycle, KeyBasedEventProcessorRunner, KEY_BASED_RUN_
 use pubky::{EventCursor, Keypair, PubkyResource, PublicKey};
 use pubky_social_specs::PubkyId;
 use pubky_watcher::{
-    EventType, FeedReader, HsError, HsErrorKind, ResourceReader, StreamEvent, StreamReader,
+    EventHandler, EventType, FeedReader, HsError, HsErrorKind, ResourceReader, StreamEvent,
+    StreamReader,
 };
 use tokio::sync::watch;
 
@@ -468,11 +469,11 @@ struct CountingHandler {
 }
 
 #[async_trait::async_trait]
-impl EventHandler for CountingHandler {
+impl EventHandler<Event, EventProcessorError> for CountingHandler {
     async fn handle(
         &self,
         _event: &Event,
-        _homeserver_id: &PubkyId,
+        _hs_pubkey: &PublicKey,
     ) -> Result<(), EventProcessorError> {
         self.handled.fetch_add(1, Ordering::SeqCst);
         Ok(())
@@ -612,7 +613,7 @@ async fn key_based_runs_resume_where_the_last_run_stopped() -> Result<(), DynErr
 async fn key_based_runner_backs_off_homeserver_after_spent_budget() -> Result<(), DynError> {
     setup().await?;
 
-    let (_hs_keypair, homeserver) = create_homeserver().await?;
+    let (hs_keypair, homeserver) = create_homeserver().await?;
     let hs_id = homeserver.id.to_string();
     let user_a_id = create_user_on_homeserver(&homeserver).await?;
     let user_b_id = create_user_on_homeserver(&homeserver).await?;
@@ -628,12 +629,75 @@ async fn key_based_runner_backs_off_homeserver_after_spent_budget() -> Result<()
     let run = stats
         .turns
         .iter()
-        .find(|run| run.hs_pubkey == hs_id)
+        .find(|run| run.hs_pubkey == hs_keypair.public_key())
         .expect("the homeserver was run");
     assert_eq!(run.status, TurnStatus::BudgetSpent);
     assert!(runner.backoff.should_skip(&hs_id));
 
     Ok(())
+}
+
+/// Verifies a homeserver id in the graph that is not the canonical text of a public key gets
+/// no turn: one that is no key, the primary homeserver's key spelled `pk:<z32>`, and another
+/// key spelled with non-zero pad bits. A valid homeserver beside them still gets its turn.
+#[tokio_shared_rt::test(shared)]
+async fn key_based_runner_gives_no_turn_to_a_homeserver_id_that_is_no_canonical_key(
+) -> Result<(), DynError> {
+    setup().await?;
+
+    let (hs_keypair, homeserver) = create_homeserver().await?;
+    create_user_on_homeserver(&homeserver).await?;
+    let mut runner = runner(Arc::new(MockHomeserverClient::default()));
+    let primary_hs_pubkey = Keypair::random().public_key();
+    runner.primary_homeserver = PubkyId::from(primary_hs_pubkey.clone());
+    let other_hs_pubkey = Keypair::random().public_key();
+    let hs_ids = vec![
+        NOT_A_PUBLIC_KEY.to_string(),
+        format!("pk:{}", primary_hs_pubkey.z32()),
+        with_pad_bits_set(&other_hs_pubkey.z32()),
+    ];
+    for hs_id in &hs_ids {
+        create_user_hosted_by(hs_id).await?;
+    }
+
+    let result = runner.run().await;
+    exec_single_row(
+        Query::new(
+            "delete_homeservers_that_are_no_canonical_key",
+            "MATCH (hs:Homeserver) WHERE hs.id IN $ids DETACH DELETE hs",
+        )
+        .param("ids", hs_ids),
+    )
+    .await?;
+    let stats = result?.0;
+
+    assert!(
+        stats
+            .turns
+            .iter()
+            .all(|turn| turn.hs_pubkey != primary_hs_pubkey && turn.hs_pubkey != other_hs_pubkey),
+        "an id that is not the canonical text of a key must get no turn"
+    );
+    let turn = stats
+        .turns
+        .iter()
+        .find(|turn| turn.hs_pubkey == hs_keypair.public_key())
+        .expect("the valid homeserver was run");
+    assert_eq!(turn.status, TurnStatus::Ok);
+
+    Ok(())
+}
+
+/// `z32`, the canonical text of a key, with the 4 pad bits of its last character set: the
+/// same key to a lenient parser, but not the canonical text.
+fn with_pad_bits_set(z32: &str) -> String {
+    let (head, last) = z32.split_at(z32.len() - 1);
+    let last = match last {
+        "y" => "b",
+        "o" => "t",
+        other => panic!("the last character of a canonical key is y or o, not {other}"),
+    };
+    format!("{head}{last}")
 }
 
 /// Verifies homeserver transport failures abort before fetching subsequent users.
@@ -1201,6 +1265,11 @@ async fn create_homeserver() -> Result<(Keypair, Homeserver), DynError> {
 }
 
 async fn create_user_on_homeserver(homeserver: &Homeserver) -> Result<String, DynError> {
+    create_user_hosted_by(&homeserver.id).await
+}
+
+/// Creates a user hosted by the homeserver whose graph id is `hs_id`, any text.
+async fn create_user_hosted_by(hs_id: &str) -> Result<String, DynError> {
     let user_id = random_pubky_id();
     let user = UserDetails {
         id: user_id.clone(),
@@ -1215,7 +1284,7 @@ async fn create_user_on_homeserver(homeserver: &Homeserver) -> Result<String, Dy
     };
 
     user.put_to_graph().await?;
-    set_user_homeserver(&user_id, &homeserver.id).await?;
+    set_user_homeserver(&user_id, hs_id).await?;
 
     Ok(user_id.to_string())
 }
@@ -1307,7 +1376,7 @@ fn runner(source: Arc<MockHomeserverClient>) -> KeyBasedEventProcessorRunner {
 
 fn processor(
     homeserver: Homeserver,
-    handler: Arc<dyn EventHandler>,
+    handler: Arc<Handler>,
     source: Arc<MockHomeserverClient>,
 ) -> Arc<KeyBasedEventProcessor> {
     let (_shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -1326,7 +1395,7 @@ fn processor(
 /// the per-run processors a test rebuilds (mirroring the long-lived runner backoff).
 fn processor_with_backoff(
     homeserver: Homeserver,
-    handler: Arc<dyn EventHandler>,
+    handler: Arc<Handler>,
     source: Arc<MockHomeserverClient>,
     user_not_found_backoff: Arc<UserNotFoundBackoff>,
 ) -> Arc<KeyBasedEventProcessor> {
@@ -1344,7 +1413,7 @@ fn processor_with_backoff(
 
 fn processor_with_limit(
     homeserver: Homeserver,
-    handler: Arc<dyn EventHandler>,
+    handler: Arc<Handler>,
     source: Arc<MockHomeserverClient>,
     limit: u16,
 ) -> Arc<KeyBasedEventProcessor> {
@@ -1362,7 +1431,7 @@ fn processor_with_limit(
 
 fn processor_with_shutdown(
     homeserver: Homeserver,
-    handler: Arc<dyn EventHandler>,
+    handler: Arc<Handler>,
     source: Arc<MockHomeserverClient>,
     shutdown_rx: watch::Receiver<bool>,
 ) -> Arc<KeyBasedEventProcessor> {
@@ -1379,7 +1448,7 @@ fn processor_with_shutdown(
 
 fn processor_with_budget(
     homeserver: Homeserver,
-    handler: Arc<dyn EventHandler>,
+    handler: Arc<Handler>,
     source: Arc<MockHomeserverClient>,
     budget: Duration,
 ) -> KeyBasedEventProcessor {
@@ -1400,7 +1469,7 @@ fn processor_with_budget(
 
 fn processor_with_options(
     homeserver: Homeserver,
-    handler: Arc<dyn EventHandler>,
+    handler: Arc<Handler>,
     source: Arc<MockHomeserverClient>,
     limit: u16,
     shutdown_rx: watch::Receiver<bool>,
@@ -1408,7 +1477,8 @@ fn processor_with_options(
     hs_blacklist: HsBlacklist,
 ) -> KeyBasedEventProcessor {
     KeyBasedEventProcessor {
-        homeserver_id: homeserver.id,
+        hs_pubkey: homeserver.id.to_public_key().expect("a homeserver key"),
+        hs_id: homeserver.id,
         limit,
         event_handler: handler,
         client: source,
@@ -1511,11 +1581,11 @@ impl ShutdownOnFirstHandle {
 }
 
 #[async_trait::async_trait]
-impl EventHandler for ShutdownOnFirstHandle {
+impl EventHandler<Event, EventProcessorError> for ShutdownOnFirstHandle {
     async fn handle(
         &self,
         _event: &Event,
-        _homeserver_id: &PubkyId,
+        _hs_pubkey: &PublicKey,
     ) -> Result<(), EventProcessorError> {
         if self.handle_count.fetch_add(1, Ordering::SeqCst) == 0 {
             let _ = self.shutdown_tx.send(true);

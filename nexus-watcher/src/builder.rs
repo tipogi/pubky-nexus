@@ -4,7 +4,7 @@ use nexus_common::types::DynError;
 use nexus_common::utils::create_shutdown_rx;
 use nexus_common::WatcherConfig;
 use nexus_common::{Level, StackManager};
-use pubky_social_specs::PubkyId;
+use pubky::PublicKey;
 use pubky_watcher::WatcherClient;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -21,8 +21,9 @@ impl NexusWatcherBuilder {
         self
     }
 
-    pub fn homeserver(&mut self, homeserver: PubkyId) -> &mut Self {
-        self.0.homeserver = homeserver;
+    /// Sets the primary homeserver, whose events feed the watcher reads
+    pub fn homeserver(&mut self, hs_pubkey: PublicKey) -> &mut Self {
+        self.0.homeserver = hs_pubkey;
 
         self
     }

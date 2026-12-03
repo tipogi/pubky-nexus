@@ -14,6 +14,7 @@
 use std::fmt::{Debug, Display};
 use std::{future::Future, sync::Arc, time::Duration};
 
+use pubky::PublicKey;
 use tracing::{error, trace, warn, Instrument};
 
 #[cfg(doc)]
@@ -109,16 +110,16 @@ where
     /// [`Self::run`].
     fn instance_name(&self) -> &'static str;
 
-    /// The Homeserver pubkey this Run reads Events from, as z-base-32 text, named in the span
-    /// and logs of [`Self::run`].
-    fn hs_pubkey(&self) -> &str;
+    /// The Homeserver pubkey this Run reads Events from, named in the span and logs of
+    /// [`Self::run`].
+    fn hs_pubkey(&self) -> &PublicKey;
 
     /// Runs [`Self::run_internal`] on its own task, and waits for it to end: see
     /// [`run_on_own_task`].
     async fn run(self: Arc<Self>) -> Result<(), RunError<Err>> {
         let slow_run_threshold = self.slow_run_threshold().unwrap_or(SLOW_RUN_THRESHOLD);
         let instance_name = self.instance_name();
-        let hs_pubkey = self.hs_pubkey().to_string();
+        let hs_pubkey = self.hs_pubkey().as_inner().to_string();
         run_on_own_task(
             instance_name,
             Some(&hs_pubkey),

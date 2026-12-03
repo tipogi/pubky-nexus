@@ -13,19 +13,18 @@ pub use event::{Event, ParseResult};
 pub use target::EventTarget;
 
 use crate::errors::{EventProcessorError, HsRequestError};
-use crate::service::indexer::{homeserver_public_key, HsMapping};
 use crate::METER_NAME;
 use nexus_common::models::takedown::is_taken_down;
 use nexus_common::WatcherConfig;
 use opentelemetry::{global, metrics::Counter};
-use pubky::PubkyResource;
+use pubky::{PubkyResource, PublicKey};
 use pubky_social_specs::PubkyId;
-use pubky_watcher::{EventType, HsOp, ResourceReader};
+use pubky_watcher::{EventType, ResourceReader};
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, LazyLock},
 };
-use tracing::{debug, info};
+use tracing::debug;
 
 /// Parses `uri` into the [`PubkyResource`] the client reads. Every way the SDK can refuse a
 /// URI is a validation of the request (a missing `<user>/<path>`, an invalid key, an empty
@@ -65,34 +64,13 @@ use translation::{
     translate_del, translate_put, translate_put_from_path, TranslatedDel, TranslatedPut,
 };
 
-/// Trait for handling events.
+/// The Handler every Run and the Retry processor share: `pubky-watcher`'s [`EventHandler`]
+/// over Nexus's [`Event`] and [`EventProcessorError`].
 ///
-/// This trait abstracts event handling logic to allow for flexible implementations,
-/// including mocked versions for testing.
-#[async_trait::async_trait]
-pub trait EventHandler: Send + Sync {
-    /// Handles `event`, read from the homeserver `homeserver_id`, whose key the stored event
-    /// line starts with.
-    async fn handle(
-        &self,
-        event: &Event,
-        homeserver_id: &PubkyId,
-    ) -> Result<(), EventProcessorError>;
+/// [`EventHandler`]: pubky_watcher::EventHandler
+pub type Handler = dyn pubky_watcher::EventHandler<Event, EventProcessorError>;
 
-    /// Whether `event`, queued for a retry after it was read from `origin_homeserver_id`,
-    /// is still that homeserver's to deliver. An entry can wait an hour between attempts,
-    /// and by then its user may be read on another homeserver. A handler that keeps no
-    /// user-to-homeserver mapping retries every entry.
-    async fn retries(
-        &self,
-        _event: &Event,
-        _origin_homeserver_id: &PubkyId,
-    ) -> Result<bool, EventProcessorError> {
-        Ok(true)
-    }
-}
-
-/// Default implementation of `EventHandler` that uses the actual event handling logic.
+/// Nexus's [`Handler`]: gives each Event its meaning in the graph and Redis.
 pub struct DefaultEventHandler {
     moderation: Arc<Moderation>,
     ingestor: Arc<UserIngestor>,
@@ -144,11 +122,11 @@ impl DefaultEventHandler {
 }
 
 #[async_trait::async_trait]
-impl EventHandler for DefaultEventHandler {
+impl pubky_watcher::EventHandler<Event, EventProcessorError> for DefaultEventHandler {
     async fn handle(
         &self,
         event: &Event,
-        homeserver_id: &PubkyId,
+        hs_pubkey: &PublicKey,
     ) -> Result<(), EventProcessorError> {
         // Before any fetch. An ignored event stores no event line, and `Ok` moves the cursor
         // on and removes its retry entry. A deferred event, a `v0` user's `pubky.app` DEL or
@@ -184,7 +162,7 @@ impl EventHandler for DefaultEventHandler {
                     self.moderation.clone(),
                     self.ingestor.clone(),
                     self.client.as_ref(),
-                    homeserver_id,
+                    hs_pubkey,
                 )
                 .await
             }
@@ -204,43 +182,25 @@ impl EventHandler for DefaultEventHandler {
             }
         }?;
 
-        event.to_event_line(homeserver_id).store().await?;
+        let hs_id = PubkyId::from(hs_pubkey.clone());
+        event.to_event_line(&hs_id).store().await?;
         Ok(())
-    }
-
-    async fn retries(
-        &self,
-        event: &Event,
-        origin_homeserver_id: &PubkyId,
-    ) -> Result<bool, EventProcessorError> {
-        let user_id = event.target.user_id();
-        let mapping = HsMapping::stored(user_id, origin_homeserver_id).await?;
-        let retries = HsMapping::retries_here(mapping.as_ref());
-        if !retries {
-            info!(
-                %user_id, ?mapping, origin_homeserver = %origin_homeserver_id, event.uri = %event.uri,
-                "User is mapped to another homeserver than the one this event was read from; not retrying it"
-            );
-        }
-        Ok(retries)
     }
 }
 
 /// Handles a PUT event: translates its resource and dispatches it to the matching handler.
 ///
-/// A resource with a body is fetched through `client` from `homeserver_id`, the homeserver whose
+/// A resource with a body is fetched through `client` from `hs_pubkey`, the homeserver whose
 /// stream delivered the event, capped for a JSON object, and translated from its bytes. A
 /// resource with none, a `social/v1` file, is translated from its path alone and its handler
-/// downloads the bytes under the file cap, so the JSON fetch is skipped. A `homeserver_id`
-/// that is not a valid key fails the fetch as [`EventProcessorError::Homeserver`], never
-/// retried.
+/// downloads the bytes under the file cap, so the JSON fetch is skipped.
 pub async fn handle_put_event(
     event: &Event,
     files_path: &Path,
     moderation: Arc<Moderation>,
     ingestor: Arc<UserIngestor>,
     client: &dyn ResourceReader,
-    homeserver_id: &PubkyId,
+    hs_pubkey: &PublicKey,
 ) -> Result<(), EventProcessorError> {
     // Whatever order events arrive in, a record the moderator took down stays down. A
     // copy left behind by an earlier attempt whose removal failed is removed here too.
@@ -254,8 +214,7 @@ pub async fn handle_put_event(
         Some(translated) => translated,
         None => {
             let pubky_resource = parse_resource(&event.uri)?;
-            let hs_pubkey = homeserver_public_key(homeserver_id, HsOp::ReadResource)?;
-            let blob = client.read_resource(&hs_pubkey, &pubky_resource).await?;
+            let blob = client.read_resource(hs_pubkey, &pubky_resource).await?;
             translate_put(&event.uri, &event.target, &blob)?
         }
     };
@@ -281,11 +240,10 @@ pub async fn handle_put_event(
             }
         }
         TranslatedPut::File { key, file } => {
-            handlers::file::sync_put(file, key, files_path, &ingestor, client, homeserver_id).await
+            handlers::file::sync_put(file, key, files_path, &ingestor, client, hs_pubkey).await
         }
         TranslatedPut::V1File { key, hash } => {
-            handlers::file::sync_put_v1(key, &hash, files_path, &ingestor, client, homeserver_id)
-                .await
+            handlers::file::sync_put_v1(key, &hash, files_path, &ingestor, client, hs_pubkey).await
         }
     };
     outcome?;

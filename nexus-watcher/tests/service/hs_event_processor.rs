@@ -10,16 +10,16 @@ use nexus_common::utils::test_utils::{default_ingestor_tests, random_pk, random_
 use nexus_common::WatcherConfig;
 use nexus_watcher::errors::{EventProcessorError, HsRequestError};
 use nexus_watcher::events::retry::{IndexKey, InitialBackoff, RetryScheduler, RetryStore};
-use nexus_watcher::events::{DefaultEventHandler, Event, EventHandler};
+use nexus_watcher::events::{DefaultEventHandler, Event, Handler};
 use nexus_watcher::service::{HsEventProcessor, Run, RunError};
-use pubky::Keypair;
+use pubky::{Keypair, PublicKey};
 use pubky_social_specs::legacy_v0::traits::{HashId, TimestampId};
 use pubky_social_specs::legacy_v0::{
     blob_uri_builder, file_uri_builder, post_uri_builder, PubkyAppBlob, PubkyAppFile, PubkyAppUser,
 };
 use pubky_social_specs::PubkyId;
 use pubky_watcher::run::{EventLineOutcome, FromEventLine};
-use pubky_watcher::HsErrorKind;
+use pubky_watcher::{EventHandler, HsErrorKind};
 use tokio::sync::watch;
 
 use crate::event_processor::utils::default_moderation_tests;
@@ -83,7 +83,7 @@ async fn create_user_hosted_on(user_id: &str, hs_id: Option<&str>) {
 /// calling `process_event_lines` directly with constructed event lines.
 fn build_processor(
     store: Arc<dyn RetryStore>,
-    event_handler: Arc<dyn EventHandler>,
+    event_handler: Arc<Handler>,
     shutdown_rx: watch::Receiver<bool>,
 ) -> Arc<HsEventProcessor> {
     build_processor_with_client(
@@ -98,7 +98,7 @@ fn build_processor(
 fn build_processor_with_client(
     client: MockHomeserverClient,
     store: Arc<dyn RetryStore>,
-    event_handler: Arc<dyn EventHandler>,
+    event_handler: Arc<Handler>,
     shutdown_rx: watch::Receiver<bool>,
 ) -> Arc<HsEventProcessor> {
     let retry_scheduler = Arc::new(RetryScheduler::new(
@@ -113,6 +113,7 @@ fn build_processor_with_client(
 
     Arc::new(HsEventProcessor {
         homeserver: Homeserver::new(hs_id),
+        hs_pubkey: PublicKey::try_from_z32(TEST_HS_ID).expect("Valid test homeserver key"),
         limit: 100,
         event_handler,
         client: client.clone(),
@@ -132,7 +133,7 @@ fn build_processor_with_client(
 async fn build_processor_at_cursor(
     cursor: u64,
     store: Arc<dyn RetryStore>,
-    event_handler: Arc<dyn EventHandler>,
+    event_handler: Arc<Handler>,
     shutdown_rx: watch::Receiver<bool>,
 ) -> Result<Arc<HsEventProcessor>> {
     build_processor_at_cursor_with_client(
@@ -150,11 +151,14 @@ async fn build_processor_at_cursor_with_client(
     cursor: u64,
     client: MockHomeserverClient,
     store: Arc<dyn RetryStore>,
-    event_handler: Arc<dyn EventHandler>,
+    event_handler: Arc<Handler>,
     shutdown_rx: watch::Receiver<bool>,
 ) -> Result<Arc<HsEventProcessor>> {
-    let hs_id = random_pubky_id();
-    let homeserver = Homeserver { id: hs_id, cursor };
+    let hs_pubkey = random_pk();
+    let homeserver = Homeserver {
+        id: PubkyId::from(hs_pubkey.clone()),
+        cursor,
+    };
     let client = Arc::new(client);
     homeserver.put_to_index().await?;
 
@@ -168,6 +172,7 @@ async fn build_processor_at_cursor_with_client(
 
     Ok(Arc::new(HsEventProcessor {
         homeserver,
+        hs_pubkey,
         limit: 100,
         event_handler,
         client: client.clone(),
@@ -183,11 +188,12 @@ async fn build_processor_at_cursor_with_client(
 /// the queue the scheduler writes.
 fn processor_with_client(
     homeserver: Homeserver,
-    event_handler: Arc<dyn EventHandler>,
+    event_handler: Arc<Handler>,
     client: Arc<MockHomeserverClient>,
     store: Arc<dyn RetryStore>,
 ) -> Arc<HsEventProcessor> {
     Arc::new(HsEventProcessor {
+        hs_pubkey: homeserver.id.to_public_key().expect("a homeserver key"),
         homeserver,
         limit: 100,
         event_handler,
@@ -1061,7 +1067,7 @@ async fn test_run_polls_and_fetches_through_the_client() -> Result<()> {
     );
     let files = tempfile::TempDir::new()?;
     let store = new_in_memory_store();
-    let event_handler: Arc<dyn EventHandler> = Arc::new(DefaultEventHandler::new(
+    let event_handler: Arc<Handler> = Arc::new(DefaultEventHandler::new(
         default_moderation_tests(),
         default_ingestor_tests(),
         client.clone(),
@@ -1069,8 +1075,9 @@ async fn test_run_polls_and_fetches_through_the_client() -> Result<()> {
         store.clone(),
     ));
 
+    let hs_pubkey = random_pk();
     let homeserver = Homeserver {
-        id: random_pubky_id(),
+        id: PubkyId::from(hs_pubkey.clone()),
         cursor: 0,
     };
     homeserver.put_to_index().await?;
@@ -1083,7 +1090,8 @@ async fn test_run_polls_and_fetches_through_the_client() -> Result<()> {
     let cursor = stored_cursor(&hs_id).await?;
     // Uncapped: the shared event log is append-only and unbounded.
     let (event_lines, _) = EventLine::get_from_index(None, usize::MAX).await?;
-    retrieve_and_handle_event_line(&format!("DEL {profile_uri}"), &hs_id, event_handler).await?;
+    retrieve_and_handle_event_line(&format!("DEL {profile_uri}"), &hs_pubkey, event_handler)
+        .await?;
 
     let stored_line = EventLine::new(&format!("PUT {profile_uri}"), &hs_id);
     assert!(
@@ -1141,10 +1149,7 @@ async fn test_handler_from_config_resolves_homeservers_through_its_client() -> R
     else {
         panic!("the file event should parse");
     };
-    let err = handler
-        .handle(&event, &random_pubky_id())
-        .await
-        .unwrap_err();
+    let err = handler.handle(&event, &random_pk()).await.unwrap_err();
 
     assert!(
         matches!(&err, EventProcessorError::HsBlacklisted { hs_id } if *hs_id == blacklisted_hs.to_string()),

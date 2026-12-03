@@ -46,6 +46,18 @@
 //! The Client takes a Homeserver pubkey and a User pubkey as a [`pubky::PublicKey`], and every
 //! Cursor in the crate is a [`pubky::EventCursor`]: both are types of the SDK. The crate brings
 //! no database, no metrics and no configuration with it.
+//!
+//! A [`pubky::PublicKey`]'s `Display` (`to_string()`, `%pk`, `format!("{pk}")`) and `Debug`
+//! print `pubky<z32>`, a form that matches no bare z-base-32 text stored or logged elsewhere.
+//! The crate never formats a Homeserver pubkey or a User pubkey that way, and an Indexer should
+//! not either: a log line names one through [`as_inner()`](pubky::PublicKey::as_inner), whose
+//! `Display` is the bare z-base-32 text, and text that is stored or compared is
+//! [`z32()`](pubky::PublicKey::z32). A value that holds one still shows `pubky<z32>` in its
+//! `Debug`: the error of a failed Run, which the crate logs with `Debug`, and a [`StopReason`].
+//!
+//! To parse one, `str::parse` and `TryFrom<&str>` read both forms;
+//! [`PublicKey::try_from_z32`](pubky::PublicKey::try_from_z32) and the SDK's `Deserialize`
+//! from a text format read only the bare z-base-32 text.
 
 #![warn(missing_docs)]
 
