@@ -96,7 +96,7 @@ impl Default for EventRetryConfig {
 }
 
 /// Configuration settings for the Nexus Watcher service
-#[derive(Serialize, Deserialize, Clone, PartialEq)]
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct WatcherConfig {
     /// Default, prioritized homeserver. Read and written as its bare z-base-32 text; a value
     /// that is no public key fails the config load.
@@ -180,57 +180,6 @@ pub struct WatcherConfig {
     // Moderation
     pub moderation_id: PubkyId,
     pub moderated_tags: Vec<String>,
-}
-
-/// As derived, but the primary homeserver is its bare z-base-32 text: the `Debug` of its key
-/// prints `pubky<z32>`, which no log search for the stored id finds.
-impl Debug for WatcherConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Self {
-            homeserver,
-            events_limit,
-            key_based_events_limit,
-            monitored_homeservers_limit,
-            primary_hs_monitoring_interval_ms,
-            external_hs_monitoring_interval_ms,
-            hs_resolver_interval_ms,
-            hs_resolver_ttl,
-            initial_backoff_secs,
-            max_backoff_secs,
-            retry_processor_interval_ms,
-            max_file_size,
-            stack,
-            features,
-            retry,
-            moderation_id,
-            moderated_tags,
-        } = self;
-        f.debug_struct("WatcherConfig")
-            .field("homeserver", &homeserver.z32())
-            .field("events_limit", events_limit)
-            .field("key_based_events_limit", key_based_events_limit)
-            .field("monitored_homeservers_limit", monitored_homeservers_limit)
-            .field(
-                "primary_hs_monitoring_interval_ms",
-                primary_hs_monitoring_interval_ms,
-            )
-            .field(
-                "external_hs_monitoring_interval_ms",
-                external_hs_monitoring_interval_ms,
-            )
-            .field("hs_resolver_interval_ms", hs_resolver_interval_ms)
-            .field("hs_resolver_ttl", hs_resolver_ttl)
-            .field("initial_backoff_secs", initial_backoff_secs)
-            .field("max_backoff_secs", max_backoff_secs)
-            .field("retry_processor_interval_ms", retry_processor_interval_ms)
-            .field("max_file_size", max_file_size)
-            .field("stack", stack)
-            .field("features", features)
-            .field("retry", retry)
-            .field("moderation_id", moderation_id)
-            .field("moderated_tags", moderated_tags)
-            .finish()
-    }
 }
 
 impl Default for WatcherConfig {
@@ -332,25 +281,4 @@ fn default_retry_processor_interval_ms() -> u64 {
 
 fn default_max_file_size() -> u64 {
     DEFAULT_MAX_FILE_SIZE
-}
-
-#[cfg(test)]
-mod tests {
-    use super::WatcherConfig;
-
-    /// The config is logged with `Debug` at startup, and a log names a homeserver by its bare
-    /// z-base-32 text, never in the `pubky<z32>` form of its key's `Debug`.
-    #[test]
-    fn debug_names_the_homeserver_by_its_bare_z32() {
-        let config = WatcherConfig::default();
-        let hs_id = config.homeserver.z32();
-
-        let debug = format!("{config:?}");
-
-        assert!(
-            debug.contains(&format!("homeserver: \"{hs_id}\"")),
-            "{debug}"
-        );
-        assert!(!debug.contains(&format!("pubky{hs_id}")), "{debug}");
-    }
 }
