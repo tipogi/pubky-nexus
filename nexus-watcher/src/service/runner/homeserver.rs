@@ -1,7 +1,7 @@
 use super::Cycle;
 use crate::errors::EventProcessorError;
 use crate::events::retry::RetryScheduler;
-use crate::events::{Event, EventHandler};
+use crate::events::{Event, Handler};
 use crate::service::indexer::{HsEventProcessor, NexusEventProcessor};
 use crate::service::stats::{CycleReport, CycleStats};
 use nexus_common::models::homeserver::Homeserver;
@@ -19,7 +19,7 @@ pub struct HsEventProcessorRunner {
     /// See [WatcherConfig::events_limit]
     pub limit: u16,
 
-    pub event_handler: Arc<dyn EventHandler>,
+    pub event_handler: Arc<Handler>,
     /// Client the processors this runner builds poll events through
     pub client: Arc<dyn FeedReader>,
     /// PKDNS lookup the processors this runner builds resolve users' homeservers through
@@ -40,7 +40,7 @@ impl HsEventProcessorRunner {
         config: &WatcherConfig,
         client: Arc<dyn FeedReader>,
         resolver: Arc<dyn PkdnsHomeserverResolver>,
-        event_handler: Arc<dyn EventHandler>,
+        event_handler: Arc<Handler>,
         retry_scheduler: Arc<RetryScheduler>,
         shutdown_rx: Receiver<bool>,
     ) -> Self {

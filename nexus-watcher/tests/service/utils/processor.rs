@@ -6,7 +6,7 @@ use chrono::Utc;
 use nexus_common::models::homeserver::Homeserver;
 use nexus_common::models::user::{set_user_homeserver, Epoch, UserDetails};
 use nexus_watcher::errors::EventProcessorError;
-use nexus_watcher::events::{Event, EventHandler};
+use nexus_watcher::events::{Event, Handler};
 use nexus_watcher::service::{Run, RunOutcome};
 use pubky::{Keypair, PublicKey};
 use pubky_social_specs::PubkyId;
@@ -22,7 +22,7 @@ pub struct MockEventProcessor {
     sleep_duration: Option<Duration>,
     slow_run_threshold: Option<Duration>,
     shutdown_rx: Receiver<bool>,
-    event_handler: Arc<dyn EventHandler>,
+    event_handler: Arc<Handler>,
 }
 
 #[async_trait::async_trait]

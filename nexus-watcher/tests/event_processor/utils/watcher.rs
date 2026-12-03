@@ -15,7 +15,7 @@ use nexus_watcher::events::retry::event::RetryEvent;
 use nexus_watcher::events::retry::{
     IndexKey, InitialBackoff, RedisRetryStore, RetryScheduler, RetryStore,
 };
-use nexus_watcher::events::{DefaultEventHandler, Event, EventHandler};
+use nexus_watcher::events::{DefaultEventHandler, Event, Handler};
 use nexus_watcher::service::Cycle;
 use nexus_watcher::service::HsEventProcessorRunner;
 use nexus_watcher::service::KeyBasedEventProcessorRunner;
@@ -110,7 +110,7 @@ impl WatcherTest {
     ) -> HsEventProcessorRunner {
         // One retry queue: the scheduler enqueues to it and the handler's gate reads it
         let store: Arc<dyn RetryStore> = Arc::new(RedisRetryStore::new());
-        let event_handler: Arc<dyn EventHandler> = Arc::new(DefaultEventHandler::new(
+        let event_handler: Arc<Handler> = Arc::new(DefaultEventHandler::new(
             default_moderation_tests(),
             Arc::new(UserIngestor::new([], client.clone())),
             client.clone(),
@@ -513,7 +513,7 @@ impl WatcherTest {
 pub async fn retrieve_and_handle_event_line(
     event_line: &str,
     hs_pubkey: &PublicKey,
-    event_handler: Arc<dyn EventHandler>,
+    event_handler: Arc<Handler>,
 ) -> Result<(), EventProcessorError> {
     match Event::from_event_line(event_line)? {
         EventLineOutcome::Parsed(event) => event_handler.handle(&event, hs_pubkey).await,

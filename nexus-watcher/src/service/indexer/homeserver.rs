@@ -1,7 +1,7 @@
 use super::{event_span, handle_error, Run, RunOutcome};
 use crate::errors::EventProcessorError;
 use crate::events::retry::RetryScheduler;
-use crate::events::{Event, EventHandler};
+use crate::events::{Event, Handler};
 use nexus_common::db::kv::RedisError;
 use nexus_common::db::{fetch_row_from_graph, queries, GraphResult};
 use nexus_common::models::error::ModelError;
@@ -173,7 +173,7 @@ pub struct HsEventProcessor {
 
     /// See [WatcherConfig::events_limit]
     pub limit: u16,
-    pub event_handler: Arc<dyn EventHandler>,
+    pub event_handler: Arc<Handler>,
     /// Client the homeserver's events are polled through
     pub client: Arc<dyn FeedReader>,
     /// PKDNS lookup for the homeserver of a user without a `HOSTED_BY` edge

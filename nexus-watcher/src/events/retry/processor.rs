@@ -15,9 +15,10 @@ use super::store::{RedisRetryStore, RetryStore};
 use super::IndexKey;
 use super::RetryEvent;
 use super::RetryScheduler;
-use crate::events::{confirm_flip, is_flip, EventHandler, SkipReason};
-use crate::service::indexer::{RunError, RunOutcome};
+use crate::events::{confirm_flip, is_flip, Handler, SkipReason};
+use crate::service::indexer::{HsMapping, RunError, RunOutcome};
 use crate::service::SLOW_RUN_THRESHOLD;
+use pubky_social_specs::PubkyId;
 use pubky_watcher::run::run_on_own_task;
 
 /// Maximum number of retry events to fetch per batch to avoid memory spikes
@@ -29,7 +30,7 @@ const RETRY_BATCH_SIZE: usize = 100;
 /// homeserver, while this retries the entries of every homeserver, each handled as read from
 /// its own origin homeserver.
 pub struct RetryProcessor {
-    pub event_handler: Arc<dyn EventHandler>,
+    pub event_handler: Arc<Handler>,
     pub shutdown_rx: Receiver<bool>,
     pub config: EventRetryConfig,
     /// Persistence backend for retry events. Production wiring uses
@@ -80,7 +81,7 @@ impl RetryProcessor {
     /// Creates a processor retrying events from the Redis queue through `event_handler`
     pub fn new(
         config: &WatcherConfig,
-        event_handler: Arc<dyn EventHandler>,
+        event_handler: Arc<Handler>,
         shutdown_rx: Receiver<bool>,
     ) -> Self {
         let store: Arc<dyn RetryStore> = Arc::new(RedisRetryStore::new());
@@ -128,11 +129,7 @@ impl RetryProcessor {
         // PUT adds nothing, and a queued DEL, which fetches nothing, would remove what they
         // took along. The cost is a delete of something they did not take along: it is lost
         // with the entry.
-        if !self
-            .event_handler
-            .retries(&event, &origin_hs_pubkey)
-            .await?
-        {
+        if !Self::retries(&event, &origin_hs_pubkey).await? {
             return self
                 .remove_if_current(index_key, retry_event.nonce, ev_uri)
                 .await;
@@ -168,6 +165,27 @@ impl RetryProcessor {
 
         self.settle_failed_retry(index_key, &retry_event, &event, error)
             .await
+    }
+
+    /// Whether `event`, queued for a retry after it was read from `origin_hs_pubkey`, is still
+    /// that homeserver's to deliver, from the user's stored mapping in the graph: see
+    /// [`HsMapping::retries_here`]. An entry can wait an hour between attempts, and by then
+    /// its user may be read on another homeserver.
+    async fn retries(
+        event: &Event,
+        origin_hs_pubkey: &PublicKey,
+    ) -> Result<bool, EventProcessorError> {
+        let user_id = event.target.user_id();
+        let origin_hs_id = PubkyId::from(origin_hs_pubkey.clone());
+        let mapping = HsMapping::stored(user_id, &origin_hs_id).await?;
+        let retries = HsMapping::retries_here(mapping.as_ref());
+        if !retries {
+            info!(
+                %user_id, ?mapping, origin_homeserver = %origin_hs_id, event.uri = %event.uri,
+                "User is mapped to another homeserver than the one this event was read from; not retrying it"
+            );
+        }
+        Ok(retries)
     }
 
     /// Settles an entry whose retry failed with `error`: removes it, or reschedules it, as
@@ -464,7 +482,7 @@ mod tests {
     use nexus_common::types::DynError;
     use nexus_common::utils::test_utils::{random_pubky_id, NOT_A_PUBLIC_KEY};
     use nexus_common::{StackConfig, StackManager};
-    use pubky_watcher::EventType;
+    use pubky_watcher::{EventHandler, EventType};
     use tokio::sync::watch;
 
     /// Valid post URI (z32 user id + pubky.app post path) so
@@ -483,7 +501,7 @@ mod tests {
     }
 
     #[async_trait::async_trait]
-    impl EventHandler for EnqueueNewerEventHandler {
+    impl EventHandler<Event, EventProcessorError> for EnqueueNewerEventHandler {
         async fn handle(
             &self,
             _event: &Event,
@@ -496,9 +514,11 @@ mod tests {
 
     /// Lost-update clobber scenario end-to-end through the processor: the
     /// success-path removal of a fetched event must not delete the newer
-    /// entry that replaced it mid-flight.
-    #[tokio::test]
+    /// entry that replaced it mid-flight. The stack is for the processor's read of the user's
+    /// homeserver mapping, before it hands the entry to the handler.
+    #[tokio_shared_rt::test(shared)]
     async fn success_path_removal_does_not_clobber_event_enqueued_mid_flight() {
+        StackManager::setup(&StackConfig::default()).await.unwrap();
         let store: Arc<dyn RetryStore> = Arc::new(InMemoryRetryStore::new());
         let index_key = IndexKey::for_uri(URI);
         let now = Utc::now().timestamp_millis();
@@ -622,7 +642,7 @@ mod tests {
     }
 
     #[async_trait::async_trait]
-    impl EventHandler for FailingHandler {
+    impl EventHandler<Event, EventProcessorError> for FailingHandler {
         async fn handle(
             &self,
             _event: &Event,

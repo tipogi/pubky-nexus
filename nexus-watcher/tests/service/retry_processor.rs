@@ -32,7 +32,7 @@ use nexus_watcher::events::retry::{
     IndexKey, InitialBackoff, RedisRetryStore, RetryEvent, RetryProcessor, RetryScheduler,
     RetryStore, RETRY_MANAGER_EVENTS_INDEX, RETRY_MANAGER_PREFIX,
 };
-use nexus_watcher::events::{handlers, DefaultEventHandler, EventHandler};
+use nexus_watcher::events::{handlers, DefaultEventHandler, Handler};
 use nexus_watcher::service::{HsEventProcessor, Run, RunOutcome};
 use pubky::PublicKey;
 use pubky_social_specs::legacy_v0::traits::{HashId as _, TimestampId};
@@ -108,7 +108,7 @@ fn create_index_key(post_id: &str) -> IndexKey {
 fn build_processor(
     store: Arc<dyn RetryStore>,
     config: EventRetryConfig,
-    event_handler: Arc<dyn EventHandler>,
+    event_handler: Arc<Handler>,
     shutdown_rx: watch::Receiver<bool>,
 ) -> Arc<RetryProcessor> {
     Arc::new(RetryProcessor {
@@ -1780,7 +1780,7 @@ async fn test_gated_entry_is_removed_and_nothing_indexed() -> Result<()> {
     );
     let files = tempfile::TempDir::new()?;
     let store = new_in_memory_store();
-    let handler: Arc<dyn EventHandler> = Arc::new(DefaultEventHandler::new(
+    let handler: Arc<Handler> = Arc::new(DefaultEventHandler::new(
         default_moderation_tests(),
         default_ingestor_tests(),
         client,
@@ -1858,7 +1858,7 @@ async fn test_social_v1_entry_of_a_v0_user_is_removed_and_nothing_indexed() -> R
     );
     let files = tempfile::TempDir::new()?;
     let store = new_in_memory_store();
-    let handler: Arc<dyn EventHandler> = Arc::new(DefaultEventHandler::new(
+    let handler: Arc<Handler> = Arc::new(DefaultEventHandler::new(
         default_moderation_tests(),
         default_ingestor_tests(),
         client,
@@ -1928,7 +1928,7 @@ async fn test_social_v1_profile_entry_flips_a_v0_user() -> Result<()> {
     );
     let files = tempfile::TempDir::new()?;
     let store = new_in_memory_store();
-    let handler: Arc<dyn EventHandler> = Arc::new(DefaultEventHandler::new(
+    let handler: Arc<Handler> = Arc::new(DefaultEventHandler::new(
         default_moderation_tests(),
         default_ingestor_tests(),
         client,
@@ -1990,7 +1990,7 @@ fn default_handler(
     client: impl Into<Arc<MockHomeserverClient>>,
     files: &tempfile::TempDir,
     store: Arc<dyn RetryStore>,
-) -> Arc<dyn EventHandler> {
+) -> Arc<Handler> {
     let client: Arc<MockHomeserverClient> = client.into();
     Arc::new(DefaultEventHandler::new(
         default_moderation_tests(),
@@ -2058,7 +2058,7 @@ struct SeededContent {
     post_uri: String,
     tag_ids: Vec<String>,
     client: Arc<MockHomeserverClient>,
-    handler: Arc<dyn EventHandler>,
+    handler: Arc<Handler>,
     store: Arc<dyn RetryStore>,
     files: tempfile::TempDir,
 }
@@ -2926,7 +2926,7 @@ const MAX_DEPENDENCY_RETRIES: u32 = 50;
 /// and queues what fails on `store`.
 async fn primary_runner(
     client: Arc<MockHomeserverClient>,
-    handler: Arc<dyn EventHandler>,
+    handler: Arc<Handler>,
     store: Arc<dyn RetryStore>,
 ) -> Result<Arc<HsEventProcessor>> {
     let hs_pubkey = random_pk();
@@ -3307,13 +3307,7 @@ async fn held_del_queue(
     content: &str,
     retry_count: u32,
     files: &tempfile::TempDir,
-) -> Result<(
-    Arc<dyn RetryStore>,
-    Arc<dyn EventHandler>,
-    String,
-    String,
-    String,
-)> {
+) -> Result<(Arc<dyn RetryStore>, Arc<Handler>, String, String, String)> {
     let user = random_pubky_id();
     let user_id = user.to_string();
     UserDetails::from_pubky(user).put_to_graph().await?;

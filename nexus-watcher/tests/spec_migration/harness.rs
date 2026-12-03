@@ -22,7 +22,7 @@ use nexus_watcher::events::retry::{
     InMemoryRetryStore, IndexKey, InitialBackoff, RetryEvent, RetryProcessor, RetryScheduler,
     RetryStore,
 };
-use nexus_watcher::events::{DefaultEventHandler, EventHandler, Moderation};
+use nexus_watcher::events::{DefaultEventHandler, Handler, Moderation};
 use nexus_watcher::service::indexer::{KeyBasedEventProcessor, Run};
 use nexus_watcher::service::runner::{UserNotFoundBackoff, UserResumePoints};
 use nexus_watcher::service::{Cycle, HsEventProcessorRunner, KEY_BASED_RUN_BUDGET};
@@ -55,7 +55,7 @@ pub struct SpecMigrationTest {
     pub external: PubkyId,
     bulk: HsEventProcessorRunner,
     client: Arc<WatcherClient>,
-    handler: Arc<dyn EventHandler>,
+    handler: Arc<Handler>,
     ingestor: Arc<UserIngestor>,
     retry_queue: Arc<RetryQueue>,
     retry: Arc<RetryScheduler>,
@@ -94,7 +94,7 @@ impl SpecMigrationTest {
         // One retry queue: the scheduler enqueues to it and the handler's gate reads it
         let retry_queue = Arc::new(RetryQueue::default());
         let store: Arc<dyn RetryStore> = retry_queue.clone();
-        let handler: Arc<dyn EventHandler> = Arc::new(DefaultEventHandler::new(
+        let handler: Arc<Handler> = Arc::new(DefaultEventHandler::new(
             moderation,
             ingestor.clone(),
             client.clone(),

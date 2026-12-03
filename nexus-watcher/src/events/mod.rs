@@ -13,7 +13,6 @@ pub use event::{Event, ParseResult};
 pub use target::EventTarget;
 
 use crate::errors::{EventProcessorError, HsRequestError};
-use crate::service::indexer::HsMapping;
 use crate::METER_NAME;
 use nexus_common::models::takedown::is_taken_down;
 use nexus_common::WatcherConfig;
@@ -25,7 +24,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, LazyLock},
 };
-use tracing::{debug, info};
+use tracing::debug;
 
 /// Parses `uri` into the [`PubkyResource`] the client reads. Every way the SDK can refuse a
 /// URI is a validation of the request (a missing `<user>/<path>`, an invalid key, an empty
@@ -65,31 +64,13 @@ use translation::{
     translate_del, translate_put, translate_put_from_path, TranslatedDel, TranslatedPut,
 };
 
-/// Trait for handling events.
+/// The Handler every Run and the Retry processor share: `pubky-watcher`'s [`EventHandler`]
+/// over Nexus's [`Event`] and [`EventProcessorError`].
 ///
-/// This trait abstracts event handling logic to allow for flexible implementations,
-/// including mocked versions for testing.
-#[async_trait::async_trait]
-pub trait EventHandler: Send + Sync {
-    /// Handles `event`, read from the homeserver `hs_pubkey`, whose key the stored event
-    /// line starts with.
-    async fn handle(&self, event: &Event, hs_pubkey: &PublicKey)
-        -> Result<(), EventProcessorError>;
+/// [`EventHandler`]: pubky_watcher::EventHandler
+pub type Handler = dyn pubky_watcher::EventHandler<Event, EventProcessorError>;
 
-    /// Whether `event`, queued for a retry after it was read from `origin_hs_pubkey`,
-    /// is still that homeserver's to deliver. An entry can wait an hour between attempts,
-    /// and by then its user may be read on another homeserver. A handler that keeps no
-    /// user-to-homeserver mapping retries every entry.
-    async fn retries(
-        &self,
-        _event: &Event,
-        _origin_hs_pubkey: &PublicKey,
-    ) -> Result<bool, EventProcessorError> {
-        Ok(true)
-    }
-}
-
-/// Default implementation of `EventHandler` that uses the actual event handling logic.
+/// Nexus's [`Handler`]: gives each Event its meaning in the graph and Redis.
 pub struct DefaultEventHandler {
     moderation: Arc<Moderation>,
     ingestor: Arc<UserIngestor>,
@@ -141,7 +122,7 @@ impl DefaultEventHandler {
 }
 
 #[async_trait::async_trait]
-impl EventHandler for DefaultEventHandler {
+impl pubky_watcher::EventHandler<Event, EventProcessorError> for DefaultEventHandler {
     async fn handle(
         &self,
         event: &Event,
@@ -204,24 +185,6 @@ impl EventHandler for DefaultEventHandler {
         let hs_id = PubkyId::from(hs_pubkey.clone());
         event.to_event_line(&hs_id).store().await?;
         Ok(())
-    }
-
-    async fn retries(
-        &self,
-        event: &Event,
-        origin_hs_pubkey: &PublicKey,
-    ) -> Result<bool, EventProcessorError> {
-        let user_id = event.target.user_id();
-        let origin_hs_id = PubkyId::from(origin_hs_pubkey.clone());
-        let mapping = HsMapping::stored(user_id, &origin_hs_id).await?;
-        let retries = HsMapping::retries_here(mapping.as_ref());
-        if !retries {
-            info!(
-                %user_id, ?mapping, origin_homeserver = %origin_hs_id, event.uri = %event.uri,
-                "User is mapped to another homeserver than the one this event was read from; not retrying it"
-            );
-        }
-        Ok(retries)
     }
 }
 

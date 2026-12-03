@@ -15,7 +15,7 @@ pub(crate) use task_runner::{run_periodic_tasks, PeriodicTask};
 pub use user_hs_resolver::UserHsResolverRunner;
 
 use crate::events::retry::{RetryProcessor, RetryScheduler};
-use crate::events::{DefaultEventHandler, EventHandler};
+use crate::events::{DefaultEventHandler, Handler};
 use crate::service::constants::DEFAULT_WATCHER_CONFIG_TOML;
 use crate::service::task_runner::task_results_into_result;
 use crate::NexusWatcherBuilder;
@@ -88,7 +88,7 @@ impl NexusWatcher {
         let hs_resolver_interval_ms = config.hs_resolver_interval_ms;
         let retry_processor_interval_ms = config.retry_processor_interval_ms;
 
-        let event_handler: Arc<dyn EventHandler> = Arc::new(DefaultEventHandler::from_config(
+        let event_handler: Arc<Handler> = Arc::new(DefaultEventHandler::from_config(
             &config,
             client.clone(),
             client.clone(),

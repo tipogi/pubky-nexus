@@ -18,7 +18,7 @@ use nexus_common::utils::test_utils::default_ingestor_tests;
 use nexus_watcher::events::handlers::file::sync_put_v1;
 use nexus_watcher::events::inputs::ResourceKey;
 use nexus_watcher::events::retry::{IndexKey, RetryEvent, RetryScheduler};
-use nexus_watcher::events::{DefaultEventHandler, EventHandler};
+use nexus_watcher::events::{DefaultEventHandler, Handler};
 use nexus_watcher::EventProcessorError;
 use pubky::{Keypair, ResourcePath};
 use pubky_social_specs::traits::HashId;
@@ -195,11 +195,9 @@ async fn assert_not_stored(test: &WatcherTest, user_id: &str, file: &V1File) {
 
 /// A handler over a homeserver that serves nothing: every blob fetch is a 404 and is recorded,
 /// so a test can tell whether the handler asked for the bytes at all.
-pub(super) fn handler_over_mock(
-    files_path: &Path,
-) -> (Arc<dyn EventHandler>, Arc<MockHomeserverClient>) {
+pub(super) fn handler_over_mock(files_path: &Path) -> (Arc<Handler>, Arc<MockHomeserverClient>) {
     let client = Arc::new(MockHomeserverClient::default());
-    let handler: Arc<dyn EventHandler> = Arc::new(DefaultEventHandler::new(
+    let handler: Arc<Handler> = Arc::new(DefaultEventHandler::new(
         default_moderation_tests(),
         default_ingestor_tests(),
         client.clone(),

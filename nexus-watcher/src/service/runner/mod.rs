@@ -17,13 +17,14 @@ mod tests {
     use super::HomeserverBackoff;
     use super::*;
     use crate::errors::EventProcessorError;
-    use crate::events::{Event, EventHandler};
+    use crate::events::{Event, Handler};
     use crate::service::indexer::{NexusEventProcessor, RunError};
     use crate::service::indexer::{Run, RunOutcome};
     use crate::service::stats::{CycleReport, TurnStatus};
     use nexus_common::types::DynError;
     use nexus_common::utils::test_utils::random_pk;
     use pubky::PublicKey;
+    use pubky_watcher::EventHandler;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
@@ -33,7 +34,7 @@ mod tests {
     struct NoopHandler;
 
     #[async_trait::async_trait]
-    impl EventHandler for NoopHandler {
+    impl EventHandler<Event, EventProcessorError> for NoopHandler {
         async fn handle(
             &self,
             _event: &Event,
@@ -46,7 +47,7 @@ mod tests {
     /// Processor whose run takes `work`, and is slow past `slow_run_threshold`. It counts the most
     /// of its runs going at once.
     struct SlowProcessor {
-        handler: Arc<dyn EventHandler>,
+        handler: Arc<Handler>,
         hs_pubkey: PublicKey,
         work: Duration,
         slow_run_threshold: Duration,
@@ -205,7 +206,7 @@ mod tests {
 
     /// Processor whose every run stops at its budget.
     struct BudgetProcessor {
-        handler: Arc<dyn EventHandler>,
+        handler: Arc<Handler>,
         hs_pubkey: PublicKey,
     }
 
