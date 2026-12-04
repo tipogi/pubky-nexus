@@ -41,7 +41,7 @@ async fn test_shutdown_signal() -> Result<()> {
         }
     });
 
-    let stats = runner.run().await.unwrap().0;
+    let stats = runner.run().await.unwrap().into_stats();
 
     // run excludes the primary HS (0s sleep).
     // Of the remaining 2 (2s, 4s sleep), the shutdown signal fires after 1s.

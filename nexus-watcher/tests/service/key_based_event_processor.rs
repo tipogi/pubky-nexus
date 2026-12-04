@@ -624,7 +624,7 @@ async fn key_based_runner_backs_off_homeserver_after_spent_budget() -> Result<()
     let mut runner = runner(source);
     runner.budget = Duration::ZERO;
 
-    let stats = runner.run().await?.0;
+    let stats = runner.run().await?.into_stats();
 
     let run = stats
         .turns
@@ -669,7 +669,7 @@ async fn key_based_runner_gives_no_turn_to_a_homeserver_id_that_is_no_canonical_
         .param("ids", hs_ids),
     )
     .await?;
-    let stats = result?.0;
+    let stats = result?.into_stats();
 
     assert!(
         stats

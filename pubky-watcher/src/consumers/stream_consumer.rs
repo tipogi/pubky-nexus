@@ -31,6 +31,7 @@ pub const DEFAULT_STREAM_PATH: &str = "/pub/";
 /// Handler ([`Self::handler`]), the events limit ([`Self::events_limit`]), the path
 /// ([`Self::path`]), the Budget ([`Self::budget`]) and the shutdown signal
 /// ([`Self::shutdown`]); the User pubkeys are given to each [`StreamConsumer::run`].
+#[must_use = "a builder does nothing until `build` is called"]
 pub struct StreamConsumerBuilder<H> {
     hs_pubkey: PublicKey,
     handler: H,
@@ -39,6 +40,18 @@ pub struct StreamConsumerBuilder<H> {
     budget: Option<Duration>,
     reader: Arc<dyn StreamReader>,
     shutdown_rx: Receiver<bool>,
+}
+
+/// Leaves out the Handler and the reader, which need not print.
+impl<H> Debug for StreamConsumerBuilder<H> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamConsumerBuilder")
+            .field("hs_pubkey", &self.hs_pubkey)
+            .field("events_limit", &self.events_limit)
+            .field("path", &self.path)
+            .field("budget", &self.budget)
+            .finish_non_exhaustive()
+    }
 }
 
 impl StreamConsumerBuilder<Missing> {
@@ -359,6 +372,18 @@ pub struct StreamConsumer<Err> {
     config: Arc<Config<Err>>,
 }
 
+/// Leaves out the Handler and the reader, which need not print.
+impl<Err> Debug for StreamConsumer<Err> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamConsumer")
+            .field("hs_pubkey", &self.config.hs_pubkey)
+            .field("events_limit", &self.config.events_limit)
+            .field("path", &self.config.path)
+            .field("budget", &self.config.budget)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<Err> StreamConsumer<Err>
 where
     Err: Display + Debug + Send + Sync + 'static,
@@ -418,7 +443,7 @@ where
             users,
         });
         let read_run = run.clone();
-        run_consumer(run.instance_name(), &run.config.hs_pubkey_z32, async move {
+        run_consumer(run.instance_name(), &run.config.hs_pubkey, async move {
             read_run.read().await
         })
         .await

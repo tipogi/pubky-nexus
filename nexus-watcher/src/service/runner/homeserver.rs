@@ -95,6 +95,6 @@ impl Cycle<Event, EventProcessorError> for HsEventProcessorRunner {
             debug!(homeserver = %hs_id, ?duration, ?status, "Primary homeserver run completed");
         }
 
-        CycleReport(stats)
+        CycleReport::new(stats)
     }
 }

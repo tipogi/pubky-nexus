@@ -20,7 +20,7 @@ mod tests {
     use crate::events::{Event, Handler};
     use crate::service::indexer::{NexusEventProcessor, RunError};
     use crate::service::indexer::{Run, RunOutcome};
-    use crate::service::stats::{CycleReport, TurnStatus};
+    use crate::service::stats::TurnStatus;
     use nexus_common::types::DynError;
     use nexus_common::utils::test_utils::random_pk;
     use pubky::PublicKey;
@@ -177,7 +177,7 @@ mod tests {
         runner.backoff.record_failure(&runner.hs_pubkeys[0].z32());
         runner.backoff.record_failure(&runner.hs_pubkeys[1].z32());
 
-        let CycleReport(stats) = runner.run().await.unwrap();
+        let stats = runner.run().await.unwrap().into_stats();
 
         // The two highest-priority HSs are in backoff, so the next two take their slots
         assert_eq!(*runner.built.lock().await, runner.hs_pubkeys[2..4]);
@@ -192,8 +192,8 @@ mod tests {
         let runner = RecordingRunner::new(1, usize::MAX)
             .with_processors_taking(Duration::from_millis(300), Duration::from_millis(50));
 
-        let CycleReport(first) = runner.run().await.unwrap();
-        let CycleReport(second) = runner.run().await.unwrap();
+        let first = runner.run().await.unwrap().into_stats();
+        let second = runner.run().await.unwrap().into_stats();
 
         let processor = runner.processor.as_ref().expect("set above");
         assert_eq!(processor.peak(), 1, "two runs were going at once");

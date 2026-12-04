@@ -21,6 +21,7 @@ use crate::run::{Run, RunError};
 /// How one Homeserver's Turn in a Cycle ended: how its Run went, or why it had none.
 /// Recorded in [`Turn::status`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TurnStatus {
     /// [`Cycle::build_run`] failed, so the Homeserver had no Run.
     FailedToBuild,
@@ -38,6 +39,7 @@ pub enum TurnStatus {
 
 /// A Turn: one Homeserver's place in a Cycle, its Run or the reason it had none.
 /// Collected in [`CycleStats`].
+#[derive(Debug)]
 #[non_exhaustive]
 pub struct Turn {
     /// The Homeserver pubkey, as [`Cycle::homeservers`] listed it.
@@ -51,7 +53,8 @@ pub struct Turn {
 
 /// Every Homeserver's Turn in a Cycle, in order.
 /// Handed to [`Cycle::after_cycle`].
-#[derive(Default)]
+#[derive(Debug, Default)]
+#[non_exhaustive]
 pub struct CycleStats {
     /// One [`Turn`] per Homeserver, in the order they were taken.
     pub turns: Vec<Turn>,
@@ -112,7 +115,21 @@ impl CycleStats {
 
 /// A Cycle's [`CycleStats`] once [`Cycle::after_cycle`] has been through them.
 /// [`Cycle::run`] returns it.
-pub struct CycleReport(pub CycleStats);
+#[derive(Debug)]
+pub struct CycleReport(CycleStats);
+
+impl CycleReport {
+    /// The report of a Cycle whose Turns are `stats`.
+    /// Built by an implementation of [`Cycle::after_cycle`].
+    pub fn new(stats: CycleStats) -> Self {
+        Self(stats)
+    }
+
+    /// The [`CycleStats`] the report holds.
+    pub fn into_stats(self) -> CycleStats {
+        self.0
+    }
+}
 
 /// The [`TurnStatus`] a Run that ended with `result` is recorded with.
 pub fn turn_status_from_run<Err>(result: Result<(), RunError<Err>>) -> TurnStatus {
@@ -189,7 +206,7 @@ where
     ///
     /// No-op default implementation. A Cycle that reports its Turns should overwrite this.
     async fn after_cycle(&self, stats: CycleStats) -> CycleReport {
-        CycleReport(stats)
+        CycleReport::new(stats)
     }
 
     /// One Cycle: gives each Homeserver its Turn, building and running its Run.
@@ -273,7 +290,7 @@ mod tests {
     use pubky::{Keypair, PublicKey};
     use tokio::sync::watch::{self, Receiver};
 
-    use super::{Cycle, CycleReport};
+    use super::Cycle;
     use crate::fixtures::an_error_line_contains;
     use crate::run::Run;
 
@@ -308,7 +325,7 @@ mod tests {
         let hs_pubkey = Keypair::random().public_key();
         let homeserver = format!("homeserver={}", hs_pubkey.z32());
 
-        let CycleReport(stats) = NoRunBuilt(hs_pubkey).run().await.unwrap();
+        let stats = NoRunBuilt(hs_pubkey).run().await.unwrap().into_stats();
 
         assert_eq!(stats.count_failed_to_build(), 1);
         logs_assert(|lines| {

@@ -70,6 +70,7 @@ impl<Err> RunError<Err> {
 /// How one Event line parsed.
 /// Returned by [`FromEventLine::from_event_line`].
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum EventLineOutcome<E> {
     /// A line the Indexer handles.
     /// Handed to [`Run::handle_event`].
@@ -125,7 +126,7 @@ where
     async fn run(self: Arc<Self>) -> Result<(), RunError<Err>> {
         let slow_run_threshold = self.slow_run_threshold().unwrap_or(SLOW_RUN_THRESHOLD);
         let instance_name = self.instance_name();
-        let hs_pubkey = self.hs_pubkey().as_inner().to_string();
+        let hs_pubkey = self.hs_pubkey().clone();
         run_on_own_task(
             instance_name,
             Some(&hs_pubkey),
@@ -255,8 +256,8 @@ where
 /// further threshold, and still waited for: it is not stopped, so the next Run cannot start
 /// next to it. A Run that never returns therefore holds up its caller for good.
 ///
-/// `hs_pubkey` is the Homeserver the Run is bound to, named in its span. A Run that is not
-/// bound to one Homeserver names none.
+/// `hs_pubkey` is the Homeserver pubkey the Run is bound to, named in its span as bare
+/// z-base-32 text. A Run that is not bound to one Homeserver names none.
 /// It fails with [`RunError::Panicked`] or [`RunError::Internal`], or with
 /// [`RunError::BudgetSpent`] when the Run returns [`RunOutcome::BudgetSpent`].
 ///
@@ -278,12 +279,12 @@ where
 /// ([`EventHandler::handle`](crate::EventHandler::handle)).
 pub async fn run_on_own_task<Err>(
     instance_name: &'static str,
-    hs_pubkey: Option<&str>,
+    hs_pubkey: Option<&PublicKey>,
     slow_run_threshold: Duration,
     run_internal: impl Future<Output = Result<RunOutcome, Err>> + Send + 'static,
 ) -> Result<(), RunError<Err>>
 where
-    Err: Debug + Send + 'static,
+    Err: Display + Debug + Send + 'static,
 {
     match wait_on_own_task(instance_name, hs_pubkey, slow_run_threshold, run_internal).await {
         Ok(Ok(RunOutcome::Completed)) => Ok(()),
@@ -301,7 +302,7 @@ pub(crate) struct Panicked;
 /// [`run_on_own_task`] says under "Cancel safety".
 pub(crate) async fn wait_on_own_task<T, Err>(
     instance_name: &'static str,
-    hs_pubkey: Option<&str>,
+    hs_pubkey: Option<&PublicKey>,
     slow_run_threshold: Duration,
     run: impl Future<Output = Result<T, Err>> + Send + 'static,
 ) -> Result<Result<T, Err>, Panicked>
@@ -309,7 +310,7 @@ where
     T: Send + 'static,
     Err: Debug + Send + 'static,
 {
-    let homeserver = hs_pubkey.map(tracing::field::display);
+    let homeserver = hs_pubkey.map(|hs_pubkey| tracing::field::display(hs_pubkey.as_inner()));
     let span = tracing::info_span!(
         "watcher.run",
         service = %instance_name,
@@ -376,6 +377,7 @@ mod tests {
     use std::convert::Infallible;
     use std::time::Duration;
 
+    use pubky::Keypair;
     use tokio::sync::oneshot;
 
     use super::{run_on_own_task, RunOutcome};
@@ -409,9 +411,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     #[tracing_test::traced_test]
     async fn a_slow_run_is_logged_at_every_threshold_and_still_waited_for() {
+        let hs_pubkey = Keypair::random().public_key();
         let result = run_on_own_task::<Infallible>(
             "SlowRun",
-            Some("homeserver"),
+            Some(&hs_pubkey),
             Duration::from_secs(60),
             async {
                 tokio::time::sleep(Duration::from_secs(250)).await;
@@ -441,16 +444,17 @@ mod tests {
     }
 
     /// What a Run logs on its task is in the Run's span, `watcher.run`, which carries the
-    /// Run's label and its Homeserver. The span is at `info`, so an Indexer that logs at
-    /// `info` keeps both on every line of a Run.
+    /// Run's label and its Homeserver pubkey, as bare z-base-32 text. The span is at `info`,
+    /// so an Indexer that logs at `info` keeps both on every line of a Run.
     #[tokio::test]
     #[tracing_test::traced_test]
     async fn a_run_logs_in_the_span_watcher_run() {
         let (span_tx, span_rx) = oneshot::channel();
+        let hs_pubkey = Keypair::random().public_key();
 
         let result = run_on_own_task::<Infallible>(
             "LoggingRun",
-            Some("homeserver"),
+            Some(&hs_pubkey),
             Duration::from_secs(60),
             async {
                 tracing::info!("logged by the run");
@@ -466,11 +470,14 @@ mod tests {
             span_rx.await.unwrap(),
             Some(("watcher.run", tracing::Level::INFO))
         );
-        let span = "watcher.run{service=LoggingRun homeserver=homeserver}";
+        let span = format!(
+            "watcher.run{{service=LoggingRun homeserver={}}}",
+            hs_pubkey.z32()
+        );
         logs_assert(|lines| {
             lines
                 .iter()
-                .any(|line| line.contains(span) && line.contains("logged by the run"))
+                .any(|line| line.contains(&span) && line.contains("logged by the run"))
                 .then_some(())
                 .ok_or(format!("no line logged by the run is in the span {span}"))
         });

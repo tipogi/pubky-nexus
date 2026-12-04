@@ -123,7 +123,7 @@ async fn main() -> Result<(), BoxError> {
 
     for n in 1..=CYCLES {
         println!("Cycle {n}/{CYCLES}");
-        let stats = cycle.run().await?.0;
+        let stats = cycle.run().await?.into_stats();
         if stats.count_ok() != 1 {
             return Err("the Run failed".into());
         }

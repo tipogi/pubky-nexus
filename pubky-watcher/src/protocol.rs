@@ -36,6 +36,7 @@ pub const CURSOR_PREFIX: &str = "cursor: ";
 /// wins, being the position the Homeserver ends the Batch at.
 /// Built by [`FeedBatch::split`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct FeedBatch<'a> {
     /// The Event lines, in the order the Homeserver sent them, for
     /// [`FromEventLine::from_event_line`](crate::run::FromEventLine::from_event_line).

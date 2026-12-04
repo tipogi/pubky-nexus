@@ -239,7 +239,7 @@ impl Cycle<Event, EventProcessorError> for KeyBasedEventProcessorRunner {
             info!(hs_ok = count_ok, "Key-based indexing finished");
         }
 
-        CycleReport(stats)
+        CycleReport::new(stats)
     }
 }
 

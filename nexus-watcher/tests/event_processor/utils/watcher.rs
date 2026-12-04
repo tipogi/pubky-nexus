@@ -517,7 +517,8 @@ pub async fn retrieve_and_handle_event_line(
 ) -> Result<(), EventProcessorError> {
     match Event::from_event_line(event_line)? {
         EventLineOutcome::Parsed(event) => event_handler.handle(&event, hs_pubkey).await,
-        EventLineOutcome::Skipped | EventLineOutcome::Unrecognized { .. } => Ok(()),
+        // Skipped, unrecognized, or a variant the crate adds later
+        _ => Ok(()),
     }
 }
 

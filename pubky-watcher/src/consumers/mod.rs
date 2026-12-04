@@ -197,6 +197,7 @@ impl FeedOutcome {
 /// # Ok(())
 /// # }
 /// ```
+#[derive(Debug)]
 pub struct Watcher;
 
 impl Watcher {
@@ -256,7 +257,7 @@ impl Watcher {
 /// outcome. A panic is [`WatcherError::Panicked`].
 async fn run_consumer<T, Err>(
     instance_name: &'static str,
-    hs_pubkey: &str,
+    hs_pubkey: &PublicKey,
     read: impl Future<Output = Result<T, WatcherError<Err>>> + Send + 'static,
 ) -> Result<T, WatcherError<Err>>
 where

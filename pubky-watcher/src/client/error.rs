@@ -37,6 +37,7 @@ impl ClientError {
 /// which Read failed before the `kind`, and chooses how long by the `kind` only then.
 #[derive(Debug, Clone, thiserror::Error)]
 #[error("{op:?} {hs}: {kind}")]
+#[non_exhaustive]
 pub struct HsError {
     /// The Homeserver pubkey the Read went to, as z-base-32 text, or for
     /// [`ResourceReader::read_blob_by_record`](super::ResourceReader::read_blob_by_record), the

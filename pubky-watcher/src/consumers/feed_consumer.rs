@@ -16,12 +16,23 @@ use crate::{EventHandler, FeedEvent, FeedReader};
 /// Builds a [`FeedConsumer`]: see [`Watcher::feed`](super::Watcher::feed). It sets the
 /// Handler ([`Self::handler`]), the events limit ([`Self::events_limit`]) and the shutdown
 /// signal ([`Self::shutdown`]).
+#[must_use = "a builder does nothing until `build` is called"]
 pub struct FeedConsumerBuilder<H> {
     hs_pubkey: PublicKey,
     handler: H,
     events_limit: u16,
     reader: Arc<dyn FeedReader>,
     shutdown_rx: Receiver<bool>,
+}
+
+/// Leaves out the Handler and the reader, which need not print.
+impl<H> Debug for FeedConsumerBuilder<H> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FeedConsumerBuilder")
+            .field("hs_pubkey", &self.hs_pubkey)
+            .field("events_limit", &self.events_limit)
+            .finish_non_exhaustive()
+    }
 }
 
 impl FeedConsumerBuilder<Missing> {
@@ -81,7 +92,6 @@ impl<H> FeedConsumerBuilder<H> {
         validate_limit(self.events_limit)?;
         Ok(FeedConsumer {
             config: Arc::new(Config {
-                hs_pubkey_z32: self.hs_pubkey.z32(),
                 hs_pubkey: self.hs_pubkey,
                 handler: Arc::new(self.handler),
                 events_limit: self.events_limit,
@@ -94,7 +104,6 @@ impl<H> FeedConsumerBuilder<H> {
 
 struct Config<Err> {
     hs_pubkey: PublicKey,
-    hs_pubkey_z32: String,
     handler: Arc<dyn EventHandler<FeedEvent, Err>>,
     events_limit: u16,
     reader: Arc<dyn FeedReader>,
@@ -105,6 +114,16 @@ struct Config<Err> {
 /// [`Self::run`]. `Err` is its Handler's error.
 pub struct FeedConsumer<Err> {
     config: Arc<Config<Err>>,
+}
+
+/// Leaves out the Handler and the reader, which need not print.
+impl<Err> Debug for FeedConsumer<Err> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FeedConsumer")
+            .field("hs_pubkey", &self.config.hs_pubkey)
+            .field("events_limit", &self.config.events_limit)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<Err> FeedConsumer<Err>
@@ -141,7 +160,7 @@ where
             cursor,
         });
         let read_run = run.clone();
-        run_consumer(run.instance_name(), &run.config.hs_pubkey_z32, async move {
+        run_consumer(run.instance_name(), &run.config.hs_pubkey, async move {
             read_run.read().await
         })
         .await

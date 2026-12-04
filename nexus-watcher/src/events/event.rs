@@ -50,6 +50,12 @@ impl FromEventLine for Event {
             EventLineOutcome::Unrecognized { reason } => {
                 return Err(EventProcessorError::InvalidEventLine(reason))
             }
+            // The crate's enum can gain a variant; it reads no line this way today
+            _ => {
+                return Err(EventProcessorError::InvalidEventLine(
+                    "read by the crate in a way Nexus does not handle".to_string(),
+                ))
+            }
         };
 
         let parsed = Self::from_parts(feed_event.event_type, feed_event.uri().to_string())?;

@@ -61,6 +61,7 @@
 //! from a text format read only the bare z-base-32 text.
 
 #![warn(missing_docs)]
+#![warn(missing_debug_implementations)]
 
 mod client;
 mod consumers;
