@@ -81,8 +81,7 @@ pub enum EventLineOutcome<E> {
     /// A line naming a Resource the Indexer does not recognise.
     /// Logged and skipped by [`Run::handle_event_line`].
     Unrecognized {
-        /// Why the Resource was not recognised, for the log.
-        /// Logged by [`Run::handle_event_line`], cut to its first 4 KiB.
+        /// Why the Resource was not recognised, logged by [`Run::handle_event_line`].
         reason: String,
     },
 }
@@ -262,8 +261,6 @@ where
 ///
 /// `hs_pubkey` is the Homeserver pubkey the Run is bound to, named in its span as bare
 /// z-base-32 text. A Run that is not bound to one Homeserver names none.
-/// It fails with [`RunError::Panicked`] or [`RunError::Internal`], or with
-/// [`RunError::BudgetSpent`] when the Run returns [`RunOutcome::BudgetSpent`].
 ///
 /// # Panics
 ///
@@ -278,13 +275,9 @@ where
 /// Cursor store. To end a Run and keep its Checkpoints, use the shutdown signal the Run
 /// watches.
 ///
-/// The task ends the next time it has to wait: at an await whose future is not ready at
-/// once (it returns `Pending`). A task waiting at one is never polled again. A task being
-/// polled on another worker thread when the future is dropped runs on until it has to wait,
-/// and an await that is ready at once does not count: a Handler that never waits can still be
-/// handed the rest of the Batch in hand, and the Events of further Reads that answer at
-/// once, while a Run started right after hands it the same Events. That stretch is the only
-/// one in which the two Runs overlap. A Handler call may be cancelled between two awaits
+/// The task stops at its next await that is not ready at once. Until then, a Handler that
+/// never waits may still be handed Events while a Run started right after hands it the same
+/// ones. A Handler call may be cancelled between two awaits
 /// ([`EventHandler::handle`](crate::EventHandler::handle)).
 pub async fn run_on_own_task<Err>(
     instance_name: &'static str,
@@ -328,7 +321,6 @@ where
     let started = tokio::time::Instant::now();
     let mut handle = tokio::spawn(run.instrument(span));
     // Left running, the task would read from the same Cursors as the caller's next Run.
-    // Aborting an ended task does nothing.
     let _abort_on_drop = AbortOnDrop(handle.abort_handle());
 
     let join_result = loop {
@@ -343,13 +335,8 @@ where
         }
     };
 
-    // The JoinError can be:
-    // - join_error.is_panic() => panic by the inner future
-    // - join_error.is_cancelled() => inner future was abruptly interrupted, for example
-    //   - JoinHandle::abort() is called on the handle
-    //   - the Tokio runtime is shut down
-    // `AbortOnDrop` aborts the task only once nobody waits here, and a Run is stopped
-    // gracefully through the shutdown signal, so we consider all JoinErrors as panics.
+    // Every `JoinError` counts as a panic: `AbortOnDrop` cancels the task only once nobody
+    // waits here, so the only other cause is the runtime shutting down.
     let result = join_result
         .inspect_err(|je| {
             error!(

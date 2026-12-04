@@ -43,7 +43,6 @@ pub struct StreamConsumerBuilder<H> {
     shutdown_rx: Receiver<bool>,
 }
 
-/// Leaves out the Handler and the reader, which need not print.
 impl<H> Debug for StreamConsumerBuilder<H> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("StreamConsumerBuilder")
@@ -67,7 +66,6 @@ impl StreamConsumerBuilder<Missing> {
             path: DEFAULT_STREAM_PATH.to_string(),
             budget: None,
             reader: Arc::new(client),
-            // Its sender is dropped at once, so it never turns `true`.
             shutdown_rx: watch::channel(false).1,
         }
     }
@@ -89,23 +87,14 @@ impl<H> StreamConsumerBuilder<H> {
         self
     }
 
-    /// The Budget of each Run: how long it may go on reading users. A Run has none unless it
-    /// is set, and then reads every user it is given.
+    /// The Budget of each Run: how long it may go on reading users. Without one, a Run reads
+    /// every user it is given.
     ///
-    /// The Budget starts when the Run starts and is looked at after each user, so a Run
-    /// always reads at least one user, and one user's Batch (at most the events limit) is
-    /// never cut short: it may take the Run past its Budget. When the Budget has run out and
-    /// users are left, the Run stops at the user just read, with
-    /// [`StopReason::BudgetSpent`]. The Run does not reorder the users: give the next Run
-    /// [`StreamOutcome::next_users`], which start from the user after the one named, or the
-    /// users past the Budget's reach are never read. A Budget that runs out after the last
-    /// user does not stop the Run.
-    ///
-    /// One user's Read can take longer than the Client's request timeout
-    /// ([`WatcherClientBuilder::request_timeout`](crate::WatcherClientBuilder::request_timeout)),
-    /// which bounds each request: a rate-limited Read is sent up to three more times. A Budget
-    /// bounds a Run with many users where that timeout alone does not, and a Run can go past
-    /// it by one user's Read and Batch.
+    /// The Budget is looked at after each user, so a Run always reads at least one user,
+    /// never cuts a user's Batch short, and can go past its Budget by one user's Read and
+    /// Batch. When it has run out and users are left, the Run stops at the user just read,
+    /// with [`StopReason::BudgetSpent`]; give the next Run [`StreamOutcome::next_users`], or
+    /// the users past the Budget's reach are never read.
     pub fn budget(mut self, budget: Duration) -> Self {
         self.budget = Some(budget);
         self
@@ -129,10 +118,8 @@ impl<H> StreamConsumerBuilder<H> {
     /// The shutdown signal: once `shutdown_rx` turns `true`, a Run stops with
     /// [`StopReason::Shutdown`]: before the next user, before the next Event, or during a
     /// Read, which is dropped. A Handler call is never cut short. A signal whose sender is
-    /// dropped while it is `false` can no longer turn `true`, and never stops a Run; one
-    /// that turned `true` before its sender was dropped still does. Without it, a Run never
-    /// stops for shutdown: end it by dropping its future, which loses its Checkpoints (see
-    /// [`StreamConsumer::run`]).
+    /// dropped while it is `false` never stops a Run. Without it, a Run never stops for
+    /// shutdown.
     pub fn shutdown(mut self, shutdown_rx: Receiver<bool>) -> Self {
         self.shutdown_rx = shutdown_rx;
         self
@@ -179,7 +166,6 @@ struct Config<Err> {
 }
 
 impl<Err> Config<Err> {
-    /// Stops the Run with [`StopReason::Shutdown`] if the shutdown signal is `true`.
     fn check_shutdown(&self) -> Result<(), BatchEnd<Err>> {
         if *self.shutdown_rx.borrow() {
             return Err(BatchEnd::Stopped(StopReason::Shutdown));
@@ -187,8 +173,6 @@ impl<Err> Config<Err> {
         Ok(())
     }
 
-    /// Whether the Run that started at `started` has spent its Budget. A Run without one
-    /// never has.
     fn budget_spent(&self, started: Instant) -> bool {
         self.budget
             .is_some_and(|budget| started.elapsed() >= budget)
@@ -239,8 +223,7 @@ impl<Err> Config<Err> {
 pub struct StreamOutcome<Err> {
     /// One Checkpoint per User pubkey the Run was given, in the order given: the Cursor with
     /// every Event of that User pubkey before it handled. They are the ones an Indexer may
-    /// store. They have the shape of the Run's input; the next Run's users are
-    /// [`Self::next_users`], the same Checkpoints rotated past the user a stopped Run names.
+    /// store, and the next Run is given [`Self::next_users`].
     ///
     /// A Checkpoint moves after each Event the Handler handled, and never past an Event it
     /// did not handle, as [`EventHandler::handle`] says under "A Consumer never skips an
@@ -268,10 +251,7 @@ pub struct StreamOutcome<Err> {
     /// is not a failure: the user it stops the Run at ([`StopReason::BudgetSpent`]) is also
     /// listed here when their Batch ended early.
     ///
-    /// It holds at most one entry per user given, as a Batch ends early once. A
-    /// `Homeserver` entry from a [`WatcherClient`](crate::WatcherClient) holds at most 4 KiB
-    /// of text the Homeserver wrote, as each [`HsErrorKind`] built by its constructors does.
-    /// A `Handler` entry holds what the Handler returned, which the crate does not bound.
+    /// It holds at most one entry per user given, as a Batch ends early once.
     pub failures: Vec<(PublicKey, WatcherError<Err>)>,
     /// The Events the Handler handled, each through [`EventHandler::handle`]. It counts those
     /// of a user listed in [`Self::failures`] too: the ones handled before their Batch ended.
@@ -281,20 +261,18 @@ pub struct StreamOutcome<Err> {
     /// no users.
     ///
     /// The users after the one named were not read, and every Checkpoint in
-    /// [`Self::checkpoints`] may still be stored. [`Self::next_users`] puts the user named
-    /// last, whatever the [`StopReason`], so that the next Run reads the others first.
+    /// [`Self::checkpoints`] may still be stored.
     pub stopped: Option<(PublicKey, StopReason)>,
 }
 
 impl<Err> StreamOutcome<Err> {
-    /// The users to give the next [`StreamConsumer::run`]: [`Self::checkpoints`], rotated so
-    /// that the user [`Self::stopped`] names goes last, whatever the [`StopReason`], or as
-    /// they are when the Run did not stop.
-    ///
-    /// Rotating skips no user and moves no Checkpoint: it only changes who is read first.
-    /// Without it, a user whose Read stops every Run, or a Budget that runs out on every Run
-    /// at the same user, keeps the users after them from ever being read. Users A, B and C,
+    /// The users to give the next [`StreamConsumer::run`]: [`Self::checkpoints`], with the user
+    /// [`Self::stopped`] names moved last, whatever the [`StopReason`]. Users A, B and C,
     /// where the Run stopped at B, are next read as C, A, B.
+    ///
+    /// It skips no user and moves no Checkpoint. Without it, a user whose Read stops every
+    /// Run, or a Budget that runs out at the same user every Run, keeps the users after them
+    /// from ever being read.
     pub fn next_users(&self) -> Vec<(PublicKey, EventCursor)> {
         let mut users = self.checkpoints.clone();
         if let Some((stopped_at, _)) = &self.stopped {
@@ -314,16 +292,10 @@ impl<Err> StreamOutcome<Err> {
 pub enum StopReason {
     /// The shutdown signal ([`StreamConsumerBuilder::shutdown`]) turned `true`. It is the
     /// Indexer's own stop, and says nothing about the Homeserver.
-    ///
-    /// The Run sees it before each user, before each Event, and while a Read is in flight. A
-    /// Read in flight is dropped, not waited for, and the user [`StreamOutcome::stopped`]
-    /// names keeps the Cursor they were given. A Handler call is never cut short: that user's
-    /// Checkpoint is the last Event handled.
     Shutdown,
     /// The Homeserver could not be read, with the [`HsError`] of the Read that failed. Its
-    /// [`HsErrorKind`] is `Timeout`, `Transport`, `ServerError` or `RateLimited`; the Client
-    /// has already retried a rate-limited Read before it returns that kind. Any other kind
-    /// ends one user's Batch and is listed in [`StreamOutcome::failures`].
+    /// [`HsErrorKind`] is `Timeout`, `Transport`, `ServerError` or `RateLimited`. Any other
+    /// kind ends one user's Batch and is listed in [`StreamOutcome::failures`].
     ///
     /// The Run does not go on to the next user: each of these kinds says the Homeserver
     /// itself is unavailable ([`HsError::homeserver_unavailable`]), and each further user
@@ -359,7 +331,6 @@ pub struct StreamConsumer<Err> {
     config: Arc<Config<Err>>,
 }
 
-/// Leaves out the Handler and the reader, which need not print.
 impl<Err> Debug for StreamConsumer<Err> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("StreamConsumer")
@@ -377,11 +348,9 @@ where
 {
     /// Makes one Run over `users`, pairs of a User pubkey and the Cursor to read it from:
     /// reads each User pubkey's Events after its Cursor, hands them to the Handler in order,
-    /// and returns each one's Checkpoint in [`StreamOutcome::checkpoints`]. The Checkpoints
-    /// have the shape and the order of `users`. Give the next Run
-    /// [`StreamOutcome::next_users`]: the same Checkpoints, rotated past the user
-    /// [`StreamOutcome::stopped`] names when the Run stopped.
-    /// An Indexer whose list of users changed gives the new list.
+    /// and returns each one's Checkpoint in [`StreamOutcome::checkpoints`], in the order of
+    /// `users`. Give the next Run [`StreamOutcome::next_users`], or the new list when the
+    /// Indexer's users changed.
     ///
     /// The Run returns `Ok` with every Checkpoint whatever went wrong with a user, with the
     /// Homeserver or in the Handler, so a plain `?` keeps them; only a Run that fails loses
@@ -446,7 +415,6 @@ where
 /// [`Run::event_span`].
 struct StreamRun<Err> {
     config: Arc<Config<Err>>,
-    /// The User pubkeys to read, each with the Cursor to read it from.
     users: Vec<(PublicKey, EventCursor)>,
 }
 
@@ -454,7 +422,6 @@ struct StreamRun<Err> {
 /// the Event's span records.
 #[derive(Debug, thiserror::Error)]
 enum HandlerFailure<Err> {
-    /// The Handler returned its own error.
     #[error("{0}")]
     Error(Err),
     /// The Handler panicked. The panic's message is logged where it was caught, not kept.
@@ -504,9 +471,7 @@ where
         }
     }
 
-    // Never called: `StreamConsumer::run` runs `read` on its own task, so that it can return
-    // the `StreamOutcome`. `StreamRun` is a `Run` only to hand each Event to the Handler in
-    // `Run::handle_event`'s span.
+    // Never called: `StreamConsumer::run` runs `read`.
     async fn run_internal(self: Arc<Self>) -> Result<RunOutcome, HandlerFailure<Err>> {
         Ok(RunOutcome::Completed)
     }
@@ -589,8 +554,6 @@ where
             config.events_limit,
             &config.path,
         );
-        // Only the Read is raced against shutdown: dropping it has no side effect, and the
-        // user keeps the Cursor they were given. A Handler call never is.
         let events = match select(read, pin!(shutdown_signalled(&config.shutdown_rx))).await {
             Either::Left((read, _)) => read.map_err(sort_failed_read)?,
             Either::Right(_) => return Err(BatchEnd::Stopped(StopReason::Shutdown)),
@@ -659,7 +622,6 @@ fn log_stop(hs_pubkey: &str, user_pubkey: &PublicKey, reason: &StopReason) {
             error = %violation,
             "Protocol violation; the run stops"
         ),
-        // Only `StreamRun::handle` holds the panic's message and the Event's Cursor.
         StopReason::Panicked => {}
         StopReason::BudgetSpent => info!(
             homeserver = %hs_pubkey,

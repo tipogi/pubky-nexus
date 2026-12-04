@@ -239,10 +239,7 @@ impl Watcher {
     ///     .shutdown(shutdown_rx) // optional: without it, a Run never stops for shutdown
     ///     .build()?;
     /// let outcome = consumer.run(users).await?;
-    /// // store outcome.checkpoints, and give the next Run outcome.next_users():
-    /// // the same Checkpoints, rotated past the user a stopped Run names
-    /// // outcome.failures: the users whose Batch ended early;
-    /// // outcome.stopped: the user the Run stopped at, and why
+    /// // store outcome.checkpoints, and give the next Run outcome.next_users()
     /// # Ok(())
     /// # }
     /// ```

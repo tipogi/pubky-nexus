@@ -87,7 +87,6 @@ impl Run<Event, EventProcessorError> for KeyBasedEventProcessor {
         &self.hs_pubkey
     }
 
-    /// The handler stores the line with the key of the homeserver the event was read from.
     async fn handle(&self, event: &Event) -> Result<(), EventProcessorError> {
         self.event_handler.handle(event, &self.hs_pubkey).await
     }

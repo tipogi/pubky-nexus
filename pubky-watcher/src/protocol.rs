@@ -30,10 +30,8 @@ pub const CURSOR_PREFIX: &str = "cursor: ";
 /// The Batch one read of an Events feed returns, split into its Event lines and the Cursor
 /// closing it.
 ///
-/// The Homeserver sends the cursor line last, but that is positional convention
-/// rather than something we can rely on from an untrusted peer: the split is
-/// order-independent, and if a Batch carries several cursor lines the last one
-/// wins, being the position the Homeserver ends the Batch at.
+/// The Homeserver sends the cursor line last, but an untrusted one may not: the split finds
+/// a cursor line wherever it is, and takes the last of several, where the Batch ends.
 /// Built by [`FeedBatch::split`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -83,8 +81,7 @@ impl<'a> FeedBatch<'a> {
     /// Like [`Self::has_events`], it counts every Event line, one that parses as skipped or
     /// unrecognized included: a Homeserver sends one line per Event it was asked for.
     ///
-    /// Its error is always [`ProtocolViolation::TooManyEvents`] with no User pubkey. It
-    /// stops nothing: the caller decides what follows.
+    /// Its error is always [`ProtocolViolation::TooManyEvents`] with no User pubkey.
     pub fn check_limit(&self, limit: u16) -> Result<(), ProtocolViolation> {
         let got = self.event_lines.len();
         if got > usize::from(limit) {
@@ -107,8 +104,7 @@ impl<'a> FeedBatch<'a> {
     ///
     /// Its error is always one of [`ProtocolViolation::MissingCursor`],
     /// [`ProtocolViolation::MalformedCursor`], [`ProtocolViolation::CursorNotAdvanced`] (with
-    /// no User pubkey) and [`ProtocolViolation::CursorMovedWithoutEvents`]. It stops nothing:
-    /// the caller decides what follows.
+    /// no User pubkey) and [`ProtocolViolation::CursorMovedWithoutEvents`].
     pub fn closing_cursor(&self, requested: EventCursor) -> Result<EventCursor, ProtocolViolation> {
         let got = self
             .cursor
@@ -145,8 +141,7 @@ impl<'a> FeedBatch<'a> {
 /// [`check_stream_user_pubkey`]. A Batch with no Events passes.
 ///
 /// Its error is always [`ProtocolViolation::CursorNotAdvanced`] naming `user_pubkey`, for the
-/// first Event whose Cursor does not advance. It stops nothing: the caller decides what
-/// follows.
+/// first Event whose Cursor does not advance.
 pub fn check_stream_cursors(
     user_pubkey: &PublicKey,
     requested: EventCursor,
@@ -174,8 +169,7 @@ pub fn check_stream_cursors(
 /// It checks one Event, so that a Run can call it before it hands each Event to the Handler,
 /// and choose what becomes of the Events before an Event of another User pubkey.
 ///
-/// Its error is always [`ProtocolViolation::UnexpectedUserPubkey`]. It stops nothing: the
-/// caller decides what follows.
+/// Its error is always [`ProtocolViolation::UnexpectedUserPubkey`].
 pub fn check_stream_user_pubkey(
     user_pubkey: &PublicKey,
     event: &StreamEvent,
@@ -195,8 +189,7 @@ pub fn check_stream_user_pubkey(
 /// It is kept apart from [`check_stream_cursors`] and [`check_stream_user_pubkey`], so that a
 /// Run can take it or leave it.
 ///
-/// Its error is always [`ProtocolViolation::TooManyEvents`] naming `user_pubkey`. It stops
-/// nothing: the caller decides what follows.
+/// Its error is always [`ProtocolViolation::TooManyEvents`] naming `user_pubkey`.
 pub fn check_stream_limit(
     user_pubkey: &PublicKey,
     limit: u16,

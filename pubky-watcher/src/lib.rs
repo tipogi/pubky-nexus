@@ -35,14 +35,8 @@
 //!   [`dispatch_retryable_error`](retry::dispatch_retryable_error): the crate sorts a
 //!   Handler's failure into a Missing dependency or a Transient failure, and the Indexer owns
 //!   the queue and its limits.
-//! - **[`protocol`].** The Protocol checks. The rules of an Events feed and an Event stream,
-//!   which the Consumers apply, for an Indexer's own Run to apply too:
-//!   [`FeedBatch::check_limit`](protocol::FeedBatch::check_limit),
-//!   [`FeedBatch::closing_cursor`](protocol::FeedBatch::closing_cursor),
-//!   [`check_stream_limit`](protocol::check_stream_limit),
-//!   [`check_stream_cursors`](protocol::check_stream_cursors) and
-//!   [`check_stream_user_pubkey`](protocol::check_stream_user_pubkey). Each reports the
-//!   [`ProtocolViolation`] in a Homeserver's answer, and the caller chooses what follows.
+//! - **[`protocol`].** The Protocol checks the Consumers apply, for an Indexer's own Run to
+//!   apply too.
 //!
 //! The Client takes a Homeserver pubkey and a User pubkey as a [`pubky::PublicKey`], and every
 //! Cursor in the crate is a [`pubky::EventCursor`]: both are types of the SDK. The crate brings

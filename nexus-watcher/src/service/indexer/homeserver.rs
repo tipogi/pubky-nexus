@@ -174,7 +174,6 @@ pub struct HsEventProcessor {
     /// See [WatcherConfig::events_limit]
     pub limit: u16,
     pub event_handler: Arc<Handler>,
-    /// Client the homeserver's events are polled through
     pub client: Arc<dyn FeedReader>,
     /// PKDNS lookup for the homeserver of a user without a `HOSTED_BY` edge
     pub resolver: Arc<dyn PkdnsHomeserverResolver>,
@@ -203,7 +202,6 @@ impl Run<Event, EventProcessorError> for HsEventProcessor {
         &self.hs_pubkey
     }
 
-    /// The handler stores the line with the key of the homeserver the event was read from.
     async fn handle(&self, event: &Event) -> Result<(), EventProcessorError> {
         self.event_handler.handle(event, &self.hs_pubkey).await
     }

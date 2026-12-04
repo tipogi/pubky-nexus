@@ -27,7 +27,6 @@ pub struct FeedConsumerBuilder<H> {
     shutdown_rx: Receiver<bool>,
 }
 
-/// Leaves out the Handler and the reader, which need not print.
 impl<H> Debug for FeedConsumerBuilder<H> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FeedConsumerBuilder")
@@ -47,7 +46,6 @@ impl FeedConsumerBuilder<Missing> {
             handler: Missing,
             events_limit: DEFAULT_EVENTS_LIMIT,
             reader: Arc::new(client),
-            // Its sender is dropped at once, so it never turns `true`.
             shutdown_rx: watch::channel(false).1,
         }
     }
@@ -74,11 +72,9 @@ impl<H> FeedConsumerBuilder<H> {
     }
 
     /// The shutdown signal: once `shutdown_rx` turns `true`, a Run stops before its Read or
-    /// its next Event, and returns a [`FeedOutcome`](crate::FeedOutcome) with
-    /// `completed = false` and the Cursor it started from as its Checkpoint. A Handler call is
-    /// never cut short, and a Read in flight is dropped. Without it, a Run never stops
-    /// early: end it by dropping its future, which loses its Checkpoint (see
-    /// [`FeedConsumer::run`]).
+    /// its next Event, with [`FeedOutcome::completed`](crate::FeedOutcome#structfield.completed)
+    /// `false`. A Handler call is never cut short, and a Read in flight is dropped. Without
+    /// it, a Run never stops early.
     pub fn shutdown(mut self, shutdown_rx: Receiver<bool>) -> Self {
         self.shutdown_rx = shutdown_rx;
         self
@@ -118,7 +114,6 @@ pub struct FeedConsumer<Err> {
     config: Arc<Config<Err>>,
 }
 
-/// Leaves out the Handler and the reader, which need not print.
 impl<Err> Debug for FeedConsumer<Err> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FeedConsumer")
@@ -203,9 +198,7 @@ where
             .map_err(WatcherError::Handler)
     }
 
-    // Never called: `FeedConsumer::run` runs `read` on its own task, so that it can return
-    // the `FeedOutcome`. `FeedRun` is a `Run` only to hand each Event to the Handler in
-    // `Run::handle_event`'s span.
+    // Never called: `FeedConsumer::run` runs `read`.
     async fn run_internal(self: Arc<Self>) -> Result<RunOutcome, WatcherError<Err>> {
         Ok(RunOutcome::Completed)
     }
@@ -229,7 +222,6 @@ where
         let read = config
             .reader
             .read_feed(&config.hs_pubkey, self.cursor, config.events_limit);
-        // Only the Read is raced against shutdown: dropping it has no side effect
         let lines = match select(read, pin!(shutdown_signalled(&config.shutdown_rx))).await {
             Either::Left((read, _)) => read?,
             Either::Right(_) => return Ok(FeedOutcome::interrupted(self.cursor, 0)),

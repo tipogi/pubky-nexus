@@ -47,7 +47,7 @@ pub struct Turn {
     /// How long building and running its Run took; zero when it was skipped.
     /// Measured by [`Cycle::run`].
     pub duration: Duration,
-    /// How the Turn ended, as a [`TurnStatus`].
+    /// How the Turn ended.
     pub status: TurnStatus,
 }
 
@@ -62,7 +62,6 @@ pub struct CycleStats {
 
 impl CycleStats {
     /// Records the Turn of `hs_pubkey`, which took `duration` and ended with `status`.
-    /// Appends a [`Turn`].
     pub fn add_turn(&mut self, hs_pubkey: PublicKey, duration: Duration, status: TurnStatus) {
         let turn = Turn {
             hs_pubkey,
@@ -147,11 +146,6 @@ pub fn turn_status_from_run<Err>(result: Result<(), RunError<Err>>) -> TurnStatu
 /// Generic over the Runs' Event `E` and error type `Err`. Which Homeservers get a Turn,
 /// in what order, how many Runs a Cycle makes and which Homeservers are skipped are hooks:
 /// [`Self::homeservers`], [`Self::run_limit`] and [`Self::should_skip`].
-///
-/// # Implementation Notes
-/// - [`Self::build_run`] should return a fully configured [`Run`], ready to be run at once
-/// - Implementors should ensure that the Runs they build are isolated and share no mutable
-///   state unless that is intended
 #[async_trait::async_trait]
 pub trait Cycle<E, Err>: Send + Sync
 where
@@ -166,17 +160,7 @@ where
     /// The shutdown signal: once it is `true`, [`Self::run`] stops before the next Turn.
     fn shutdown_rx(&self) -> Receiver<bool>;
 
-    /// Builds the [`Run`] of one Homeserver's Turn.
-    ///
-    /// # Parameters
-    /// * `hs_pubkey` - The Homeserver pubkey: the Homeserver the Run reads and handles Events
-    ///   from.
-    ///
-    /// # Returns
-    /// The Run, ready to be run with its [`Run::run`] method.
-    ///
-    /// # Errors
-    /// Returns an error if the Run couldn't be built.
+    /// Builds the [`Run`] of the Homeserver `hs_pubkey`'s Turn, ready to be run.
     async fn build_run(&self, hs_pubkey: &PublicKey) -> Result<Arc<dyn Run<E, Err>>, Self::Error>;
 
     /// The Homeservers this Cycle goes round, as Homeserver pubkeys, ordered by priority.
@@ -196,7 +180,7 @@ where
     /// Maximum number of Homeservers whose Run is built and run per Cycle. Homeservers
     /// skipped by [`Self::should_skip`] don't count.
     ///
-    /// No limit by default. A Cycle that caps its Runs should overwrite this.
+    /// No limit by default.
     fn run_limit(&self) -> usize {
         usize::MAX
     }
@@ -204,7 +188,7 @@ where
     /// What the Cycle does with its [`CycleStats`], at the end of [`Self::run`]: log them,
     /// record metrics.
     ///
-    /// No-op default implementation. A Cycle that reports its Turns should overwrite this.
+    /// Does nothing by default.
     async fn after_cycle(&self, stats: CycleStats) -> CycleReport {
         CycleReport::new(stats)
     }
@@ -212,9 +196,6 @@ where
     /// One Cycle: gives each Homeserver its Turn, building and running its Run, until
     /// [`Self::run_limit`] Runs are made or shutdown is signalled. A Homeserver
     /// [`Self::should_skip`] names gets a Turn without a Run.
-    ///
-    /// # Returns
-    /// How every Turn ended, as a [`CycleReport`].
     ///
     /// # Cancel safety
     ///
@@ -277,7 +258,7 @@ where
     /// backoff. Called before its Run is built. A skipped Homeserver does not count against
     /// [`Self::run_limit`].
     ///
-    /// Skips none by default. A Cycle that uses backoff should overwrite as needed.
+    /// Skips none by default.
     async fn should_skip(&self, _hs_pubkey: &PublicKey) -> bool {
         false
     }
@@ -285,7 +266,7 @@ where
     /// Called by [`Self::run`] after a Homeserver's Turn (build + run), with its
     /// [`TurnStatus`], to update the backoff that [`Self::should_skip`] checks.
     ///
-    /// No-op default implementation. A Cycle that uses backoff should overwrite as needed.
+    /// Does nothing by default.
     async fn record_turn(&self, _hs_pubkey: &PublicKey, _status: &TurnStatus) {}
 }
 

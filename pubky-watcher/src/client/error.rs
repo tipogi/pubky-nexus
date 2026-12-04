@@ -44,9 +44,9 @@ pub struct HsError {
     /// blob's User pubkey. Not a [`PublicKey`], which also holds the decoded key and would make
     /// every error several times larger.
     pub hs: String,
-    /// Which Read failed, as an [`HsOp`].
+    /// Which Read failed.
     pub op: HsOp,
-    /// Why the Read failed, as an [`HsErrorKind`].
+    /// Why the Read failed.
     pub kind: HsErrorKind,
 }
 
@@ -64,26 +64,15 @@ impl HsError {
     /// Whether the Homeserver is unavailable: a Read of its Events feed or of an Event stream
     /// on it timed out ([`HsErrorKind::Timeout`]), could not reach it or read its answer
     /// ([`HsErrorKind::Transport`]), or was answered with a `5xx`
-    /// ([`HsErrorKind::ServerError`]) or a `429` ([`HsErrorKind::RateLimited`]); the Client
-    /// has already retried a rate-limited Read of an Event stream before it returns that
-    /// kind. Its next Read would likely fail the same way.
+    /// ([`HsErrorKind::ServerError`]) or a `429` ([`HsErrorKind::RateLimited`]). Its next Read
+    /// would likely fail the same way.
     ///
     /// `false` means only this Read failed: the Homeserver answered and refused it
     /// (`NotFound`, `Rejected`, `408` included), its answer was over the cap (`TooLarge`), or
     /// it could not be made (`Malformed`, `Sdk`). Other Reads of the Homeserver may still
     /// succeed, unless the `Malformed` comes from the Homeserver's own record (an ICANN
     /// domain that cannot be a URL's host). A failed Read of a Resource or a blob is always
-    /// `false`, whatever its kind: it is one Event's failure. A blob read by its Homeserver
-    /// record
-    /// ([`ResourceReader::read_blob_by_record`](super::ResourceReader::read_blob_by_record))
-    /// goes to a host its User pubkey chooses, so its failure says nothing about a Homeserver
-    /// the Indexer follows.
-    ///
-    /// A Stream consumer sorts a failed Read of an Event stream by it: an unavailable
-    /// Homeserver stops the Run
-    /// ([`StopReason::Homeserver`](crate::StopReason::Homeserver)), any other failure ends
-    /// that user's Batch ([`StreamOutcome::failures`](crate::StreamOutcome::failures)). A Run
-    /// of your own can sort its failed Reads the same way.
+    /// `false`, whatever its kind: it is one Event's failure.
     pub fn homeserver_unavailable(&self) -> bool {
         match self.op {
             HsOp::ReadResource | HsOp::ReadBlob => false,
@@ -122,26 +111,21 @@ pub enum HsOp {
 
 /// Why a Read of a Homeserver failed.
 ///
-/// Homeserver-supplied text (response bodies, transport messages) is capped at
-/// 4 KiB when a kind is built through its constructors, before
-/// it can reach a log line or a span.
-/// It is the [`HsError::kind`] of a failure.
+/// Homeserver-supplied text (response bodies, transport messages) is capped at 4 KiB when a
+/// kind is built through its constructors, such as [`Self::from_status`], before it can
+/// reach a log line or a span.
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum HsErrorKind {
     /// The Homeserver answered `404 Not Found`, with the start of its body.
-    /// Built by [`HsErrorKind::from_status`].
     #[error("HTTP 404: {0}")]
     NotFound(String),
     /// The Homeserver answered `429 Too Many Requests`, with the start of its body.
-    /// Built by [`HsErrorKind::from_status`].
     #[error("HTTP 429: {0}")]
     RateLimited(String),
     /// The Homeserver answered a `5xx` status, with the start of its body.
-    /// Built by [`HsErrorKind::from_status`].
     #[error("HTTP {0}: {1}")]
     ServerError(u16, String),
     /// Any other non-2xx status.
-    /// Built by [`HsErrorKind::from_status`].
     #[error("HTTP {0}: {1}")]
     Rejected(u16, String),
     /// The request, its response body included, took longer than the Client's timeout
@@ -180,8 +164,7 @@ pub enum HsErrorKind {
 }
 
 impl HsErrorKind {
-    /// Classifies a non-2xx status, keeping at most 4 KiB of its body.
-    /// Gives [`HsErrorKind::NotFound`], [`HsErrorKind::RateLimited`],
+    /// Classifies a non-2xx status: gives [`HsErrorKind::NotFound`], [`HsErrorKind::RateLimited`],
     /// [`HsErrorKind::ServerError`] or [`HsErrorKind::Rejected`].
     pub fn from_status(status: u16, body: &[u8]) -> Self {
         let body = format_error_body(body, MAX_ERROR_BODY);
@@ -193,14 +176,12 @@ impl HsErrorKind {
         }
     }
 
-    /// A failure to reach the Homeserver or to read its response.
-    /// Keeps at most 4 KiB of `error`'s message ([`HsErrorKind::Transport`]).
+    /// A failure to reach the Homeserver or to read its response ([`HsErrorKind::Transport`]).
     pub fn transport(error: impl Display) -> Self {
         Self::Transport(capped(error))
     }
 
-    /// A request that could not be built, keeping at most 4 KiB of `error`'s message
-    /// ([`HsErrorKind::Malformed`]).
+    /// A request that could not be built ([`HsErrorKind::Malformed`]).
     pub fn malformed(error: impl Display) -> Self {
         Self::Malformed(capped(error))
     }

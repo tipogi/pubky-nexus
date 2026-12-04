@@ -23,9 +23,6 @@ pub type NexusEventProcessor = dyn Run<Event, EventProcessorError>;
 /// retried now stops the batch, one not worth retrying is dropped, and the rest are queued on
 /// `scheduler` with `homeserver_id` as their origin. Without a scheduler, as in the test
 /// mocks, a retryable failure is dropped.
-///
-/// No flip is dropped here: its step runs before the fetch and every failure of it is queued,
-/// so a `social/v1` profile PUT that is 404 or invalid is a `v1` user's own edit.
 pub(crate) async fn handle_error(
     event: &Event,
     error: EventProcessorError,

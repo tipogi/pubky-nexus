@@ -12,10 +12,7 @@ use crate::protocol::{
 use crate::{StopReason, StreamEvent, WatcherError};
 
 /// A Protocol violation: an answer from a Homeserver that breaks the rules of its Events
-/// feed or Event stream, as a Protocol check finds it. The Protocol checks are
-/// [`FeedBatch::check_limit`], [`FeedBatch::closing_cursor`], [`check_stream_limit`],
-/// [`check_stream_cursors`] and [`check_stream_user_pubkey`]; each stops nothing: the caller
-/// decides what follows.
+/// feed or Event stream, as a Protocol check ([`protocol`](crate::protocol)) finds it.
 ///
 /// The Consumers handle none of the answer's Events and stop: see [`WatcherError::Protocol`]
 /// and [`StopReason::Protocol`].

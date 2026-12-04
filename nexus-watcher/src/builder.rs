@@ -78,7 +78,6 @@ impl NexusWatcherBuilder {
         self.run(shutdown_rx, client).await
     }
 
-    /// Initializes the shared infrastructure, and the feature switches the watcher owns.
     async fn setup(&self) -> Result<(), DynError> {
         StackManager::setup(&self.0.stack).await?;
         // The watcher owns the feature switches: it stores them for every
@@ -88,7 +87,6 @@ impl NexusWatcherBuilder {
         Ok(())
     }
 
-    /// Runs the event loop over `client`.
     async fn run(
         self,
         shutdown_rx: Option<Receiver<bool>>,

@@ -122,8 +122,8 @@ pub enum EventProcessorError {
     #[error("FetchSizeExceeded: {0} bytes (limit: {1} bytes)")]
     FetchSizeExceeded(u64, u64),
 
-    /// A homeserver request failed, off the paths that stop a run. The text keeps the name
-    /// this error had while it was the Pubky connector's, as the logs know it.
+    /// A homeserver request failed, off the paths that stop a run. Its message keeps the
+    /// `PubkyClientError` prefix the logs already use.
     #[error("PubkyClientError: {0}")]
     HsRequest(#[from] HsRequestError),
 
@@ -307,7 +307,6 @@ impl EventProcessorError {
         )
     }
 
-    /// Returns whether this error is a homeserver's 404.
     pub fn is_not_found(&self) -> bool {
         matches!(self, Self::HsRequest(HsRequestError::NotFound404 { .. }))
     }

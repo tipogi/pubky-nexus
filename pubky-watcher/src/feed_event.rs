@@ -13,7 +13,7 @@ use crate::run::{EventLineOutcome, FromEventLine};
 /// [`FromEventLine`] for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FeedEvent {
-    /// `PUT` or `DEL`, as an [`EventType`].
+    /// `PUT` or `DEL`.
     pub event_type: EventType,
     /// The URI of the Event line it was parsed from, or the one [`Self::new`] was given,
     /// unchanged.
@@ -82,7 +82,6 @@ impl FromEventLine for FeedEvent {
     }
 }
 
-/// `text` as the Homeserver sent it, cut to its first 4 KiB and escaped.
 fn quoted(text: &str) -> String {
     format!("{:?}", format_error_body(text.as_bytes(), MAX_ERROR_BODY))
 }

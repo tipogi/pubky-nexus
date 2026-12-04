@@ -20,11 +20,8 @@ use super::{ClientError, EventType, HsError, HsErrorKind, HsOp, PkdnsLookup, Pkd
 /// the Homeserver's own limit.
 pub const DEFAULT_MAX_FILE_SIZE: u64 = 100 * (1 << 20);
 
-/// How long a request of a Client that sets no timeout
-/// ([`WatcherClientBuilder::request_timeout`]) may take, reading the response body included,
-/// so that it can download a blob of [`DEFAULT_MAX_FILE_SIZE`]. It bounds each request of an
-/// Events feed or Event stream too; a rate-limited Read of an Event stream makes more than
-/// one ([`WatcherClientBuilder::request_timeout`]).
+/// The request timeout of a Client that sets none ([`WatcherClientBuilder::request_timeout`]):
+/// long enough to download a blob of [`DEFAULT_MAX_FILE_SIZE`].
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Waits between the retries of a rate-limited Read of an Event stream.
@@ -39,7 +36,7 @@ const SDK_EVENT_TOO_LARGE: &str = "SSE event exceeds the configured limit";
 /// Returned by [`StreamReader::read_stream`].
 #[derive(Debug, Clone)]
 pub struct StreamEvent {
-    /// Whether the Event wrote or deleted the Resource ([`EventType`]).
+    /// Whether the Event wrote or deleted the Resource.
     pub event_type: EventType,
     /// The Event's own Cursor: its position in the Event stream, after which the next Read
     /// resumes.
@@ -110,7 +107,8 @@ pub trait StreamReader: Send + Sync + 'static {
     /// `GET /events-stream?user=<pk>:<cursor>&limit=&path=<path>`, not live: the Events of
     /// `user_pubkey` after `cursor` whose Resource path starts with `path` (e.g. `/pub/`).
     /// The Batch holds at most `limit` Events, each a [`StreamEvent`]. A rate-limited request
-    /// is retried. An Event over 64 KiB fails the Read with [`HsErrorKind::TooLarge`].
+    /// is sent up to three more times, after 1, 2 and 3 s. An Event over 64 KiB fails the
+    /// Read with [`HsErrorKind::TooLarge`].
     async fn read_stream(
         &self,
         hs_pubkey: &PublicKey,
@@ -124,16 +122,12 @@ pub trait StreamReader: Send + Sync + 'static {
 /// The Read of the Resource a `PUT` Event names, or of a blob, under a size cap so that one
 /// large Resource cannot exhaust memory.
 ///
-/// A Read goes to the Homeserver it is given, the one that delivered the Event, so it cannot
-/// reach another one while a User pubkey moves between Homeservers. Only
-/// [`Self::read_blob_by_record`] finds the Homeserver through a Homeserver record. A Handler
-/// is given that Homeserver with each Event: see
-/// [`EventHandler::handle`](crate::EventHandler::handle).
-/// [`WatcherClient`] implements it.
+/// A Read goes to the Homeserver it is given, the one that delivered the Event (see
+/// [`EventHandler::handle`](crate::EventHandler::handle)); only [`Self::read_blob_by_record`]
+/// finds it through a Homeserver record. [`WatcherClient`] implements it.
 #[async_trait::async_trait]
 pub trait ResourceReader: Send + Sync + 'static {
-    /// The JSON Resource at `resource`, capped at 2 MiB, read from `hs_pubkey`, the
-    /// Homeserver whose Events feed or Event stream delivered its Event. A larger one fails
+    /// The JSON Resource at `resource` on `hs_pubkey`, capped at 2 MiB. A larger one fails
     /// with [`HsErrorKind::TooLarge`].
     async fn read_resource(
         &self,
@@ -141,9 +135,8 @@ pub trait ResourceReader: Send + Sync + 'static {
         resource: &PubkyResource,
     ) -> Result<Vec<u8>, HsError>;
 
-    /// The blob at `resource`, capped at the Client's `max_file_size`
-    /// ([`WatcherClient::with_max_file_size`], [`DEFAULT_MAX_FILE_SIZE`] by default), read
-    /// from `hs_pubkey`, the Homeserver whose Events feed or Event stream delivered its Event.
+    /// The blob at `resource` on `hs_pubkey`, capped at the Client's `max_file_size`
+    /// ([`WatcherClient::with_max_file_size`], [`DEFAULT_MAX_FILE_SIZE`] by default).
     async fn read_blob(
         &self,
         hs_pubkey: &PublicKey,
@@ -214,22 +207,15 @@ impl WatcherClientBuilder {
     }
 
     /// How long one request may take, reading the response body included
-    /// ([`DEFAULT_REQUEST_TIMEOUT`] by default). A Read whose request runs out of it fails
-    /// with [`HsErrorKind::Timeout`], or with [`HsErrorKind::Transport`] when it runs out
-    /// inside the body of an Event stream's response.
+    /// ([`DEFAULT_REQUEST_TIMEOUT`] by default), for every Read: an Events feed or Event stream
+    /// as much as a Resource or a blob. A request that runs out of it fails with
+    /// [`HsErrorKind::Timeout`], or with [`HsErrorKind::Transport`] inside the body of an
+    /// Event stream's response.
     ///
-    /// It bounds every request: of an Events feed or Event stream as much as of a Resource or
-    /// a blob. There is no separate timeout for event Reads, so lower this one to make them
-    /// shorter. A Read is one request, except a Read of an Event stream the Homeserver rate
-    /// limits: it is sent up to three more times, after waits of 1, 2 and 3 s, so it can take
-    /// four times this timeout and 6 s more. Finding the Homeserver on the Pubky network,
-    /// before a request, is not bounded by it, and the Homeserver's own record decides how
-    /// long that takes: when the record names both direct addresses and an ICANN domain, the
-    /// SDK tries each direct address in turn, for up to 1.5 s each, before it sends the
-    /// request, and does so again about once a minute. A record of many addresses that never
-    /// answer delays every Read of that Homeserver. A Stream consumer reads its users one after
-    /// the other; [`StreamConsumerBuilder::budget`](crate::StreamConsumerBuilder::budget)
-    /// bounds the whole Run.
+    /// It bounds one request: not finding the Homeserver on the Pubky network before it, nor
+    /// the retries of a rate-limited Read ([`StreamReader::read_stream`]). A Stream consumer's
+    /// whole Run is bounded by its
+    /// [`budget`](crate::StreamConsumerBuilder::budget).
     pub fn request_timeout(mut self, request_timeout: Duration) -> Self {
         self.request_timeout = request_timeout;
         self
@@ -343,8 +329,6 @@ impl WatcherClient {
         self.request(url).await
     }
 
-    /// The Read of `hs_pubkey`'s Events feed, not sent yet. As for a Resource, the SDK picks
-    /// the transport.
     async fn feed_request(
         &self,
         hs_pubkey: &PublicKey,
@@ -355,8 +339,6 @@ impl WatcherClient {
         self.request(url).await
     }
 
-    /// A GET of `url`, a Homeserver's or a User pubkey's, with the transport the SDK picks
-    /// for it.
     async fn request(&self, url: Url) -> Result<reqwest::RequestBuilder, HsErrorKind> {
         self.pubky
             .client()
@@ -365,9 +347,8 @@ impl WatcherClient {
             .map_err(HsErrorKind::from_sdk)
     }
 
-    /// GETs `resource` from `hs_pubkey`, or from the Homeserver its User pubkey's Homeserver
-    /// record names when `hs_pubkey` is `None`, returning a 2xx response for the caller to
-    /// read under its cap.
+    /// Sends [`Self::storage_request`], and leaves a 2xx response for the caller to read
+    /// under its cap.
     async fn get(
         &self,
         hs_pubkey: Option<&PublicKey>,
@@ -386,8 +367,7 @@ impl WatcherClient {
         limit: u16,
         path: &str,
     ) -> Result<Vec<StreamEvent>, HsErrorKind> {
-        // We are building the stream without the live flag, so it performs an HTTP GET and closes.
-        // See rustdoc of EventStreamBuilder::live()
+        // Without `live()`, the stream is one HTTP GET that closes once the Batch is sent.
         let mut stream = self
             .pubky
             .event_stream_for(hs_pubkey)
@@ -536,7 +516,6 @@ impl ResourceReader for WatcherClient {
     }
 }
 
-/// Sends `request`, classifying a failure to get an answer.
 async fn send(request: reqwest::RequestBuilder) -> Result<reqwest::Response, HsErrorKind> {
     request
         .send()
@@ -544,8 +523,6 @@ async fn send(request: reqwest::RequestBuilder) -> Result<reqwest::Response, HsE
         .map_err(|e| HsErrorKind::from_reqwest(&e))
 }
 
-/// Reads the lines of the Events feed response `read` gets, labelling a failure as a Read of
-/// `hs_pubkey`'s Events feed.
 async fn read_feed_with(
     hs_pubkey: &PublicKey,
     read: impl Future<Output = Result<reqwest::Response, HsErrorKind>>,
@@ -572,8 +549,6 @@ where
         .map_err(|kind| HsError::new(hs_pubkey, HsOp::ReadStream, kind))
 }
 
-/// Reads the body of a Resource's response, at most [`MAX_RESOURCE_SIZE`], as [`read_body`]
-/// does.
 async fn read_resource_with(
     asked: &PublicKey,
     fetch: impl Future<Output = Result<reqwest::Response, HsErrorKind>>,
@@ -621,8 +596,6 @@ where
     }
 }
 
-/// The URL of `hs_pubkey`'s Events feed (`/events/`), from `cursor` on, for at most `limit`
-/// Events.
 fn events_url(hs_pubkey: &PublicKey, cursor: EventCursor, limit: u16) -> Result<Url, HsErrorKind> {
     Url::parse(&format!(
         "https://{}/events/?cursor={cursor}&limit={limit}",
