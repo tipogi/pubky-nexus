@@ -7,7 +7,6 @@ use nexus_common::{Level, StackManager};
 use pubky::PublicKey;
 use pubky_watcher::WatcherClient;
 use std::path::PathBuf;
-use std::sync::Arc;
 use tokio::sync::watch::Receiver;
 
 #[derive(Debug, Default)]
@@ -89,14 +88,13 @@ impl NexusWatcherBuilder {
         Ok(())
     }
 
-    /// Runs the event loop over `client`, reading blobs up to [`WatcherConfig::max_file_size`].
+    /// Runs the event loop over `client`.
     async fn run(
         self,
         shutdown_rx: Option<Receiver<bool>>,
         client: WatcherClient,
     ) -> Result<(), DynError> {
         let shutdown_rx = shutdown_rx.unwrap_or_else(create_shutdown_rx);
-        let client = Arc::new(client.with_max_file_size(self.0.max_file_size));
         NexusWatcher::start(shutdown_rx, self.0, client).await
     }
 }

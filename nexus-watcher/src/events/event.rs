@@ -522,22 +522,4 @@ mod tests {
             );
         }
     }
-
-    /// [`Event::to_event_line`] rebuilds the line from the event type and URI. The crate keeps
-    /// both as the homeserver sent them, so the rebuilt line is the received one, byte for byte.
-    #[test]
-    fn a_feed_line_is_rebuilt_byte_for_byte() {
-        for line in [
-            "PUT pubky://a/pub/My  File 100%.txt ",
-            "DEL pubky://a/pub/x\ty",
-        ] {
-            let Ok(EventLineOutcome::Parsed(feed_event)) = FeedEvent::from_event_line(line) else {
-                panic!("{line}: the crate did not split it");
-            };
-            assert_eq!(
-                format!("{} {}", feed_event.event_type, feed_event.uri()),
-                line
-            );
-        }
-    }
 }

@@ -19,6 +19,7 @@ use nexus_watcher::events::{DefaultEventHandler, Event, Handler};
 use nexus_watcher::service::Cycle;
 use nexus_watcher::service::HsEventProcessorRunner;
 use nexus_watcher::service::KeyBasedEventProcessorRunner;
+use nexus_watcher::service::NexusWatcher;
 use pubky::ClientId;
 use pubky::Keypair;
 use pubky::PublicKey;
@@ -177,11 +178,14 @@ impl WatcherTest {
             .await
             .unwrap();
 
-        // The watcher's client, over the test homeserver's SDK client, with the blob cap the
-        // oversized-file tests set
-        let max_file_size = max_file_size.unwrap_or(nexus_common::DEFAULT_MAX_FILE_SIZE);
+        // The watcher's client, over the test homeserver's SDK client, capped as
+        // `NexusWatcher::start` caps its own
+        let config = WatcherConfig {
+            max_file_size: max_file_size.unwrap_or(nexus_common::DEFAULT_MAX_FILE_SIZE),
+            ..Default::default()
+        };
         let client =
-            Arc::new(WatcherClient::from_pubky(testnet.sdk()?).with_max_file_size(max_file_size));
+            NexusWatcher::capped_client(&config, WatcherClient::from_pubky(testnet.sdk()?));
         debug!("WatcherTest: Pubky client built");
 
         // Initialize the test-scoped EventProcessorRunner; mirrors the standard processor behavior

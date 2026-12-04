@@ -44,12 +44,12 @@ pub struct MockHomeserverClient {
     /// `resources`.
     resource_errors: HashMap<String, HsErrorKind>,
 
-    /// Blob URIs `read_blob` was asked for, in fetch order, served or not, so a test that
-    /// asserts no download happened reads this.
+    /// Blob URIs `read_blob` and `read_blob_by_record` were asked for, in fetch order, served
+    /// or not, so a test that asserts no download happened reads this.
     blob_fetches: Mutex<Vec<String>>,
 
-    /// The homeserver each `get_resource` and `get_blob` was asked of, `None` when the fetch
-    /// was left to the owner's record, with the URI asked for, in fetch order.
+    /// The homeserver each `read_resource` and `read_blob` was asked of, `None` for a
+    /// `read_blob_by_record`, with the URI asked for, in fetch order.
     fetched_from: Mutex<Vec<(Option<String>, String)>>,
 
     /// The user whose record every lookup is answered with, and the homeserver

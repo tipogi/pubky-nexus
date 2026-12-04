@@ -60,6 +60,12 @@ impl NexusWatcher {
         WatcherConfig::load_or_create(config_file_path, DEFAULT_WATCHER_CONFIG_TOML).await
     }
 
+    /// `client` with the blob cap of `config` ([`WatcherConfig::max_file_size`]). The cap is
+    /// set nowhere else, so the test harness builds its client here too.
+    pub fn capped_client(config: &WatcherConfig, client: WatcherClient) -> Arc<WatcherClient> {
+        Arc::new(client.with_max_file_size(config.max_file_size))
+    }
+
     /// Starts the Nexus Watcher with parallel periodic task loops.
     ///
     /// Currently runs four tasks, each on its own tick interval:
@@ -72,14 +78,15 @@ impl NexusWatcher {
     /// an internal cancellation signal is sent so that sibling tasks can finish their
     /// current iteration and exit.
     ///
-    /// The tasks share `client`, one event handler and one retry scheduler. The client reads
-    /// blobs up to its own cap, which the builder sets from [`WatcherConfig::max_file_size`].
+    /// The tasks share `client`, capped by [`Self::capped_client`], one event handler and one
+    /// retry scheduler.
     pub async fn start(
         shutdown_rx: Receiver<bool>,
         config: WatcherConfig,
-        client: Arc<WatcherClient>,
+        client: WatcherClient,
     ) -> Result<(), DynError> {
         debug!(?config, "Running NexusWatcher with ");
+        let client = Self::capped_client(&config, client);
 
         Homeserver::persist_if_unknown(PubkyId::from(config.homeserver.clone())).await?;
 

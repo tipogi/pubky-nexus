@@ -16,9 +16,16 @@ use tracing::{info, warn};
 /// entry), into its public key: a canonical [`PubkyId`] whose bytes are an Ed25519 key. Other
 /// spellings the SDK's parsers accept (`pk:<z32>`, `pubky<z32>`, a URL, non-zero pad bits)
 /// are refused, so `PubkyId::from` the key gives back `hs_id`.
-pub fn parse_hs_pubkey(hs_id: &str) -> Result<PublicKey, String> {
-    PubkyId::try_from(hs_id).and_then(|hs_id| hs_id.to_public_key())
+pub fn parse_hs_pubkey(hs_id: &str) -> Result<PublicKey, InvalidHsPubkey> {
+    PubkyId::try_from(hs_id)
+        .and_then(|hs_id| hs_id.to_public_key())
+        .map_err(InvalidHsPubkey)
 }
+
+/// A homeserver id [`parse_hs_pubkey`] refused, with the reason `pubky-social-specs` gave.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct InvalidHsPubkey(String);
 
 /// A set of homeserver public keys forbidden from indexing and ingestion.
 #[derive(Debug, Default, Clone)]

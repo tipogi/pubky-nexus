@@ -145,8 +145,7 @@ pub enum EventProcessorError {
 
     /// A homeserver request that could not be built ([`HsErrorKind::Malformed`]). Not
     /// retried: a fetch's event is dropped, and an event-stream request's user is skipped
-    /// for the run, cursor kept. The run goes on. A homeserver whose own ID is no key fails
-    /// its run with this error before any request.
+    /// for the run, cursor kept. The run goes on.
     #[error("{0}")]
     Homeserver(HsError),
 
