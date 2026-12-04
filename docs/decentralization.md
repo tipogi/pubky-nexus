@@ -41,6 +41,65 @@ list so it is never double-indexed (`hs_by_priority`). Changing this re-points
 the entire primary-HS pipeline; the HS is persisted to the graph on startup
 (`Homeserver::persist_if_unknown`).
 
+### `primary_indexing`
+
+> How the primary HS is read: `"batch"` (the default) or `"key"`.
+
+`"batch"` is the bulk path this section describes. With `"key"` the primary-HS task
+(`PrimaryKeyBasedRunner`) reads the primary as [section 3](#3-indexing-externally-hosted-users-key-based)
+reads a third-party HS: one `/events-stream` request per user, each user under
+their own cursor, `primary_user_concurrency` users at once. The primary keeps a
+policy of its own:
+
+- A run that spends its budget is **not** backed off: the next tick goes on with
+  the users it left.
+- A failed run backs the primary off for at most `primary_max_backoff_secs`,
+  starting at `initial_backoff_secs` or at that maximum when it is shorter.
+- It takes no slot of `monitored_homeservers_limit`, and the third-party loop
+  keeps excluding it.
+
+A read per key lists the users bound to the primary (`HOSTED_BY`), so a user is
+read once Nexus knows their key (key discovery, or `PUT /v0/ingest/{user_id}`).
+The batch feed reads every event the primary has; with `"key"`, a new user nobody
+follows, tags, mentions or ingests is not indexed, and the moderator's tags are
+read only if `moderation_id` is bound. The watcher warns at start when it is not.
+
+*Switching to `"key"`:* no migration seeds the per-user cursors, so a user's cursor
+on the primary starts at `0`, whatever the batch cursor reached, and every user of
+the primary is read again from their first event. Handlers converge under that
+replay, so the graph ends the same, but on the way:
+
+- Old follows and tags notify again: a historic delete then put of the same
+  follow or tag is handled as new.
+- The line of every event is appended to the events list a second time, so
+  `/v0/events` readers get the primary's history twice.
+- A user late in the order waits for the pass to reach them before their new
+  events are read.
+
+The watcher logs a warning at start while the mode is `"key"`.
+
+*Switching back to `"batch"`:* the batch cursor does not move while the mode is
+`"key"`, so the batch read replays from the old batch cursor: every event since
+the switch is handled again.
+
+### `primary_user_concurrency`
+
+> With `primary_indexing = "key"`: the users a run of the primary has in progress
+> at once.
+
+The primary's counterpart of `external_user_concurrency`, with the same rules: at
+least `1`, each user's events handled in order, writers capped by `write_permits`.
+Unused with `"batch"`.
+
+### `primary_max_backoff_secs`
+
+> With `primary_indexing = "key"`: the longest the primary HS is backed off after
+> a failed run.
+
+Short by default (`30`), because most users are on the primary: a third-party HS
+may wait up to `max_backoff_secs`, the primary may not. Unused with `"batch"`,
+where a failed run is tried again on the next tick.
+
 ### `events_limit`
 
 > Maximum number of events fetched **per run** from the primary HS.
@@ -106,13 +165,50 @@ many HSs, so this is often set larger than `primary_hs_monitoring_interval_ms`.
 
 ### `key_based_events_limit`
 
-> Maximum events **per user, per run** when pulling from third-party HSs.
+> Maximum events **per user, per run** in a key-based run: when pulling from
+> third-party HSs, and from the primary with `primary_indexing = "key"`. A run
+> sends one request per user, so a user with more unread events is read further
+> by the next run.
 
 Validated at deserialize time (`deserialize_key_based_events_limit`).
 
 *Why the ceiling is lower than `events_limit`:* this limit is *per user*, not
 *per HS*. A run may touch many users across many HSs, so the per-user batch is
 kept small to bound total work and per-HS request size.
+
+### `external_user_concurrency`
+
+> Users a run of the external loop has in progress at once on its homeserver.
+> Each user is read by one `/events-stream` request, their events are handled,
+> and their cursor is stored; then the next user starts.
+
+At least `1`, validated at deserialize time. It is also the most requests the run
+keeps in flight on the HS. Each user's events are handled one after the other, in
+the order the HS sent them, whatever the value. A user with no new events touches
+neither database. A user the HS answers `404` for is backed off alone.
+
+*Tuning:* higher → a faster pass over a HS, more requests on it at once, and more
+users written at once, up to `write_permits`. A user waiting for a write permit
+still counts among the users in progress. When a run stops (shutdown, its budget,
+an error that ends it), it starts no other user, drops the requests in flight and
+lets the users handling events finish the one they are on. The users it left come
+first in its next run: those it never read, then those it cut short.
+
+### `write_permits`
+
+> Writers the watcher's key-based runs and its retry processor have at once,
+> however many runs are going. A user with new events holds one permit while their
+> batch is handled, and the retry processor one per event.
+
+At least `1`, validated at deserialize time. The batch read of the primary
+(`primary_indexing = "batch"`) takes no permit, so it is outside this cap.
+
+*Tuning:* a permit is a writer, not a database connection: one writer may hold
+more than one connection at a time. Size it with the Neo4j pool in mind. That
+pool has 16 connections, the neo4rs default, which Nexus does not change, and
+`nexusd run` starts the API, the watcher and the jobs in one process, on that one
+pool: writers that fill it leave API reads waiting. The Redis pool is separate,
+and holds twice the CPU cores (the deadpool default).
 
 ### `initial_backoff_secs` / `max_backoff_secs` — offline-HS backoff
 
@@ -316,11 +412,16 @@ avoid hammering an HS for content that may not exist yet.
 | Field | TOML path | Type | Default |
 |---|---|---|---|
 | `homeserver` | `[watcher]` | `PubkyId` | Synonym HS |
+| `primary_indexing` | `[watcher]` | `"batch"` \| `"key"` | `"batch"` |
+| `primary_user_concurrency` | `[watcher]` | `u16` | `10` |
+| `primary_max_backoff_secs` | `[watcher]` | `u64` s | `30` |
 | `events_limit` | `[watcher]` | `u16` | `50` (max `1000`; code default `1000`) |
 | `primary_hs_monitoring_interval_ms` | `[watcher]` | `u64` ms | `5000` |
 | `external_hs_monitoring_interval_ms` | `[watcher]` | `u64` ms | `5000` |
 | `monitored_homeservers_limit` | `[watcher]` | `usize` | `50` |
 | `key_based_events_limit` | `[watcher]` | `u16` | `50` (max `100`) |
+| `external_user_concurrency` | `[watcher]` | `u16` | `4` |
+| `write_permits` | `[watcher]` | `u16` | `8` |
 | `initial_backoff_secs` | `[watcher]` | `u64` s | `60` |
 | `max_backoff_secs` | `[watcher]` | `u64` s | `3600` |
 | `hs_resolver_interval_ms` | `[watcher]` | `u64` ms | `10000` |

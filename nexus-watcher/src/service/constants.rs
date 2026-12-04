@@ -14,6 +14,9 @@ pub const SLOW_RUN_THRESHOLD: Duration = Duration::from_secs(3_600);
 /// not need more than this, so a run that spends it backs the homeserver off like a failure,
 /// doubling up to `max_backoff_secs`: one whose pass keeps needing more gets one budget per
 /// `max_backoff_secs` (1 h by default).
+///
+/// A key-based run of the primary homeserver has the same budget, without the backoff: its
+/// next tick goes on with the users the run left.
 pub const KEY_BASED_RUN_BUDGET: Duration = Duration::from_secs(8 * 60);
 /// How far past its budget an external homeserver's run may go before it is logged as slow.
 /// A run overshoots its budget by the events fetch and the event in progress, and a file event

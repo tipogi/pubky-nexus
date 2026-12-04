@@ -22,6 +22,7 @@ use nexus_watcher::homeserver::{HomeserverClient, PubkyHomeserverClient};
 use nexus_watcher::service::HsEventProcessorRunner;
 use nexus_watcher::service::KeyBasedEventProcessorRunner;
 use nexus_watcher::service::TEventProcessorRunner;
+use nexus_watcher::service::WritePermits;
 use pubky::ClientId;
 use pubky::Keypair;
 use pubky::PublicKey;
@@ -235,6 +236,7 @@ impl WatcherTest {
             self.event_processor_runner.client.clone(),
             self.event_processor_runner.event_handler.clone(),
             self.event_processor_runner.retry_scheduler.clone(),
+            WritePermits::from_config(&WatcherConfig::default()),
             self.event_processor_runner.shutdown_rx.clone(),
         );
         runner

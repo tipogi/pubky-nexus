@@ -3,24 +3,65 @@ mod key_based;
 mod key_based_hs_backoff;
 mod key_based_user_backoff;
 mod key_based_user_resume;
+mod primary_key_based;
 
 pub use homeserver::HsEventProcessorRunner;
 pub use key_based::KeyBasedEventProcessorRunner;
 pub use key_based_hs_backoff::HomeserverBackoff;
 pub use key_based_user_backoff::UserNotFoundBackoff;
 pub use key_based_user_resume::UserResumePoints;
+pub use primary_key_based::PrimaryKeyBasedRunner;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use nexus_common::types::DynError;
+use nexus_common::{PrimaryIndexing, WatcherConfig};
 use tokio::sync::watch::Receiver;
 use tracing::{debug, error, info};
 
+use crate::events::retry::RetryScheduler;
+use crate::events::EventHandler;
+use crate::homeserver::HomeserverClient;
 use crate::service::{
     indexer::{RunError, TEventProcessor},
     stats::{ProcessedStats, ProcessorRunStatus, RunAllProcessorsStats},
+    WritePermits,
 };
+
+/// The runner of the primary homeserver's task, as [`WatcherConfig::primary_indexing`] asks:
+/// an [`HsEventProcessorRunner`] over the primary's batch feed, or a
+/// [`PrimaryKeyBasedRunner`], which reads the primary per key. Each call of its `run` is one
+/// tick of the task.
+///
+/// `write_permits` is the watcher's cap on database writers. Only a per-key read takes
+/// permits; the batch feed is one run that handles one event at a time.
+pub fn primary_runner(
+    config: &WatcherConfig,
+    client: Arc<dyn HomeserverClient>,
+    event_handler: Arc<dyn EventHandler>,
+    retry_scheduler: Arc<RetryScheduler>,
+    write_permits: WritePermits,
+    shutdown_rx: Receiver<bool>,
+) -> Arc<dyn TEventProcessorRunner> {
+    match config.primary_indexing {
+        PrimaryIndexing::Batch => Arc::new(HsEventProcessorRunner::new(
+            config,
+            client,
+            event_handler,
+            retry_scheduler,
+            shutdown_rx,
+        )),
+        PrimaryIndexing::Key => Arc::new(PrimaryKeyBasedRunner::new(
+            config,
+            client,
+            event_handler,
+            retry_scheduler,
+            write_permits,
+            shutdown_rx,
+        )),
+    }
+}
 
 pub fn status_from_run_result(result: Result<(), RunError>) -> ProcessorRunStatus {
     match result {

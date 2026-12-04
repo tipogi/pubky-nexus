@@ -1,9 +1,31 @@
 # Synonym homeserver pubky
 homeserver = "8um71us3fyw6h8wbcxb5ar3rwusy1a6u49956ikzojg3gcwd1dty"
+# How the primary homeserver is read: "batch" (its /events/ feed, one request per run for all
+# its users) or "key" (/events-stream, one request per user, as external homeservers are read).
+# "key" reads only the users bound to the primary: a user is read once Nexus knows their key
+# (someone follows, tags or mentions them, or the key is ingested), and the moderator's tags
+# are read only if moderation_id is bound.
+# Switching to "key" reads every user of the primary again from their first event, as no
+# migration seeds the per-user cursors: old follows and tags notify again, the line of every
+# event is appended to /v0/events a second time, and a user late in the order waits for the
+# pass to reach them. Switching back to "batch" replays from the old batch cursor.
+primary_indexing = "batch"
 # Maximum number of events to fetch per run from the primary homeserver (max: 1000)
 events_limit = 50
-# Maximum events per user per run for key-based (third-party) homeservers (max: 100)
+# Maximum events per user per run in a key-based run: a third-party homeserver's, and the
+# primary's with primary_indexing = "key" (max: 100)
 key_based_events_limit = 50
+# Users a run of the external loop has in progress at once on its homeserver: each is read
+# by one /events-stream request, so this is also the most requests it keeps in flight there
+external_user_concurrency = 4
+# Writers the watcher's key-based runs and its retry processor have at once: a user whose
+# events are being handled, or a retried event. A writer is not a connection, and may hold
+# more than one. The Neo4j pool has 16 connections (the neo4rs default) and `nexusd run`
+# shares it with the API and the jobs; the Redis pool is separate. The batch read of the
+# primary takes no permit.
+write_permits = 8
+# With primary_indexing = "key": users a run of the primary has in progress at once
+primary_user_concurrency = 10
 # Maximum number of monitored external homeservers.
 monitored_homeservers_limit = 50
 primary_hs_monitoring_interval_ms = 5000
@@ -15,6 +37,9 @@ hs_resolver_ttl = 3600000
 initial_backoff_secs = 60
 # Maximum backoff duration (in seconds) for a failing homeserver
 max_backoff_secs = 3600
+# With primary_indexing = "key": maximum backoff duration (in seconds) for the primary
+# homeserver after a failed run
+primary_max_backoff_secs = 30
 retry_processor_interval_ms = 10000
 # Maximum allowed file size (in bytes) for ingested files.
 # Responses with Content-Length exceeding this are rejected immediately.

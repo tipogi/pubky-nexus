@@ -4,7 +4,7 @@ use crate::events::EventHandler;
 use crate::homeserver::HomeserverClient;
 use crate::service::indexer::{KeyBasedEventProcessor, TEventProcessor};
 use crate::service::stats::{ProcessedStats, ProcessorRunStatus, RunAllProcessorsStats};
-use crate::service::KEY_BASED_RUN_BUDGET;
+use crate::service::{WritePermits, KEY_BASED_RUN_BUDGET};
 use crate::METER_NAME;
 use nexus_common::models::homeserver::{Homeserver, HsBlacklist};
 use nexus_common::types::DynError;
@@ -68,6 +68,14 @@ pub struct KeyBasedEventProcessorRunner {
     /// See [WatcherConfig::key_based_events_limit]
     pub limit: u16,
 
+    /// Users each processor run has in progress at once, see
+    /// [`KeyBasedEventProcessor::user_concurrency`]. The external loop's is
+    /// [WatcherConfig::external_user_concurrency].
+    pub user_concurrency: usize,
+
+    /// The watcher's cap on database writers, shared with every processor this runner builds
+    pub write_permits: WritePermits,
+
     /// See [WatcherConfig::monitored_homeservers_limit]
     pub monitored_hs_limit: usize,
 
@@ -99,16 +107,42 @@ pub struct KeyBasedEventProcessorRunner {
 }
 
 impl KeyBasedEventProcessorRunner {
-    /// Creates a runner configured by `config`, sharing the given client, handler and scheduler
+    /// Creates the external loop's runner as `config` asks, sharing the given client, handler,
+    /// scheduler and write permits
     pub fn new(
         config: &WatcherConfig,
         client: Arc<dyn HomeserverClient>,
         event_handler: Arc<dyn EventHandler>,
         retry_scheduler: Arc<RetryScheduler>,
+        write_permits: WritePermits,
+        shutdown_rx: Receiver<bool>,
+    ) -> Self {
+        Self::with_user_concurrency(
+            config,
+            usize::from(config.external_user_concurrency),
+            client,
+            event_handler,
+            retry_scheduler,
+            write_permits,
+            shutdown_rx,
+        )
+    }
+
+    /// Creates a runner as [`Self::new`] does, whose processors have `user_concurrency`
+    /// users in progress at once.
+    pub(super) fn with_user_concurrency(
+        config: &WatcherConfig,
+        user_concurrency: usize,
+        client: Arc<dyn HomeserverClient>,
+        event_handler: Arc<dyn EventHandler>,
+        retry_scheduler: Arc<RetryScheduler>,
+        write_permits: WritePermits,
         shutdown_rx: Receiver<bool>,
     ) -> Self {
         Self {
             limit: config.key_based_events_limit,
+            user_concurrency,
+            write_permits,
             monitored_hs_limit: config.monitored_homeservers_limit,
             event_handler,
             client,
@@ -151,6 +185,8 @@ impl TEventProcessorRunner for KeyBasedEventProcessorRunner {
         Ok(Arc::new(KeyBasedEventProcessor {
             homeserver_id,
             limit: self.limit,
+            user_concurrency: self.user_concurrency,
+            write_permits: self.write_permits.clone(),
             event_handler: self.event_handler.clone(),
             client: self.client.clone(),
             user_not_found_backoff: self.user_not_found_backoff.clone(),
@@ -179,12 +215,7 @@ impl TEventProcessorRunner for KeyBasedEventProcessorRunner {
     }
 
     async fn post_run(&self, stats: RunAllProcessorsStats) -> ProcessedStats {
-        for individual_run_stat in &stats.stats {
-            let hs_id = &individual_run_stat.hs_id;
-            let duration = individual_run_stat.duration;
-            let status = &individual_run_stat.status;
-            debug!(homeserver = %hs_id, ?duration, ?status, "Event processor run completed");
-        }
+        log_each_run(&stats);
 
         let count_ok = stats.count_ok();
         let count_error = stats.count_error();
@@ -222,6 +253,16 @@ impl TEventProcessorRunner for KeyBasedEventProcessorRunner {
         }
 
         ProcessedStats(stats)
+    }
+}
+
+/// Logs each homeserver's run of a key-based tick: how long it took and how it ended.
+pub(super) fn log_each_run(stats: &RunAllProcessorsStats) {
+    for individual_run_stat in &stats.stats {
+        let hs_id = &individual_run_stat.hs_id;
+        let duration = individual_run_stat.duration;
+        let status = &individual_run_stat.status;
+        debug!(homeserver = %hs_id, ?duration, ?status, "Event processor run completed");
     }
 }
 

@@ -13,6 +13,7 @@ use pubky::{Keypair, PublicKey};
 use pubky_social_specs::PubkyId;
 
 use crate::db::kv::{RedisError, RedisResult};
+use crate::db::GraphError;
 use crate::models::error::{ModelError, ModelResult};
 use crate::models::user::{PubkyConnectorResolver, UserIngestor};
 
@@ -129,6 +130,14 @@ pub(crate) async fn reference_pause(point: ReferencePause, author: &str) {
         let _ = reached.send(());
         let _ = release.await;
     }
+}
+
+/// The error a write reaches Nexus with when Neo4j answers its PULL with a FAILURE of this
+/// status code (`RowStream::next`, after `Graph::execute`), in the shape neo4rs 0.8 gives it.
+pub fn graph_pull_failure(code: &str) -> GraphError {
+    GraphError::QueryFailed(neo4rs::Error::UnexpectedMessage(format!(
+        "unexpected response for PULL: Ok(Failure(Failure {{ metadata: BoltMap {{ value: {{BoltString {{ value: \"code\" }}: String(BoltString {{ value: \"{code}\" }})}} }} }}))"
+    )))
 }
 
 /// Generates a random public key.
