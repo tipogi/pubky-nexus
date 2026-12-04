@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 
 use tokio::sync::Mutex;
 
@@ -29,18 +29,7 @@ pub struct MockHomeserverClient {
 
     /// User event batches returned by requested user ID.
     /// Useful when graph user ordering is intentionally not part of the assertion.
-    /// A batch is taken once. What a response had no room for under its `limit`, or a
-    /// failed request did not serve, is kept here for the user's next request.
     user_events: Mutex<HashMap<String, UserEventsResult>>,
-
-    /// Answers to the next requests for a group of users, each served whole, whatever the
-    /// group and its `limit`. Once they run out, a group is answered as a homeserver answers
-    /// it: with its users' own batches in one response, lowest cursor first whoever the
-    /// owner, cut at the request's `limit`.
-    group_events: Mutex<VecDeque<Vec<HsStreamEvent>>>,
-
-    /// Users the homeserver does not know: a request that asks for one of them is a 404.
-    unknown_users: HashSet<String>,
 
     /// Homeservers, user IDs, cursors, and limits requested from the mock, in fetch order.
     /// Useful for asserting the processor continued to, or stopped before, specific users.
@@ -100,18 +89,6 @@ impl MockHomeserverClient {
 
     pub fn with_user_results(mut self, results: Vec<(String, UserEventsResult)>) -> Self {
         *self.user_events.get_mut() = results.into_iter().collect();
-        self
-    }
-
-    /// Answers the next requests for a group of users with `responses`, in order.
-    pub fn with_group_events(mut self, responses: Vec<Vec<HsStreamEvent>>) -> Self {
-        *self.group_events.get_mut() = responses.into();
-        self
-    }
-
-    /// Answers 404 to every request that asks for one of `user_ids`.
-    pub fn with_unknown_users(mut self, user_ids: Vec<String>) -> Self {
-        self.unknown_users = user_ids.into_iter().collect();
         self
     }
 
@@ -219,70 +196,26 @@ impl HomeserverClient for MockHomeserverClient {
         cursor: u64,
         limit: u16,
     ) -> Result<Vec<HsStreamEvent>, HsError> {
-        self.user_group_events(hs, &[(user.clone(), cursor)], limit)
+        let user_id = user.z32();
+        self.calls
+            .lock()
             .await
-    }
+            .push((hs.to_string(), user_id.clone(), cursor, limit));
 
-    async fn user_group_events(
-        &self,
-        hs: &PubkyId,
-        users: &[(PublicKey, u64)],
-        limit: u16,
-    ) -> Result<Vec<HsStreamEvent>, HsError> {
-        let failed = |kind| HsError::new(hs, HsOp::UserEvents, kind);
-        let user_ids: Vec<String> = users.iter().map(|(user, _)| user.z32()).collect();
-        for (user_id, (_, cursor)) in user_ids.iter().zip(users) {
-            self.calls
+        let result = match self.user_events.lock().await.remove(&user_id) {
+            Some(result) => result,
+            // Once the queued results are exhausted, further fetches resolve to an
+            // empty success. Tests that model a persistently failing user must queue
+            // one result per expected fetch (see the 404 backoff tests).
+            None => self
+                .events
                 .lock()
                 .await
-                .push((hs.to_string(), user_id.clone(), *cursor, limit));
-        }
-
-        if let Some(unknown) = user_ids.iter().find(|id| self.unknown_users.contains(*id)) {
-            return Err(failed(HsErrorKind::NotFound(unknown.clone())));
-        }
-        if let Some(response) = self.group_events.lock().await.pop_front() {
-            return Ok(response);
-        }
-
-        let mut batches: Vec<VecDeque<HsStreamEvent>> = Vec::with_capacity(user_ids.len());
-        let mut failure = None;
-        for user_id in &user_ids {
-            let result = match self.user_events.lock().await.remove(user_id) {
-                Some(result) => result,
-                // Once the queued results are exhausted, further fetches resolve to an
-                // empty success. Tests that model a persistently failing user must queue
-                // one result per expected fetch (see the 404 backoff tests).
-                None => self
-                    .events
-                    .lock()
-                    .await
-                    .pop_front()
-                    .unwrap_or_else(|| Ok(Vec::new())),
-            };
-            match result {
-                Ok(events) => batches.push(events.into()),
-                Err(kind) => {
-                    failure = Some(kind);
-                    break;
-                }
-            }
-        }
-
-        // One user's failure is the whole request's, and such a request serves no event
-        let response = match failure {
-            Some(kind) => Err(failed(kind)),
-            None => Ok(take_in_cursor_order(&mut batches, limit)),
+                .pop_front()
+                .unwrap_or_else(|| Ok(Vec::new())),
         };
-        // The homeserver still holds what the response did not: the next request gets it
-        let mut user_events = self.user_events.lock().await;
-        for (user_id, unserved) in user_ids.iter().zip(batches) {
-            if !unserved.is_empty() {
-                user_events.insert(user_id.clone(), Ok(unserved.into()));
-            }
-        }
 
-        response
+        result.map_err(|kind| HsError::new(hs, HsOp::UserEvents, kind))
     }
 
     async fn get_resource(
@@ -303,22 +236,6 @@ impl HomeserverClient for MockHomeserverClient {
         self.blob_fetches.lock().await.push(resource.to_pubky_url());
         self.serve(hs, resource, HsOp::GetBlob)
     }
-}
-
-/// Takes up to `limit` events off the front of `batches`, as a homeserver fills the response
-/// to a request for a group: the lowest cursor first, whoever its owner, under one limit for
-/// the whole response. Each batch keeps the order it was scripted in.
-fn take_in_cursor_order(batches: &mut [VecDeque<HsStreamEvent>], limit: u16) -> Vec<HsStreamEvent> {
-    let mut response = Vec::new();
-    while response.len() < usize::from(limit) {
-        let lowest = batches
-            .iter_mut()
-            .filter(|batch| !batch.is_empty())
-            .min_by_key(|batch| batch[0].cursor);
-        let Some(batch) = lowest else { break };
-        response.extend(batch.pop_front());
-    }
-    response
 }
 
 impl MockHomeserverClient {

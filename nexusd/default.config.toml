@@ -30,7 +30,7 @@ burst = 5
 # Synonym homeserver pubky
 homeserver = "8um71us3fyw6h8wbcxb5ar3rwusy1a6u49956ikzojg3gcwd1dty"
 # How the primary homeserver is read: "batch" (its /events/ feed, one request per run for all
-# its users) or "key" (/events-stream, its users in groups, as external homeservers are read).
+# its users) or "key" (/events-stream, one request per user, as external homeservers are read).
 # "key" reads only the users bound to the primary: a user is read once Nexus knows their key
 # (someone follows, tags or mentions them, or the key is ingested), and the moderator's tags
 # are read only if moderation_id is bound.
@@ -41,26 +41,20 @@ homeserver = "8um71us3fyw6h8wbcxb5ar3rwusy1a6u49956ikzojg3gcwd1dty"
 primary_indexing = "batch"
 # Maximum number of events to fetch per run from the primary homeserver (max: 1000)
 events_limit = 50
-# Events per user a homeserver is asked for in a key-based run: a third-party homeserver's,
-# and the primary's with primary_indexing = "key" (max: 100)
+# Maximum events per user per run in a key-based run: a third-party homeserver's, and the
+# primary's with primary_indexing = "key" (max: 100)
 key_based_events_limit = 50
-# Users read per /events-stream request in a key-based run, a third-party homeserver's or
-# the primary's (max: 50)
-key_based_users_per_request = 50
-# /events-stream requests a run of the external loop keeps in flight on its homeserver
-external_fetch_concurrency = 1
-# Users whose events a run of the external loop handles at once
-external_handle_concurrency = 2
+# Users a run of the external loop has in progress at once on its homeserver: each is read
+# by one /events-stream request, so this is also the most requests it keeps in flight there
+external_user_concurrency = 4
 # Writers the watcher's key-based runs and its retry processor have at once: a user whose
 # events are being handled, or a retried event. A writer is not a connection, and may hold
 # more than one. The Neo4j pool has 16 connections (the neo4rs default) and `nexusd run`
 # shares it with the API and the jobs; the Redis pool is separate. The batch read of the
 # primary takes no permit.
 write_permits = 8
-# With primary_indexing = "key": /events-stream requests a run of the primary keeps in flight
-primary_fetch_concurrency = 4
-# With primary_indexing = "key": users whose events a run of the primary handles at once
-primary_handle_concurrency = 4
+# With primary_indexing = "key": users a run of the primary has in progress at once
+primary_user_concurrency = 10
 # Maximum number of monitored external homeservers.
 monitored_homeservers_limit = 50
 primary_hs_monitoring_interval_ms = 5000

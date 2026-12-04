@@ -4,8 +4,8 @@ use pubky::{EventCursor, PublicKey};
 use tokio::sync::Mutex;
 
 /// The users each homeserver's last run left unfinished, so the next run starts with them and
-/// every user is reached in turn, however long a full pass over the homeserver takes and
-/// however many users a run handles at once.
+/// every user is reached, however long a full pass over the homeserver takes and however
+/// many users a run has in progress at once.
 ///
 /// Kept in memory only: after a restart, each homeserver starts again from its first user.
 #[derive(Default)]
@@ -21,23 +21,26 @@ impl UserResumePoints {
     /// no longer among `users` is passed over.
     pub async fn order(&self, hs_id: &str, users: &mut [(PublicKey, EventCursor)]) {
         let inner = self.inner.lock().await;
-        let turn_of: HashMap<&str, usize> = inner
+        let position_of: HashMap<&str, usize> = inner
             .get(hs_id)
             .into_iter()
             .flatten()
             .enumerate()
-            .map(|(turn, user_id)| (user_id.as_str(), turn))
+            .map(|(position, user_id)| (user_id.as_str(), position))
             .collect();
 
         users.sort_by_cached_key(|(user_pk, _)| {
             let user_id = user_pk.z32();
-            let turn = turn_of.get(user_id.as_str()).copied().unwrap_or(usize::MAX);
-            (turn, user_id)
+            let position = position_of
+                .get(user_id.as_str())
+                .copied()
+                .unwrap_or(usize::MAX);
+            (position, user_id)
         });
     }
 
     /// Records the users the homeserver's run did not finish, in the order its next run
-    /// takes them: the run puts the users it never started before the ones it cut short, so
+    /// takes them: the run puts the users it never read before the ones it cut short, so
     /// no user it cut short keeps the others waiting. None means the run finished every
     /// user, and the next one starts from the first.
     pub async fn record_unfinished(&self, hs_id: &str, unfinished: Vec<String>) {

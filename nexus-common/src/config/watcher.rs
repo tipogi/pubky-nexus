@@ -12,18 +12,12 @@ pub const HOMESERVER_PUBKY: &str = "8pinxxgqs41n4aididenw5apqp1urfmzdztr8jt4abrk
 pub const DEFAULT_EVENTS_LIMIT: u16 = 1_000;
 /// Default for [WatcherConfig::key_based_events_limit]
 pub const DEFAULT_KEY_BASED_EVENTS_LIMIT: u16 = 50;
-/// Default for [WatcherConfig::key_based_users_per_request]
-pub const DEFAULT_KEY_BASED_USERS_PER_REQUEST: u16 = 50;
-/// Default for [WatcherConfig::external_fetch_concurrency]
-pub const DEFAULT_EXTERNAL_FETCH_CONCURRENCY: u16 = 1;
-/// Default for [WatcherConfig::external_handle_concurrency]
-pub const DEFAULT_EXTERNAL_HANDLE_CONCURRENCY: u16 = 2;
+/// Default for [WatcherConfig::external_user_concurrency]
+pub const DEFAULT_EXTERNAL_USER_CONCURRENCY: u16 = 4;
 /// Default for [WatcherConfig::write_permits]
 pub const DEFAULT_WRITE_PERMITS: u16 = 8;
-/// Default for [WatcherConfig::primary_fetch_concurrency]
-pub const DEFAULT_PRIMARY_FETCH_CONCURRENCY: u16 = 4;
-/// Default for [WatcherConfig::primary_handle_concurrency]
-pub const DEFAULT_PRIMARY_HANDLE_CONCURRENCY: u16 = 4;
+/// Default for [WatcherConfig::primary_user_concurrency]
+pub const DEFAULT_PRIMARY_USER_CONCURRENCY: u16 = 10;
 /// Default for [WatcherConfig::primary_max_backoff_secs]
 pub const DEFAULT_PRIMARY_MAX_BACKOFF_SECS: u64 = 30;
 /// Default for [WatcherConfig::monitored_homeservers_limit]
@@ -47,9 +41,6 @@ pub const DEFAULT_MAX_BACKOFF_SECS: u64 = 3_600;
 pub const MAX_EVENTS_LIMIT: u16 = 1_000;
 /// Extra-safety check: Upper bound for [WatcherConfig::key_based_events_limit]
 pub const MAX_KEY_BASED_EVENTS_LIMIT: u16 = 100;
-/// Upper bound for [WatcherConfig::key_based_users_per_request]: the most users a homeserver
-/// accepts in one `/events-stream` request
-pub const MAX_KEY_BASED_USERS_PER_REQUEST: u16 = 50;
 /// Default for [WatcherConfig::max_file_size] — the v0 blob size cap from `pubky-social-specs`
 pub const DEFAULT_MAX_FILE_SIZE: u64 = VALIDATION_LIMITS.max_blob_size_bytes as u64;
 
@@ -118,7 +109,7 @@ pub enum PrimaryIndexing {
     /// cursor
     #[default]
     Batch,
-    /// Per key (`/events-stream`), as external homeservers are read: its users in groups,
+    /// Per key (`/events-stream`), as external homeservers are read: one request per user,
     /// each user under their own cursor
     Key,
 }
@@ -131,9 +122,9 @@ pub struct WatcherConfig {
 
     /// How the primary homeserver is read: `"batch"` (the default) or `"key"`.
     ///
-    /// With `"key"` the primary's task runs a key-based run over the primary alone, at
-    /// [Self::primary_fetch_concurrency] and [Self::primary_handle_concurrency]. A run that
-    /// spends its budget is not a failure: the next tick goes on with the users it left. An
+    /// With `"key"` the primary's task runs a key-based run over the primary alone, with
+    /// [Self::primary_user_concurrency] users in progress at once. A run that spends its
+    /// budget is not a failure: the next tick goes on with the users it left. An
     /// error backs the primary off for at most [Self::primary_max_backoff_secs]. The primary
     /// takes no slot of [Self::monitored_homeservers_limit].
     ///
@@ -162,10 +153,9 @@ pub struct WatcherConfig {
     #[serde(deserialize_with = "deserialize_events_limit")]
     pub events_limit: u16,
 
-    /// Events per user a homeserver is asked for in a key-based run: an external
-    /// homeserver's, and the primary's with [Self::primary_indexing] `"key"`. One request
-    /// reads up to [Self::key_based_users_per_request] users and asks for this many events
-    /// for each user in it, as one limit over the whole response.
+    /// Maximum events per user per run in a key-based run: an external homeserver's, and
+    /// the primary's with [Self::primary_indexing] `"key"`. A run sends one request per
+    /// user, so a user with more unread events is read further by the next run.
     /// Must not exceed [MAX_KEY_BASED_EVENTS_LIMIT].
     #[serde(
         default = "default_key_based_events_limit",
@@ -173,31 +163,16 @@ pub struct WatcherConfig {
     )]
     pub key_based_events_limit: u16,
 
-    /// Users read per `/events-stream` request in a key-based run, an external homeserver's
-    /// or the primary's.
-    /// Must not exceed [MAX_KEY_BASED_USERS_PER_REQUEST].
-    #[serde(
-        default = "default_key_based_users_per_request",
-        deserialize_with = "deserialize_key_based_users_per_request"
-    )]
-    pub key_based_users_per_request: u16,
-
-    /// `/events-stream` requests a run of the external loop keeps in flight on its
-    /// homeserver. At least 1.
-    #[serde(
-        default = "default_external_fetch_concurrency",
-        deserialize_with = "deserialize_at_least_one"
-    )]
-    pub external_fetch_concurrency: u16,
-
-    /// Users whose events a run of the external loop handles at once. Each user's events
-    /// are still handled one after the other, in the order the homeserver sent them.
+    /// Users a run of the external loop has in progress at once on its homeserver. Each is
+    /// read by one `/events-stream` request, so this is also the most requests the run
+    /// keeps in flight there. A user's events are still handled one after the other, in the
+    /// order the homeserver sent them, and [Self::write_permits] still caps the writers.
     /// At least 1.
     #[serde(
-        default = "default_external_handle_concurrency",
+        default = "default_external_user_concurrency",
         deserialize_with = "deserialize_at_least_one"
     )]
-    pub external_handle_concurrency: u16,
+    pub external_user_concurrency: u16,
 
     /// Writers the watcher's key-based runs and its retry processor have at once, however
     /// many runs are going: a user with new events holds one permit while their batch is
@@ -217,22 +192,14 @@ pub struct WatcherConfig {
     )]
     pub write_permits: u16,
 
-    /// `/events-stream` requests a key-based run of the primary keeps in flight, with
-    /// [Self::primary_indexing] `"key"`. At least 1.
+    /// Users a key-based run of the primary has in progress at once, with
+    /// [Self::primary_indexing] `"key"`: as [Self::external_user_concurrency], for the
+    /// primary. At least 1.
     #[serde(
-        default = "default_primary_fetch_concurrency",
+        default = "default_primary_user_concurrency",
         deserialize_with = "deserialize_at_least_one"
     )]
-    pub primary_fetch_concurrency: u16,
-
-    /// Users whose events a key-based run of the primary handles at once, with
-    /// [Self::primary_indexing] `"key"`. Each user's events are still handled one after the
-    /// other, and [Self::write_permits] still caps the writers. At least 1.
-    #[serde(
-        default = "default_primary_handle_concurrency",
-        deserialize_with = "deserialize_at_least_one"
-    )]
-    pub primary_handle_concurrency: u16,
+    pub primary_user_concurrency: u16,
 
     /// Maximum number of monitored homeservers
     pub monitored_homeservers_limit: usize,
@@ -322,12 +289,9 @@ impl Default for WatcherConfig {
             primary_indexing: PrimaryIndexing::default(),
             events_limit: DEFAULT_EVENTS_LIMIT,
             key_based_events_limit: DEFAULT_KEY_BASED_EVENTS_LIMIT,
-            key_based_users_per_request: DEFAULT_KEY_BASED_USERS_PER_REQUEST,
-            external_fetch_concurrency: DEFAULT_EXTERNAL_FETCH_CONCURRENCY,
-            external_handle_concurrency: DEFAULT_EXTERNAL_HANDLE_CONCURRENCY,
+            external_user_concurrency: DEFAULT_EXTERNAL_USER_CONCURRENCY,
             write_permits: DEFAULT_WRITE_PERMITS,
-            primary_fetch_concurrency: DEFAULT_PRIMARY_FETCH_CONCURRENCY,
-            primary_handle_concurrency: DEFAULT_PRIMARY_HANDLE_CONCURRENCY,
+            primary_user_concurrency: DEFAULT_PRIMARY_USER_CONCURRENCY,
             monitored_homeservers_limit: DEFAULT_MONITORED_HOMESERVERS_LIMIT,
             primary_hs_monitoring_interval_ms: DEFAULT_PRIMARY_HS_MONITORING_INTERVAL_MS,
             external_hs_monitoring_interval_ms: DEFAULT_EXTERNAL_HS_MONITORING_INTERVAL_MS,
@@ -357,28 +321,16 @@ fn default_key_based_events_limit() -> u16 {
     DEFAULT_KEY_BASED_EVENTS_LIMIT
 }
 
-fn default_key_based_users_per_request() -> u16 {
-    DEFAULT_KEY_BASED_USERS_PER_REQUEST
-}
-
-fn default_external_fetch_concurrency() -> u16 {
-    DEFAULT_EXTERNAL_FETCH_CONCURRENCY
-}
-
-fn default_external_handle_concurrency() -> u16 {
-    DEFAULT_EXTERNAL_HANDLE_CONCURRENCY
+fn default_external_user_concurrency() -> u16 {
+    DEFAULT_EXTERNAL_USER_CONCURRENCY
 }
 
 fn default_write_permits() -> u16 {
     DEFAULT_WRITE_PERMITS
 }
 
-fn default_primary_fetch_concurrency() -> u16 {
-    DEFAULT_PRIMARY_FETCH_CONCURRENCY
-}
-
-fn default_primary_handle_concurrency() -> u16 {
-    DEFAULT_PRIMARY_HANDLE_CONCURRENCY
+fn default_primary_user_concurrency() -> u16 {
+    DEFAULT_PRIMARY_USER_CONCURRENCY
 }
 
 fn deserialize_events_limit<'de, D: Deserializer<'de>>(d: D) -> Result<u16, D::Error> {
@@ -390,16 +342,6 @@ fn deserialize_key_based_events_limit<'de, D: Deserializer<'de>>(d: D) -> Result
         u16::deserialize(d)?,
         "key_based_events_limit",
         MAX_KEY_BASED_EVENTS_LIMIT,
-    )
-}
-
-fn deserialize_key_based_users_per_request<'de, D: Deserializer<'de>>(
-    d: D,
-) -> Result<u16, D::Error> {
-    check_limit(
-        u16::deserialize(d)?,
-        "key_based_users_per_request",
-        MAX_KEY_BASED_USERS_PER_REQUEST,
     )
 }
 
@@ -475,8 +417,7 @@ mod tests {
             .expect("a config without the new fields should load");
 
         assert_eq!(config.primary_indexing, PrimaryIndexing::Batch);
-        assert_eq!(config.primary_fetch_concurrency, 4);
-        assert_eq!(config.primary_handle_concurrency, 4);
+        assert_eq!(config.primary_user_concurrency, 10);
         assert_eq!(config.primary_max_backoff_secs, 30);
     }
 }

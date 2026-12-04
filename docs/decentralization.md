@@ -47,9 +47,9 @@ the entire primary-HS pipeline; the HS is persisted to the graph on startup
 
 `"batch"` is the bulk path this section describes. With `"key"` the primary-HS task
 (`PrimaryKeyBasedRunner`) reads the primary as [section 3](#3-indexing-externally-hosted-users-key-based)
-reads a third-party HS: per user from `/events-stream`, in groups of
-`key_based_users_per_request`, each user under their own cursor. The primary keeps
-a policy of its own:
+reads a third-party HS: one `/events-stream` request per user, each user under
+their own cursor, `primary_user_concurrency` users at once. The primary keeps a
+policy of its own:
 
 - A run that spends its budget is **not** backed off: the next tick goes on with
   the users it left.
@@ -82,14 +82,14 @@ The watcher logs a warning at start while the mode is `"key"`.
 `"key"`, so the batch read replays from the old batch cursor: every event since
 the switch is handled again.
 
-### `primary_fetch_concurrency` / `primary_handle_concurrency`
+### `primary_user_concurrency`
 
-> With `primary_indexing = "key"`: the `/events-stream` requests a run of the
-> primary keeps in flight, and the users whose events it handles at once.
+> With `primary_indexing = "key"`: the users a run of the primary has in progress
+> at once.
 
-The primary's counterparts of `external_fetch_concurrency` /
-`external_handle_concurrency`, with the same rules: at least `1`, each user's
-events handled in order, writers capped by `write_permits`. Unused with `"batch"`.
+The primary's counterpart of `external_user_concurrency`, with the same rules: at
+least `1`, each user's events handled in order, writers capped by `write_permits`.
+Unused with `"batch"`.
 
 ### `primary_max_backoff_secs`
 
@@ -165,11 +165,10 @@ many HSs, so this is often set larger than `primary_hs_monitoring_interval_ms`.
 
 ### `key_based_events_limit`
 
-> Events asked for **per user, per run** in a key-based run: when pulling from
-> third-party HSs, and from the primary with `primary_indexing = "key"`. One
-> request reads up to `key_based_users_per_request` users and asks for this many
-> events for each user in it, as one `limit` over the whole response, so a busy
-> user may take more than this share when the others in its request have less.
+> Maximum events **per user, per run** in a key-based run: when pulling from
+> third-party HSs, and from the primary with `primary_indexing = "key"`. A run
+> sends one request per user, so a user with more unread events is read further
+> by the next run.
 
 Validated at deserialize time (`deserialize_key_based_events_limit`).
 
@@ -177,35 +176,23 @@ Validated at deserialize time (`deserialize_key_based_events_limit`).
 *per HS*. A run may touch many users across many HSs, so the per-user batch is
 kept small to bound total work and per-HS request size.
 
-### `key_based_users_per_request`
+### `external_user_concurrency`
 
-> Users read per `/events-stream` request in a key-based run, of a third-party HS
-> or of the primary. A homeserver accepts at most 50 users in one request, each
-> with its own cursor.
+> Users a run of the external loop has in progress at once on its homeserver.
+> Each user is read by one `/events-stream` request, their events are handled,
+> and their cursor is stored; then the next user starts.
 
-Validated at deserialize time (`deserialize_key_based_users_per_request`).
+At least `1`, validated at deserialize time. It is also the most requests the run
+keeps in flight on the HS. Each user's events are handled one after the other, in
+the order the HS sent them, whatever the value. A user with no new events touches
+neither database. A user the HS answers `404` for is backed off alone.
 
-*Tuning:* higher → fewer requests per pass over a HS. A request for a group the
-HS answers `404` to (it does not know one of the users) is asked again in halves,
-so the unknown user is found alone and backed off, and the others are still read.
-`1` reads one user per request.
-
-### `external_fetch_concurrency` / `external_handle_concurrency`
-
-> How wide a run of the external loop works on its homeserver:
-> `external_fetch_concurrency` is the `/events-stream` requests it keeps in flight,
-> `external_handle_concurrency` the users whose events it handles at once.
-
-Both are at least `1`, validated at deserialize time. Each user's events are
-handled one after the other, in the order the HS sent them, whatever the values.
-A user with no new events touches neither database.
-
-*Tuning:* a higher `external_fetch_concurrency` sends an HS more requests at once;
-a higher `external_handle_concurrency` writes more users at once, up to
-`write_permits`. When a run stops (shutdown, its budget, an error that ends it),
-it starts no other user, drops the requests in flight and lets the users it
-started finish the event they are on. The users it left come first in its next
-run: those it never started, then those it cut short.
+*Tuning:* higher → a faster pass over a HS, more requests on it at once, and more
+users written at once, up to `write_permits`. A user waiting for a write permit
+still counts among the users in progress. When a run stops (shutdown, its budget,
+an error that ends it), it starts no other user, drops the requests in flight and
+lets the users handling events finish the one they are on. The users it left come
+first in its next run: those it never read, then those it cut short.
 
 ### `write_permits`
 
@@ -426,17 +413,14 @@ avoid hammering an HS for content that may not exist yet.
 |---|---|---|---|
 | `homeserver` | `[watcher]` | `PubkyId` | Synonym HS |
 | `primary_indexing` | `[watcher]` | `"batch"` \| `"key"` | `"batch"` |
-| `primary_fetch_concurrency` | `[watcher]` | `u16` | `4` |
-| `primary_handle_concurrency` | `[watcher]` | `u16` | `4` |
+| `primary_user_concurrency` | `[watcher]` | `u16` | `10` |
 | `primary_max_backoff_secs` | `[watcher]` | `u64` s | `30` |
 | `events_limit` | `[watcher]` | `u16` | `50` (max `1000`; code default `1000`) |
 | `primary_hs_monitoring_interval_ms` | `[watcher]` | `u64` ms | `5000` |
 | `external_hs_monitoring_interval_ms` | `[watcher]` | `u64` ms | `5000` |
 | `monitored_homeservers_limit` | `[watcher]` | `usize` | `50` |
 | `key_based_events_limit` | `[watcher]` | `u16` | `50` (max `100`) |
-| `key_based_users_per_request` | `[watcher]` | `u16` | `50` (max `50`) |
-| `external_fetch_concurrency` | `[watcher]` | `u16` | `1` |
-| `external_handle_concurrency` | `[watcher]` | `u16` | `2` |
+| `external_user_concurrency` | `[watcher]` | `u16` | `4` |
 | `write_permits` | `[watcher]` | `u16` | `8` |
 | `initial_backoff_secs` | `[watcher]` | `u64` s | `60` |
 | `max_backoff_secs` | `[watcher]` | `u64` s | `3600` |

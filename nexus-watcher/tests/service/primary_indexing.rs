@@ -229,17 +229,17 @@ const TIMING_ACTIVE_USERS: usize = 5;
 /// One timed pass over the primary.
 struct TimedPass {
     read: &'static str,
-    users_per_request: Option<u16>,
-    fetch_concurrency: Option<u16>,
-    /// Event requests the pass sends the homeserver: one for the batch feed, one per group
-    /// of users for a read per key
+    /// Users the pass has in progress at once, for a read per key
+    user_concurrency: Option<u16>,
+    /// Event requests the pass sends the homeserver: one for the batch feed, one per user
+    /// for a read per key
     event_requests: usize,
     wall_time: Duration,
 }
 
 /// Prints how long one pass over the same primary takes when it is read through its batch
-/// feed and when it is read per key, at 1 and 50 users per request and 1 and 4 requests in
-/// flight. Most of the primary's users are quiet, as on a real homeserver: a few write one
+/// feed and when it is read per key, with 1, 4, 10, 16 and 32 users in progress at once.
+/// Most of the primary's users are quiet, as on a real homeserver: a few write one
 /// post before each pass, and the pass must index those posts.
 ///
 /// It gives numbers and asserts none of them. Run it by hand:
@@ -267,27 +267,23 @@ async fn timing_of_a_batch_pass_and_key_passes_over_the_primary() -> Result<(), 
     }
 
     let batch_task = primary_task(&test, WatcherConfig::default());
-    let passes =
-        [(1, 1), (1, 4), (50, 1), (50, 4)].map(|(users_per_request, fetch_concurrency)| {
-            let config = WatcherConfig {
-                primary_indexing: PrimaryIndexing::Key,
-                key_based_users_per_request: users_per_request,
-                primary_fetch_concurrency: fetch_concurrency,
-                ..WatcherConfig::default()
-            };
-            let pass = TimedPass {
-                read: "key",
-                users_per_request: Some(users_per_request),
-                fetch_concurrency: Some(fetch_concurrency),
-                event_requests: user_count.div_ceil(usize::from(users_per_request)),
-                wall_time: Duration::ZERO,
-            };
-            (pass, primary_task(&test, config))
-        });
+    let passes = [1, 4, 10, 16, 32].map(|user_concurrency| {
+        let config = WatcherConfig {
+            primary_indexing: PrimaryIndexing::Key,
+            primary_user_concurrency: user_concurrency,
+            ..WatcherConfig::default()
+        };
+        let pass = TimedPass {
+            read: "key",
+            user_concurrency: Some(user_concurrency),
+            event_requests: user_count,
+            wall_time: Duration::ZERO,
+        };
+        (pass, primary_task(&test, config))
+    });
     let batch_pass = TimedPass {
         read: "batch",
-        users_per_request: None,
-        fetch_concurrency: None,
+        user_concurrency: None,
         event_requests: 1,
         wall_time: Duration::ZERO,
     };
@@ -329,14 +325,13 @@ async fn timing_of_a_batch_pass_and_key_passes_over_the_primary() -> Result<(), 
         "\nOne pass over a primary of {user_count} users, {} of them with one new post:\n",
         active.len()
     );
-    println!("| read  | users_per_request | fetch_concurrency | event requests | wall time |");
-    println!("|-------|-------------------|-------------------|----------------|-----------|");
+    println!("| read  | users at once | event requests | wall time |");
+    println!("|-------|---------------|----------------|-----------|");
     for pass in timed {
         println!(
-            "| {:<5} | {:>17} | {:>17} | {:>14} | {:>6} ms |",
+            "| {:<5} | {:>13} | {:>14} | {:>6} ms |",
             pass.read,
-            or_dash(pass.users_per_request),
-            or_dash(pass.fetch_concurrency),
+            or_dash(pass.user_concurrency),
             pass.event_requests,
             pass.wall_time.as_millis()
         );

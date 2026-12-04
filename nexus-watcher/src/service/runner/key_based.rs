@@ -68,18 +68,10 @@ pub struct KeyBasedEventProcessorRunner {
     /// See [WatcherConfig::key_based_events_limit]
     pub limit: u16,
 
-    /// See [WatcherConfig::key_based_users_per_request]
-    pub users_per_request: u16,
-
-    /// `/events-stream` requests each processor run keeps in flight, see
-    /// [`KeyBasedEventProcessor::fetch_concurrency`]. The external loop's is
-    /// [WatcherConfig::external_fetch_concurrency].
-    pub fetch_concurrency: usize,
-
-    /// Users each processor run handles at once, see
-    /// [`KeyBasedEventProcessor::handle_concurrency`]. The external loop's is
-    /// [WatcherConfig::external_handle_concurrency].
-    pub handle_concurrency: usize,
+    /// Users each processor run has in progress at once, see
+    /// [`KeyBasedEventProcessor::user_concurrency`]. The external loop's is
+    /// [WatcherConfig::external_user_concurrency].
+    pub user_concurrency: usize,
 
     /// The watcher's cap on database writers, shared with every processor this runner builds
     pub write_permits: WritePermits,
@@ -125,10 +117,9 @@ impl KeyBasedEventProcessorRunner {
         write_permits: WritePermits,
         shutdown_rx: Receiver<bool>,
     ) -> Self {
-        Self::with_concurrency(
+        Self::with_user_concurrency(
             config,
-            usize::from(config.external_fetch_concurrency),
-            usize::from(config.external_handle_concurrency),
+            usize::from(config.external_user_concurrency),
             client,
             event_handler,
             retry_scheduler,
@@ -137,13 +128,11 @@ impl KeyBasedEventProcessorRunner {
         )
     }
 
-    /// Creates a runner as [`Self::new`] does, whose processors keep `fetch_concurrency`
-    /// requests in flight and handle `handle_concurrency` users at once.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn with_concurrency(
+    /// Creates a runner as [`Self::new`] does, whose processors have `user_concurrency`
+    /// users in progress at once.
+    pub(super) fn with_user_concurrency(
         config: &WatcherConfig,
-        fetch_concurrency: usize,
-        handle_concurrency: usize,
+        user_concurrency: usize,
         client: Arc<dyn HomeserverClient>,
         event_handler: Arc<dyn EventHandler>,
         retry_scheduler: Arc<RetryScheduler>,
@@ -152,9 +141,7 @@ impl KeyBasedEventProcessorRunner {
     ) -> Self {
         Self {
             limit: config.key_based_events_limit,
-            users_per_request: config.key_based_users_per_request,
-            fetch_concurrency,
-            handle_concurrency,
+            user_concurrency,
             write_permits,
             monitored_hs_limit: config.monitored_homeservers_limit,
             event_handler,
@@ -198,9 +185,7 @@ impl TEventProcessorRunner for KeyBasedEventProcessorRunner {
         Ok(Arc::new(KeyBasedEventProcessor {
             homeserver_id,
             limit: self.limit,
-            users_per_request: self.users_per_request,
-            fetch_concurrency: self.fetch_concurrency,
-            handle_concurrency: self.handle_concurrency,
+            user_concurrency: self.user_concurrency,
             write_permits: self.write_permits.clone(),
             event_handler: self.event_handler.clone(),
             client: self.client.clone(),

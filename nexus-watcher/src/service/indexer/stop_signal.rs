@@ -1,27 +1,23 @@
-use std::future::{pending, poll_fn, Future};
-use std::pin::pin;
+use std::future::pending;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
-use std::task::Poll;
 use std::time::Duration;
 
-use futures::task::AtomicWaker;
-use tokio::sync::watch::Receiver;
+use tokio::sync::watch::{self, Receiver, Sender};
 use tokio::time::Instant;
 
 use super::RunOutcome;
 use crate::errors::EventProcessorError;
 
 /// Why and whether a key-based run stops before it has read all its users: shutdown, its
-/// budget, the first error that ends it, or a panic in one user's turn.
+/// budget, the first error that ends it, or a panic in one user's pass.
 ///
-/// Once set, the run starts no other fetch and no other user, and the users it started
-/// finish the event they are on.
+/// Once set, the run starts no other user, a user whose request is in flight is left
+/// unread, and a user whose events are being handled finishes the event they are on.
 pub(super) struct StopSignal {
     /// Set by the budget, an error or a panic. Shutdown is read from [`Self::shutdown_rx`].
-    stopped: AtomicBool,
-    /// Wakes [`Self::stopped`] when the flag is set
-    waker: AtomicWaker,
+    /// A channel, so the run and every user waiting for a fetch are woken at once.
+    stopped: Sender<bool>,
     shutdown_rx: Receiver<bool>,
     /// When the run's budget is spent
     deadline: Instant,
@@ -34,8 +30,7 @@ impl StopSignal {
     /// A signal for a run that starts now and may spend `budget`.
     pub(super) fn new(shutdown_rx: Receiver<bool>, budget: Duration) -> Self {
         Self {
-            stopped: AtomicBool::new(false),
-            waker: AtomicWaker::new(),
+            stopped: watch::channel(false).0,
             shutdown_rx,
             deadline: Instant::now() + budget,
             budget_spent: AtomicBool::new(false),
@@ -45,13 +40,11 @@ impl StopSignal {
 
     /// Whether the run must stop.
     pub(super) fn is_set(&self) -> bool {
-        self.stopped.load(Ordering::SeqCst) || *self.shutdown_rx.borrow()
+        *self.stopped.borrow() || *self.shutdown_rx.borrow()
     }
 
     /// Stops the run if its budget is spent. Called after a piece of work, never before, so
     /// a run makes progress even when finding its users or a fetch alone spent the budget.
-    /// The one fetch it is called within is the halving of a group that answered `404`,
-    /// which may take many requests.
     pub(super) fn check_budget(&self) {
         if Instant::now() >= self.deadline {
             self.budget_spent.store(true, Ordering::SeqCst);
@@ -74,28 +67,25 @@ impl StopSignal {
     }
 
     fn set(&self) {
-        self.stopped.store(true, Ordering::SeqCst);
-        self.waker.wake();
+        self.stopped.send_replace(true);
     }
 
-    /// Resolves once the run must stop. Polled by one task at a time.
+    /// Resolves once the run must stop. Any number of tasks may wait on it.
     pub(super) async fn stopped(&self) {
+        let mut stopped_rx = self.stopped.subscribe();
         let mut shutdown_rx = self.shutdown_rx.clone();
-        let mut shutdown = pin!(async move {
+        let shutdown = async move {
             if shutdown_rx.wait_for(|shutdown| *shutdown).await.is_err() {
                 // No one is left to signal a shutdown
                 pending::<()>().await;
             }
-        });
+        };
 
-        poll_fn(|cx| {
-            self.waker.register(cx.waker());
-            if self.is_set() {
-                return Poll::Ready(());
-            }
-            shutdown.as_mut().poll(cx)
-        })
-        .await;
+        tokio::select! {
+            // The sender is `self.stopped`, so the channel is open while this waits
+            _ = stopped_rx.wait_for(|stopped| *stopped) => {}
+            () = shutdown => {}
+        }
     }
 
     /// Whether the run stopped at its budget.

@@ -65,7 +65,7 @@ impl UserHsCursor {
     /// Read-then-write is not atomic but is race-free in practice: the key-based
     /// event processor is its only caller, and it writes a given `(user_id, hs_id)`
     /// pair from one place at a time. A run handles several users at once, but each
-    /// user in one future of their own; the watcher waits for a homeserver's run to
+    /// user on one task of their own; the watcher waits for a homeserver's run to
     /// end before starting its next; and the primary is read by its own task, never
     /// by the external loop.
     /// Per-process only: the invariant would not survive running the watcher as

@@ -21,7 +21,7 @@ use tokio::sync::watch::Receiver;
 /// [`WatcherConfig::primary_max_backoff_secs`]; and it is run on every tick, whatever
 /// [`WatcherConfig::monitored_homeservers_limit`] is.
 pub struct PrimaryKeyBasedRunner {
-    /// Builds the primary's processors, with the primary's concurrency pair. It also keeps
+    /// Builds the primary's processors, with the primary's user concurrency. It also keeps
     /// what one tick leaves the next: the users a run did not finish and the users a `404`
     /// backs off. Its own targets, poll limit and backoff are the external loop's, and are
     /// not used here.
@@ -42,10 +42,9 @@ impl PrimaryKeyBasedRunner {
         write_permits: WritePermits,
         shutdown_rx: Receiver<bool>,
     ) -> Self {
-        let key_based = KeyBasedEventProcessorRunner::with_concurrency(
+        let key_based = KeyBasedEventProcessorRunner::with_user_concurrency(
             config,
-            usize::from(config.primary_fetch_concurrency),
-            usize::from(config.primary_handle_concurrency),
+            usize::from(config.primary_user_concurrency),
             client,
             event_handler,
             retry_scheduler,
