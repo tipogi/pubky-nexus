@@ -284,6 +284,7 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
     use std::time::Duration;
 
@@ -296,7 +297,7 @@ mod tests {
         ProtocolViolation, Watcher, WatcherError,
     };
 
-    /// The Handler's own error: the index of the Event it failed on.
+    /// The Handler's own error: the number of the call it failed on, counted from zero.
     #[derive(Debug, PartialEq, Eq)]
     struct HandlerFailed(usize);
 
@@ -372,15 +373,17 @@ mod tests {
     }
 
     /// Records the Events it gets. Shuts the Consumer down once it has recorded
-    /// `shutdown_after_events` of them, fails the Event at `fail_at_index` (counted from
-    /// zero), or panics on the one at `panic_at_index`.
+    /// `shutdown_after_events` of them, fails its call `fail_at_call` (counted from zero,
+    /// over every Run it serves), or panics on the Event at `panic_at_index`.
     #[derive(Default)]
     struct Recorder {
         events: Mutex<Vec<FeedEvent>>,
         /// The Homeserver each recorded Event came with.
         homeservers: Mutex<Vec<PublicKey>>,
+        /// The calls made so far, the failed one included.
+        calls: AtomicUsize,
         shutdown_after_events: Option<(usize, watch::Sender<bool>)>,
-        fail_at_index: Option<usize>,
+        fail_at_call: Option<usize>,
         panic_at_index: Option<usize>,
     }
 
@@ -391,10 +394,11 @@ mod tests {
             event: &FeedEvent,
             hs_pubkey: &PublicKey,
         ) -> Result<(), HandlerFailed> {
-            let mut events = self.events.lock().unwrap();
-            if self.fail_at_index == Some(events.len()) {
-                return Err(HandlerFailed(events.len()));
+            let call = self.calls.fetch_add(1, Ordering::Relaxed);
+            if self.fail_at_call == Some(call) {
+                return Err(HandlerFailed(call));
             }
+            let mut events = self.events.lock().unwrap();
             if self.panic_at_index == Some(events.len()) {
                 let n = events.len();
                 drop(events); // unpoisoned, for the test to read
@@ -646,7 +650,7 @@ mod tests {
         );
 
         let failing = leak(Recorder {
-            fail_at_index: Some(1),
+            fail_at_call: Some(1),
             ..Recorder::default()
         });
         let reader = Lines::new(&["PUT pubky://a/pub/x", "PUT pubky://a/pub/y", "cursor: 11"]);
@@ -677,7 +681,7 @@ mod tests {
     #[tokio::test]
     async fn the_run_after_a_failed_one_handles_the_whole_batch_again() {
         let handler = leak(Recorder {
-            fail_at_index: Some(1),
+            fail_at_call: Some(1),
             ..Recorder::default()
         });
         let reader = Lines::new(&["PUT pubky://a/pub/x", "PUT pubky://a/pub/y", "cursor: 12"]);
