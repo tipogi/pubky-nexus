@@ -97,7 +97,8 @@ pub enum WatcherError<Err> {
         user_pubkey: PublicKey,
     },
     /// The Run's task panicked; the panic is logged, not returned, and the Run's Checkpoints
-    /// are lost. A [`StreamConsumer`]'s Run fails with it only for a panic outside the
+    /// are lost. A Run whose runtime shut down while its caller still waited fails with it
+    /// too. A [`StreamConsumer`]'s Run fails with it only for a panic outside the
     /// Handler: see [`StopReason::Panicked`]. An Indexer's own [`Run`](crate::run::Run)
     /// reports a panic with [`RunError::Panicked`](crate::run::RunError::Panicked).
     #[error("the watcher run panicked")]

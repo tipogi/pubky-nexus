@@ -81,7 +81,8 @@ impl From<pubky::Event> for StreamEvent {
 /// The Read of a Homeserver's Events feed (`/events/`), which covers every user it hosts
 /// under one Cursor.
 ///
-/// A failure is labelled with `hs_pubkey`, the Homeserver read.
+/// A failure is labelled with `hs_pubkey`, the Homeserver read, and with
+/// [`HsOp::ReadFeed`], which [`HsError::homeserver_unavailable`] looks at before the kind.
 /// [`WatcherClient`] implements it, and a Feed consumer
 /// ([`Watcher::feed`](crate::Watcher::feed)) reads through it.
 #[async_trait::async_trait]
@@ -100,7 +101,8 @@ pub trait FeedReader: Send + Sync + 'static {
 /// The Read of a User pubkey's Event stream (`/events-stream`) on a Homeserver, with one
 /// Cursor per User pubkey.
 ///
-/// A failure is labelled with `hs_pubkey`, the Homeserver read.
+/// A failure is labelled with `hs_pubkey`, the Homeserver read, and with
+/// [`HsOp::ReadStream`], which [`HsError::homeserver_unavailable`] looks at before the kind.
 /// [`WatcherClient`] implements it, and a Stream consumer
 /// ([`Watcher::stream`](crate::Watcher::stream)) reads through it.
 #[async_trait::async_trait]
@@ -213,7 +215,8 @@ impl WatcherClientBuilder {
 
     /// How long one request may take, reading the response body included
     /// ([`DEFAULT_REQUEST_TIMEOUT`] by default). A Read whose request runs out of it fails
-    /// with [`HsErrorKind::Timeout`].
+    /// with [`HsErrorKind::Timeout`], or with [`HsErrorKind::Transport`] when it runs out
+    /// inside the body of an Event stream's response.
     ///
     /// It bounds every request: of an Events feed or Event stream as much as of a Resource or
     /// a blob. There is no separate timeout for event Reads, so lower this one to make them
@@ -352,8 +355,8 @@ impl WatcherClient {
         self.request(url).await
     }
 
-    /// A GET of `url`, a Homeserver's or a User pubkey's, with the transport the SDK
-    /// resolves for it.
+    /// A GET of `url`, a Homeserver's or a User pubkey's, with the transport the SDK picks
+    /// for it.
     async fn request(&self, url: Url) -> Result<reqwest::RequestBuilder, HsErrorKind> {
         self.pubky
             .client()
@@ -631,7 +634,7 @@ fn events_url(hs_pubkey: &PublicKey, cursor: EventCursor, limit: u16) -> Result<
 /// The storage URL of `resource`, `https://<host>/storage/<user>/<path>`. The host is
 /// `hs_pubkey` when given, so the request goes to that Homeserver whatever the User pubkey's
 /// Homeserver record names, and its connection is pooled under the Homeserver pubkey; else
-/// the User pubkey's `_pubky` name, which the SDK resolves through that record.
+/// the User pubkey's `_pubky` name, whose host the SDK finds with a PKDNS lookup.
 fn storage_url(
     hs_pubkey: Option<&PublicKey>,
     resource: &PubkyResource,
@@ -802,7 +805,7 @@ mod tests {
     }
 
     /// Asked of no Homeserver, a Resource is addressed to its User pubkey's `_pubky` name,
-    /// which the SDK resolves through the User pubkey's Homeserver record.
+    /// whose host the SDK finds with a PKDNS lookup.
     #[test]
     fn storage_url_without_a_homeserver_addresses_the_user() {
         let user = pubky::Keypair::random().public_key();
@@ -1421,9 +1424,8 @@ mod tests {
 
     // --- read_resource_with / read_body ---
 
-    /// A 5xx or a transport failure reading a Resource or a blob, which any user can point
-    /// at any host, is labelled as that Read's, with the Homeserver pubkey asked, which is
-    /// what keeps it one Event's failure.
+    /// A 5xx or a transport failure reading a Resource or a blob is labelled as that Read's,
+    /// with the Homeserver pubkey asked: the `op` is what keeps it one Event's failure.
     #[tokio::test]
     async fn resource_and_blob_failures_are_labelled_as_the_fetch() {
         let failures = || {

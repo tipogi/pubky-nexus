@@ -23,7 +23,6 @@ use crate::retry::dispatch_retryable_error;
 
 /// How long a Run may take before it is logged as slow, unless it sets its own
 /// ([`Run::slow_run_threshold`]).
-// TODO(#1014): read it, and the run budget, from the config file
 pub const SLOW_RUN_THRESHOLD: Duration = Duration::from_secs(3_600);
 
 /// How a Run ended when it did not fail.
@@ -47,7 +46,8 @@ pub enum RunError<Err> {
     /// [`Run::run_internal`] failed with the Run's own error.
     #[error("Internal error: {0}")]
     Internal(Err),
-    /// The Run's task panicked: see [`run_on_own_task`].
+    /// The Run's task panicked, or its runtime shut down while the caller still waited: see
+    /// [`run_on_own_task`].
     #[error("Execution panicked")]
     Panicked,
     /// The Run reached its Budget: see [`RunOutcome::BudgetSpent`].
@@ -123,6 +123,11 @@ where
 
     /// Runs [`Self::run_internal`] on its own task, and waits for it to end: see
     /// [`run_on_own_task`].
+    ///
+    /// # Panics
+    ///
+    /// Outside a Tokio runtime with its time driver: see
+    /// [`run_on_own_task`](crate::run::run_on_own_task#panics).
     async fn run(self: Arc<Self>) -> Result<(), RunError<Err>> {
         let slow_run_threshold = self.slow_run_threshold().unwrap_or(SLOW_RUN_THRESHOLD);
         let instance_name = self.instance_name();
@@ -187,7 +192,7 @@ where
     ///
     /// Called by [`Self::handle_event`]. Returns:
     /// - `Ok(())` to go on with the Batch
-    /// - `Err(e)` to stop the Run and return the error
+    /// - `Err(e)` to fail [`Self::handle_event`] with it, which stops a Run that passes it on
     ///
     /// The default fails fast. A Run that hands failed Events back for a Retry overrides it
     /// and calls [`dispatch_retryable_error`].
@@ -259,6 +264,11 @@ where
 /// z-base-32 text. A Run that is not bound to one Homeserver names none.
 /// It fails with [`RunError::Panicked`] or [`RunError::Internal`], or with
 /// [`RunError::BudgetSpent`] when the Run returns [`RunOutcome::BudgetSpent`].
+///
+/// # Panics
+///
+/// Outside a Tokio runtime, or on one built without its time driver (`enable_time`): the Run
+/// is spawned as a task and waited for under a timer.
 ///
 /// # Cancel safety
 ///

@@ -209,7 +209,9 @@ where
         CycleReport::new(stats)
     }
 
-    /// One Cycle: gives each Homeserver its Turn, building and running its Run.
+    /// One Cycle: gives each Homeserver its Turn, building and running its Run, until
+    /// [`Self::run_limit`] Runs are made or shutdown is signalled. A Homeserver
+    /// [`Self::should_skip`] names gets a Turn without a Run.
     ///
     /// # Returns
     /// How every Turn ended, as a [`CycleReport`].
@@ -221,6 +223,11 @@ where
     /// Neither [`Self::record_turn`] for that Turn nor [`Self::after_cycle`] is called, so a
     /// backoff they keep is not updated. To end a Cycle and have both called, use
     /// [`Self::shutdown_rx`].
+    ///
+    /// # Panics
+    ///
+    /// Outside a Tokio runtime with its time driver: see
+    /// [`run_on_own_task`](crate::run::run_on_own_task#panics).
     async fn run(&self) -> Result<CycleReport, Self::Error> {
         let hs_pubkeys = self.homeservers().await?;
         let run_limit = self.run_limit();

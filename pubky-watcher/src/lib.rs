@@ -58,7 +58,9 @@
 //!
 //! To parse one, `str::parse` and `TryFrom<&str>` read both forms;
 //! [`PublicKey::try_from_z32`](pubky::PublicKey::try_from_z32) and the SDK's `Deserialize`
-//! from a text format read only the bare z-base-32 text.
+//! from a text format refuse `pubky<z32>`. All four also read `pk:<z32>` and a URL whose host
+//! ends in the key (`https://foo.<z32>/path`): to accept the bare z-base-32 text alone,
+//! compare the parsed key's [`z32()`](pubky::PublicKey::z32) with the text.
 
 #![warn(missing_docs)]
 #![warn(missing_debug_implementations)]

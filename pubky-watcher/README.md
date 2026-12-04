@@ -89,8 +89,9 @@ let outcome = consumer.run(users).await?;
 - **Each call of a Consumer makes one Run**: unless it fails, it returns a Checkpoint, the
   Cursor to store. A Stream consumer returns one per User pubkey.
 - **It never skips an Event**: no Checkpoint moves past an Event your Handler did not handle.
-  A Stream consumer does pass over one thing, a stream event the SDK cannot read: see
-  [`EventHandler::handle`](src/handler.rs).
+  Each Consumer does pass over what it cannot read as an Event: a Feed consumer an Event line
+  that is not `PUT <uri>` or `DEL <uri>`, a Stream consumer a stream event the SDK cannot
+  read. See [`EventHandler::handle`](src/handler.rs).
 - **Shutdown loses nothing**: a Run stopped by its shutdown signal returns `Ok` and a
   Checkpoint that may still be stored, and a Handler call is never cut short.
 - **An idle Homeserver is cheap**: it answers no Events, and the Checkpoint is the Cursor the

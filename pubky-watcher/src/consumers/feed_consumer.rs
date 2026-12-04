@@ -145,8 +145,9 @@ where
     /// [`WatcherError::Homeserver`]. An idle Homeserver answers no Events, and the Cursor stays
     /// where it was. A Handler error fails the Run.
     ///
-    /// An Event line that is not `PUT <uri>` or `DEL <uri>` is skipped. A Batch's such lines
-    /// are logged once, with their count and the first of them.
+    /// An Event line that is not `PUT <uri>` or `DEL <uri>` is skipped, and the Checkpoint
+    /// moves past it. A Batch's such lines are logged once, with their count and the first of
+    /// them.
     ///
     /// The loop that catches up, one Run after the other, and when to back the Homeserver off
     /// instead, are in the crate's `feed_consumer` example (`examples/feed_consumer.rs`).
@@ -156,6 +157,11 @@ where
     /// Dropping the returned future aborts the Run's task, and its Checkpoint is lost: see
     /// [`run_on_own_task`](crate::run::run_on_own_task#cancel-safety). To end a Run and keep its
     /// Checkpoint, use the shutdown signal ([`FeedConsumerBuilder::shutdown`]).
+    ///
+    /// # Panics
+    ///
+    /// Outside a Tokio runtime with its time driver: see
+    /// [`run_on_own_task`](crate::run::run_on_own_task#panics).
     pub async fn run(&self, cursor: EventCursor) -> Result<FeedOutcome, WatcherError<Err>> {
         let run = Arc::new(FeedRun {
             config: self.config.clone(),

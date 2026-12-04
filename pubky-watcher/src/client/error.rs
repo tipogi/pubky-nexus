@@ -71,8 +71,10 @@ impl HsError {
     /// `false` means only this Read failed: the Homeserver answered and refused it
     /// (`NotFound`, `Rejected`, `408` included), its answer was over the cap (`TooLarge`), or
     /// it could not be made (`Malformed`, `Sdk`). Other Reads of the Homeserver may still
-    /// succeed. A failed Read of a Resource or a blob is always `false`, whatever its kind: it
-    /// is one Event's failure. A blob read by its Homeserver record
+    /// succeed, unless the `Malformed` comes from the Homeserver's own record (an ICANN
+    /// domain that cannot be a URL's host). A failed Read of a Resource or a blob is always
+    /// `false`, whatever its kind: it is one Event's failure. A blob read by its Homeserver
+    /// record
     /// ([`ResourceReader::read_blob_by_record`](super::ResourceReader::read_blob_by_record))
     /// goes to a host its User pubkey chooses, so its failure says nothing about a Homeserver
     /// the Indexer follows.
@@ -143,11 +145,13 @@ pub enum HsErrorKind {
     #[error("HTTP {0}: {1}")]
     Rejected(u16, String),
     /// The request, its response body included, took longer than the Client's timeout
-    /// ([`DEFAULT_REQUEST_TIMEOUT`](super::DEFAULT_REQUEST_TIMEOUT) by default).
+    /// ([`DEFAULT_REQUEST_TIMEOUT`](super::DEFAULT_REQUEST_TIMEOUT) by default). A timeout
+    /// inside the body of an Event stream's response is a [`HsErrorKind::Transport`].
     #[error("timed out")]
     Timeout,
     /// The Homeserver could not be reached, or its response could not be read
-    /// ([`HsErrorKind::transport`]).
+    /// ([`HsErrorKind::transport`]). So is whatever fails an Event stream's response after
+    /// its headers, except an Event over the size cap ([`HsErrorKind::TooLarge`]).
     #[error("transport failed: {0}")]
     Transport(String),
     /// The response is larger than the cap for its kind of Read: see
@@ -165,9 +169,7 @@ pub enum HsErrorKind {
         max: u64,
     },
     /// The SDK refused the request, could not decode the answer, or could not find a User
-    /// pubkey's Homeserver record: neither a status nor a transport failure. A failed Read of
-    /// a Resource is retried; a failed Read of an Event stream skips its user for the Run,
-    /// Cursor kept, and unlike a transport failure never stops the Run.
+    /// pubkey's Homeserver record: neither a status nor a transport failure.
     /// Built by the [`WatcherClient`](super::WatcherClient) from the SDK's error.
     #[error("sdk: {0}")]
     Sdk(String),
@@ -215,7 +217,7 @@ impl HsErrorKind {
     ///
     /// A status lands by its code and a transport failure stays one. A validation, JSON
     /// decode or PKARR failure is an [`HsErrorKind::Sdk`] failure. An error building the
-    /// request (`Parse`, `Build`, `Authentication`) is malformed, and permanent. So is a
+    /// request (`Parse`, `Build`, `Authentication`) is malformed. So is a
     /// failed grant credential refresh (`CredentialRefresh`): only a signed-in client
     /// refreshes one, and the Client never signs in.
     pub(crate) fn from_sdk(error: pubky::Error) -> Self {
@@ -291,7 +293,7 @@ mod tests {
     }
 
     /// SDK errors are classified so that statuses land by their code, validation failures
-    /// are retried like failed requests, and errors building the request never.
+    /// are SDK failures, and errors building the request are malformed.
     #[test]
     fn sdk_errors_are_classified() {
         let server = |status: u16| {

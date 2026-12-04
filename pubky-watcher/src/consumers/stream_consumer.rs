@@ -421,6 +421,11 @@ where
     /// Dropping the returned future aborts the Run's task, and its Checkpoints are lost: see
     /// [`run_on_own_task`](crate::run::run_on_own_task#cancel-safety). To end a Run and keep its
     /// Checkpoints, use the shutdown signal ([`StreamConsumerBuilder::shutdown`]).
+    ///
+    /// # Panics
+    ///
+    /// Outside a Tokio runtime with its time driver: see
+    /// [`run_on_own_task`](crate::run::run_on_own_task#panics).
     pub async fn run(
         &self,
         users: Vec<(PublicKey, EventCursor)>,
