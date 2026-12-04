@@ -257,7 +257,7 @@ pub(crate) async fn transport_error() -> reqwest::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pubky::errors::{AuthError, PkarrError};
+    use pubky::errors::{AuthError, BuildError, PkarrError};
     use pubky::CredentialRefreshError;
     use reqwest::StatusCode;
     use std::error::Error;
@@ -329,6 +329,8 @@ mod tests {
             status: None,
         }));
         assert!(matches!(refresh, HsErrorKind::Malformed(_)), "{refresh:?}");
+        let build = HsErrorKind::from_sdk(pubky::Error::from(BuildError::EmptyRootCertificates));
+        assert!(matches!(build, HsErrorKind::Malformed(_)), "{build:?}");
     }
 
     /// A failed Read of an Events feed or an Event stream says the Homeserver is unavailable

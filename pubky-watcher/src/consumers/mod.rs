@@ -21,6 +21,7 @@ use std::future::Future;
 
 use pubky::{EventCursor, PublicKey};
 use thiserror::Error;
+use tokio::sync::watch::Receiver;
 
 use crate::run::{wait_on_own_task, Panicked, SLOW_RUN_THRESHOLD};
 use crate::{FeedReader, HsError, ProtocolViolation, StreamReader};
@@ -45,7 +46,7 @@ pub enum ConfigError {
     #[error("the events limit must be greater than zero")]
     ZeroEventsLimit,
     /// The Event stream's path ([`StreamConsumerBuilder::path`]) does not start with `/`.
-    #[error("the event-stream path must start with '/'")]
+    #[error("the event-stream path must start with '/', got {path:?}")]
     InvalidPath {
         /// The path given to [`StreamConsumerBuilder::path`].
         path: String,
@@ -267,6 +268,19 @@ where
     match wait_on_own_task(instance_name, Some(hs_pubkey), SLOW_RUN_THRESHOLD, read).await {
         Ok(result) => result,
         Err(Panicked) => Err(WatcherError::Panicked),
+    }
+}
+
+/// Ends once the shutdown signal is `true`, at once if it already is. A signal whose sender
+/// is gone can no longer turn `true`, so it never ends then.
+async fn shutdown_signalled(shutdown_rx: &Receiver<bool>) {
+    if shutdown_rx
+        .clone()
+        .wait_for(|shutdown| *shutdown)
+        .await
+        .is_err()
+    {
+        std::future::pending::<()>().await;
     }
 }
 

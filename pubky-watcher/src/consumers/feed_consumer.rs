@@ -1,13 +1,15 @@
 use std::fmt::{Debug, Display};
+use std::pin::pin;
 use std::sync::Arc;
 
+use futures::future::{select, Either};
 use pubky::{EventCursor, PublicKey};
 use tokio::sync::watch::{self, Receiver};
 use tracing::{debug, warn};
 
 use super::{
-    run_consumer, validate_limit, ConfigError, FeedOutcome, Missing, WatcherError,
-    DEFAULT_EVENTS_LIMIT,
+    run_consumer, shutdown_signalled, validate_limit, ConfigError, FeedOutcome, Missing,
+    WatcherError, DEFAULT_EVENTS_LIMIT,
 };
 use crate::protocol::FeedBatch;
 use crate::run::{EventLineOutcome, FromEventLine, Run, RunOutcome};
@@ -74,7 +76,7 @@ impl<H> FeedConsumerBuilder<H> {
     /// The shutdown signal: once `shutdown_rx` turns `true`, a Run stops before its Read or
     /// its next Event, and returns a [`FeedOutcome`](crate::FeedOutcome) with
     /// `completed = false` and the Cursor it started from as its Checkpoint. A Handler call is
-    /// never cut short, and a Read in flight is waited for. Without it, a Run never stops
+    /// never cut short, and a Read in flight is dropped. Without it, a Run never stops
     /// early: end it by dropping its future, which loses its Checkpoint (see
     /// [`FeedConsumer::run`]).
     pub fn shutdown(mut self, shutdown_rx: Receiver<bool>) -> Self {
@@ -218,10 +220,14 @@ where
             limit = config.events_limit,
             "Polling events"
         );
-        let lines = config
+        let read = config
             .reader
-            .read_feed(&config.hs_pubkey, self.cursor, config.events_limit)
-            .await?;
+            .read_feed(&config.hs_pubkey, self.cursor, config.events_limit);
+        // Only the Read is raced against shutdown: dropping it has no side effect
+        let lines = match select(read, pin!(shutdown_signalled(&config.shutdown_rx))).await {
+            Either::Left((read, _)) => read?,
+            Either::Right(_) => return Ok(FeedOutcome::interrupted(self.cursor, 0)),
+        };
         if lines.is_empty() {
             debug!("No new events");
             return Ok(FeedOutcome::completed(self.cursor, 0));
@@ -273,6 +279,7 @@ where
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
+    use std::time::Duration;
 
     use pubky::{EventCursor, Keypair, PublicKey};
     use tokio::sync::watch;
@@ -337,6 +344,24 @@ mod tests {
                 HsOp::ReadFeed,
                 HsErrorKind::ServerError(503, "down".into()),
             ))
+        }
+    }
+
+    /// Never answers a read, and signals shutdown once it is asked.
+    struct NeverAnswers {
+        shutdown_tx: watch::Sender<bool>,
+    }
+
+    #[async_trait::async_trait]
+    impl FeedReader for NeverAnswers {
+        async fn read_feed(
+            &self,
+            _hs_pubkey: &PublicKey,
+            _cursor: EventCursor,
+            _limit: u16,
+        ) -> Result<Vec<String>, HsError> {
+            self.shutdown_tx.send(true).unwrap();
+            std::future::pending().await
         }
     }
 
@@ -561,6 +586,27 @@ mod tests {
         assert_eq!(outcome.handled_events, 1);
     }
 
+    /// A shutdown signalled during a Read that never answers ends the Run at once: the Read
+    /// is dropped, and the Checkpoint is the Cursor the Run started from.
+    #[tokio::test(start_paused = true)]
+    async fn a_shutdown_during_a_read_that_never_answers_stops_the_run_at_once() {
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let consumer = Watcher::feed(NeverAnswers { shutdown_tx }, hs_pubkey())
+            .handler(leak(Recorder::default()))
+            .shutdown(shutdown_rx)
+            .build()
+            .unwrap();
+
+        let run = consumer.run(EventCursor::new(10));
+        let outcome = tokio::time::timeout(Duration::from_secs(1), run)
+            .await
+            .expect("the Run waited on a Read after shutdown")
+            .unwrap();
+
+        assert!(!outcome.completed);
+        assert_eq!(outcome.checkpoint, EventCursor::new(10));
+    }
+
     /// A Consumer shut down before the Run does not read.
     #[tokio::test]
     async fn a_run_after_shutdown_does_not_read() {
@@ -618,6 +664,32 @@ mod tests {
                 )),
             }
         });
+    }
+
+    /// A Consumer keeps nothing of a failed Run: its next Run, from the same Cursor, hands
+    /// the Handler the whole Batch again, the Events handled before the failure included.
+    #[tokio::test]
+    async fn the_run_after_a_failed_one_handles_the_whole_batch_again() {
+        let handler = leak(Recorder {
+            fail_at_index: Some(1),
+            ..Recorder::default()
+        });
+        let reader = Lines::new(&["PUT pubky://a/pub/x", "PUT pubky://a/pub/y", "cursor: 12"]);
+        let consumer = Watcher::feed(reader, hs_pubkey())
+            .handler(handler)
+            .build()
+            .expect("a valid configuration");
+
+        assert!(consumer.run(EventCursor::new(10)).await.is_err());
+        let outcome = consumer.run(EventCursor::new(10)).await.unwrap();
+
+        assert_eq!(outcome.checkpoint, EventCursor::new(12));
+        let events = handler.events.lock().unwrap();
+        let uris: Vec<_> = events.iter().map(FeedEvent::uri).collect();
+        assert_eq!(
+            uris,
+            ["pubky://a/pub/x", "pubky://a/pub/x", "pubky://a/pub/y"]
+        );
     }
 
     /// A Handler panic fails a Feed consumer's Run with `WatcherError::Panicked`, so it

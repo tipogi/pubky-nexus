@@ -215,10 +215,9 @@ where
 
     /// Handles `event` in its span, and hands a failure to [`Self::handle_error`].
     async fn handle_event(&self, event: &E) -> Result<(), Err> {
+        // Not `Span::current()`: with this span disabled, that is the span around it
         let span = self.event_span(event);
         async {
-            let span = tracing::Span::current();
-
             match self.should_handle_event(event).await {
                 Ok(true) => {}
                 Ok(false) => {
@@ -244,7 +243,7 @@ where
 
             Ok(())
         }
-        .instrument(span)
+        .instrument(span.clone())
         .await
     }
 }

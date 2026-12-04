@@ -34,7 +34,7 @@ pub(crate) async fn read_stream_capped<S, E>(
 where
     S: futures::Stream<Item = Result<bytes::Bytes, E>> + Unpin,
 {
-    let cap = max + 1;
+    let cap = max.saturating_add(1);
     let mut buf = Vec::new();
     let mut total = 0usize;
 
@@ -66,7 +66,9 @@ pub(crate) async fn fetch_capped(
             return Err(HsErrorKind::TooLarge { got: cl, max });
         }
     }
-    let (buf, exceeded) = read_stream_capped(resp.bytes_stream(), max as usize)
+    // A cap over `usize::MAX` (a 32-bit target) is cut to it, not wrapped
+    let max_bytes = usize::try_from(max).unwrap_or(usize::MAX);
+    let (buf, exceeded) = read_stream_capped(resp.bytes_stream(), max_bytes)
         .await
         .map_err(|e| HsErrorKind::from_reqwest(&e))?;
     if exceeded {
@@ -101,6 +103,15 @@ mod tests {
         data: Vec<u8>,
     ) -> impl futures::Stream<Item = Result<bytes::Bytes, TestErr>> + Unpin {
         stream::iter(vec![Ok(bytes::Bytes::from(data)), Err(TestErr)])
+    }
+
+    /// A character cut in two is shown as the replacement character.
+    #[test]
+    fn format_error_body_cuts_inside_a_character() {
+        assert_eq!(
+            format_error_body("aé".as_bytes(), 2),
+            "a\u{FFFD}… (truncated)"
+        );
     }
 
     #[tokio::test]
@@ -207,5 +218,7 @@ mod tests {
     #[tokio::test]
     async fn fetch_capped_accepts_under_cap_stream() {
         assert!(fetch_capped(no_cl_oversized(50), 100).await.is_ok());
+        // The largest cap, an Indexer's "no cap", does not overflow
+        assert!(fetch_capped(no_cl_oversized(50), u64::MAX).await.is_ok());
     }
 }

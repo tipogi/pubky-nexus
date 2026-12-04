@@ -14,7 +14,8 @@ use tokio::time::Instant;
 use tracing::{debug, error, info, warn};
 
 use super::{
-    run_consumer, validate_limit, ConfigError, Missing, WatcherError, DEFAULT_EVENTS_LIMIT,
+    run_consumer, shutdown_signalled, validate_limit, ConfigError, Missing, WatcherError,
+    DEFAULT_EVENTS_LIMIT,
 };
 use crate::protocol::{check_stream_cursors, check_stream_limit, check_stream_user_pubkey};
 use crate::run::{Run, RunOutcome};
@@ -184,20 +185,6 @@ impl<Err> Config<Err> {
             return Err(BatchEnd::Stopped(StopReason::Shutdown));
         }
         Ok(())
-    }
-
-    /// Ends once the shutdown signal is `true`, at once if it already is. A signal whose
-    /// sender is gone can no longer turn `true`, so it never ends then.
-    async fn shutdown_signalled(&self) {
-        if self
-            .shutdown_rx
-            .clone()
-            .wait_for(|shutdown| *shutdown)
-            .await
-            .is_err()
-        {
-            std::future::pending::<()>().await;
-        }
     }
 
     /// Whether the Run that started at `started` has spent its Budget. A Run without one
@@ -599,7 +586,7 @@ where
         );
         // Only the Read is raced against shutdown: dropping it has no side effect, and the
         // user keeps the Cursor they were given. A Handler call never is.
-        let events = match select(read, pin!(config.shutdown_signalled())).await {
+        let events = match select(read, pin!(shutdown_signalled(&config.shutdown_rx))).await {
             Either::Left((read, _)) => read.map_err(sort_failed_read)?,
             Either::Right(_) => return Err(BatchEnd::Stopped(StopReason::Shutdown)),
         };
@@ -2442,6 +2429,10 @@ mod tests {
             Some(ConfigError::InvalidPath {
                 path: "pub/".into()
             })
+        );
+        assert_eq!(
+            build(1, "pub/").unwrap_err().to_string(),
+            r#"the event-stream path must start with '/', got "pub/""#
         );
     }
 }
