@@ -291,45 +291,228 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::convert::Infallible;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
-    use pubky::{Keypair, PublicKey};
+    use pubky::PublicKey;
     use tokio::sync::watch::{self, Receiver};
 
-    use super::Cycle;
-    use crate::run::Run;
+    use super::{Cycle, TurnStatus};
+    use crate::fixtures::key;
+    use crate::run::{Run, RunOutcome};
 
-    /// A Cycle over one Homeserver, whose Run cannot be built.
-    struct NoRunBuilt(PublicKey);
+    /// How a Homeserver's Turn goes in the test's Cycle.
+    #[derive(Clone, Copy)]
+    enum Script {
+        Completes,
+        Fails,
+        Panics,
+        SpendsItsBudget,
+        CannotBeBuilt,
+        /// Completes, having signalled shutdown to the Cycle.
+        SignalsShutdown,
+    }
+
+    /// A Run that ends as its `script` says.
+    struct ScriptedRun {
+        hs_pubkey: PublicKey,
+        script: Script,
+        shutdown_tx: watch::Sender<bool>,
+    }
 
     #[async_trait::async_trait]
-    impl Cycle<(), Infallible> for NoRunBuilt {
+    impl Run<(), &'static str> for ScriptedRun {
+        fn instance_name(&self) -> &'static str {
+            "ScriptedRun"
+        }
+
+        fn hs_pubkey(&self) -> &PublicKey {
+            &self.hs_pubkey
+        }
+
+        async fn run_internal(self: Arc<Self>) -> Result<RunOutcome, &'static str> {
+            match self.script {
+                Script::Completes => Ok(RunOutcome::Completed),
+                Script::CannotBeBuilt => unreachable!("its Run is never built"),
+                Script::Fails => Err("the run failed"),
+                Script::Panics => panic!("the run panicked"),
+                Script::SpendsItsBudget => Ok(RunOutcome::BudgetSpent),
+                Script::SignalsShutdown => {
+                    self.shutdown_tx.send_replace(true);
+                    Ok(RunOutcome::Completed)
+                }
+            }
+        }
+
+        async fn handle(&self, _event: &()) -> Result<(), &'static str> {
+            Ok(())
+        }
+    }
+
+    /// A Cycle over the Homeservers of `turns`, in that order, each with the script of its
+    /// Turn. It skips the Homeservers in `skipped`, makes `run_limit` Runs at most, and
+    /// records what `record_turn` is given.
+    struct Scripted {
+        turns: Vec<(PublicKey, Script)>,
+        skipped: Vec<PublicKey>,
+        run_limit: usize,
+        shutdown_tx: watch::Sender<bool>,
+        recorded: Mutex<Vec<(PublicKey, TurnStatus)>>,
+    }
+
+    impl Scripted {
+        fn new(turns: Vec<(PublicKey, Script)>) -> Self {
+            Self {
+                turns,
+                skipped: Vec::new(),
+                run_limit: usize::MAX,
+                shutdown_tx: watch::channel(false).0,
+                recorded: Mutex::default(),
+            }
+        }
+
+        /// Runs the Cycle, and returns each Turn's Homeserver and status, in order.
+        async fn turns(&self) -> Vec<(PublicKey, TurnStatus)> {
+            let stats = self.run().await.unwrap().into_stats();
+            stats
+                .turns
+                .into_iter()
+                .map(|turn| (turn.hs_pubkey, turn.status))
+                .collect()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Cycle<(), &'static str> for Scripted {
         type Error = &'static str;
 
         fn shutdown_rx(&self) -> Receiver<bool> {
-            watch::channel(false).1
+            self.shutdown_tx.subscribe()
         }
 
         async fn build_run(
             &self,
-            _hs_pubkey: &PublicKey,
-        ) -> Result<Arc<dyn Run<(), Infallible>>, Self::Error> {
-            Err("no run for this homeserver")
+            hs_pubkey: &PublicKey,
+        ) -> Result<Arc<dyn Run<(), &'static str>>, Self::Error> {
+            let (_, script) = self
+                .turns
+                .iter()
+                .find(|(turn, _)| turn == hs_pubkey)
+                .expect("a Homeserver the Cycle listed");
+            if matches!(script, Script::CannotBeBuilt) {
+                return Err("no run for this homeserver");
+            }
+            Ok(Arc::new(ScriptedRun {
+                hs_pubkey: hs_pubkey.clone(),
+                script: *script,
+                shutdown_tx: self.shutdown_tx.clone(),
+            }))
         }
 
         async fn homeservers(&self) -> Result<Vec<PublicKey>, Self::Error> {
-            Ok(vec![self.0.clone()])
+            Ok(self.turns.iter().map(|(turn, _)| turn.clone()).collect())
+        }
+
+        fn run_limit(&self) -> usize {
+            self.run_limit
+        }
+
+        async fn should_skip(&self, hs_pubkey: &PublicKey) -> bool {
+            self.skipped.contains(hs_pubkey)
+        }
+
+        async fn record_turn(&self, hs_pubkey: &PublicKey, status: &TurnStatus) {
+            let turn = (hs_pubkey.clone(), status.clone());
+            self.recorded.lock().unwrap().push(turn);
         }
     }
 
-    /// A Homeserver whose Run cannot be built has its Turn recorded as `FailedToBuild`.
+    /// Each Homeserver gets its Turn, in order, recorded with how its Run ended or that it
+    /// could not be built, and `record_turn` is given the same. A Run that fails or panics
+    /// does not end the Cycle.
     #[tokio::test]
-    async fn a_run_that_cannot_be_built_is_recorded() {
-        let hs_pubkey = Keypair::random().public_key();
+    async fn each_homeserver_gets_a_turn_recorded_with_how_its_run_ended() {
+        let scripts = [
+            (Script::Fails, TurnStatus::Error),
+            (Script::Panics, TurnStatus::Panic),
+            (Script::SpendsItsBudget, TurnStatus::BudgetSpent),
+            (Script::CannotBeBuilt, TurnStatus::FailedToBuild),
+            (Script::Completes, TurnStatus::Ok),
+        ];
+        let homeservers: Vec<PublicKey> = scripts.iter().map(|_| key()).collect();
+        let expected: Vec<_> = homeservers
+            .iter()
+            .cloned()
+            .zip(scripts.iter().map(|(_, status)| status.clone()))
+            .collect();
+        let cycle = Scripted::new(
+            homeservers
+                .into_iter()
+                .zip(scripts.iter().map(|(script, _)| *script))
+                .collect(),
+        );
 
-        let stats = NoRunBuilt(hs_pubkey).run().await.unwrap().into_stats();
+        let stats = cycle.run().await.unwrap().into_stats();
 
-        assert_eq!(stats.count_failed_to_build(), 1);
+        let turns: Vec<_> = stats
+            .turns
+            .iter()
+            .map(|turn| (turn.hs_pubkey.clone(), turn.status.clone()))
+            .collect();
+        assert_eq!(turns, expected);
+        assert_eq!(*cycle.recorded.lock().unwrap(), expected);
+        assert_eq!(
+            (
+                stats.count_error(),
+                stats.count_panic(),
+                stats.count_budget_spent(),
+                stats.count_failed_to_build(),
+                stats.count_ok(),
+                stats.count_skipped(),
+            ),
+            (1, 1, 1, 1, 1, 0)
+        );
+    }
+
+    /// A Homeserver the Cycle skips gets a Turn without a Run, which does not count against
+    /// the run limit and is not given to `record_turn`. Once the limit is reached, the
+    /// Homeservers left get no Turn.
+    #[tokio::test]
+    async fn a_skipped_homeserver_has_no_run_and_does_not_count_against_the_run_limit() {
+        let (first, second, third) = (key(), key(), key());
+        let cycle = Scripted {
+            skipped: vec![first.clone()],
+            run_limit: 1,
+            ..Scripted::new(vec![
+                (first.clone(), Script::Panics),
+                (second.clone(), Script::Completes),
+                (third, Script::Panics),
+            ])
+        };
+
+        let turns = cycle.turns().await;
+
+        assert_eq!(
+            turns,
+            [
+                (first, TurnStatus::Skipped),
+                (second.clone(), TurnStatus::Ok)
+            ]
+        );
+        assert_eq!(*cycle.recorded.lock().unwrap(), [(second, TurnStatus::Ok)]);
+    }
+
+    /// Once shutdown is signalled, the Cycle stops before the next Turn: the Run in
+    /// progress ends and is recorded, and the Homeservers left get no Turn.
+    #[tokio::test]
+    async fn a_cycle_stops_before_the_next_turn_once_shutdown_is_signalled() {
+        let (first, second) = (key(), key());
+        let cycle = Scripted::new(vec![
+            (first.clone(), Script::SignalsShutdown),
+            (second, Script::Panics),
+        ]);
+
+        let turns = cycle.turns().await;
+
+        assert_eq!(turns, [(first, TurnStatus::Ok)]);
     }
 }

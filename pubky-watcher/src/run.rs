@@ -384,12 +384,13 @@ impl Drop for AbortOnDrop {
 #[cfg(test)]
 mod tests {
     use std::convert::Infallible;
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use pubky::Keypair;
+    use pubky::{Keypair, PublicKey};
     use tokio::sync::oneshot;
 
-    use super::{run_on_own_task, RunOutcome};
+    use super::{run_on_own_task, EventLineOutcome, FromEventLine, Run, RunError, RunOutcome};
 
     /// A caller that wraps a Run in a `timeout` drops its future: the Run's task is aborted
     /// with it, not left running next to the caller's next Run.
@@ -431,5 +432,191 @@ mod tests {
         .await;
 
         assert!(result.is_ok(), "the run is waited for, not stopped");
+    }
+
+    /// The Event of the test's own Runs: an Event line as it is. The lines `skipped`,
+    /// `unrecognized` and `invalid` parse as their names say.
+    #[derive(Debug)]
+    struct Line(String);
+
+    impl FromEventLine for Line {
+        type Error = &'static str;
+
+        fn from_event_line(line: &str) -> Result<EventLineOutcome<Self>, Self::Error> {
+            match line {
+                "skipped" => Ok(EventLineOutcome::Skipped),
+                "unrecognized" => Ok(EventLineOutcome::Unrecognized {
+                    reason: "no such resource".into(),
+                }),
+                "invalid" => Err("not an event line"),
+                line => Ok(EventLineOutcome::Parsed(Line(line.into()))),
+            }
+        }
+    }
+
+    /// An Indexer's own Run that keeps the trait's defaults but `should_handle_event`: it
+    /// does not handle the Event `refused`, and cannot decide on `unchecked`. Its Handler
+    /// records the Events it gets, and fails on `fails`. Its pass ends as `ends` says.
+    struct OwnRun {
+        hs_pubkey: PublicKey,
+        handled: Mutex<Vec<String>>,
+        ends: fn() -> Result<RunOutcome, &'static str>,
+    }
+
+    fn own_run(ends: fn() -> Result<RunOutcome, &'static str>) -> Arc<OwnRun> {
+        Arc::new(OwnRun {
+            hs_pubkey: Keypair::random().public_key(),
+            handled: Mutex::default(),
+            ends,
+        })
+    }
+
+    #[async_trait::async_trait]
+    impl Run<Line, &'static str> for OwnRun {
+        fn instance_name(&self) -> &'static str {
+            "OwnRun"
+        }
+
+        fn hs_pubkey(&self) -> &PublicKey {
+            &self.hs_pubkey
+        }
+
+        async fn run_internal(self: Arc<Self>) -> Result<RunOutcome, &'static str> {
+            (self.ends)()
+        }
+
+        async fn handle(&self, event: &Line) -> Result<(), &'static str> {
+            if event.0 == "fails" {
+                return Err("the handler failed");
+            }
+            self.handled.lock().unwrap().push(event.0.clone());
+            Ok(())
+        }
+
+        async fn should_handle_event(&self, event: &Line) -> Result<bool, &'static str> {
+            match event.0.as_str() {
+                "refused" => Ok(false),
+                "unchecked" => Err("the check failed"),
+                _ => Ok(true),
+            }
+        }
+    }
+
+    /// `Run::run` reports how the pass ended: `Ok` when it completed, and why when it spent
+    /// its Budget, failed with its own error, or panicked.
+    #[tokio::test]
+    async fn a_run_reports_how_its_pass_ended() {
+        let completed = own_run(|| Ok(RunOutcome::Completed)).run().await;
+        assert!(matches!(completed, Ok(())), "{completed:?}");
+
+        let budget_spent = own_run(|| Ok(RunOutcome::BudgetSpent)).run().await;
+        assert!(
+            matches!(budget_spent, Err(RunError::BudgetSpent)),
+            "{budget_spent:?}"
+        );
+
+        let failed = own_run(|| Err("the run failed")).run().await;
+        assert!(
+            matches!(failed, Err(RunError::Internal("the run failed"))),
+            "{failed:?}"
+        );
+
+        let panicked = own_run(|| panic!("the run panicked")).run().await;
+        assert!(matches!(panicked, Err(RunError::Panicked)), "{panicked:?}");
+    }
+
+    /// Of a Batch's Event lines, only an Event the Run accepts reaches the Handler. A line
+    /// that is skipped, unrecognized or invalid, and an Event `should_handle_event` refuses,
+    /// do not, and none of them fails the Run.
+    #[tokio::test]
+    async fn only_an_event_the_run_accepts_reaches_the_handler() {
+        let run = own_run(|| Ok(RunOutcome::Completed));
+
+        for line in [
+            "first",
+            "skipped",
+            "unrecognized",
+            "invalid",
+            "refused",
+            "second",
+        ] {
+            assert_eq!(run.handle_event_line(line).await, Ok(()), "{line}");
+        }
+
+        assert_eq!(*run.handled.lock().unwrap(), ["first", "second"]);
+    }
+
+    /// By default a Run fails fast: the error of its Handler, or of `should_handle_event`,
+    /// is returned for the Run to stop on.
+    #[tokio::test]
+    async fn a_failed_event_fails_fast_by_default() {
+        let run = own_run(|| Ok(RunOutcome::Completed));
+
+        for (line, error) in [
+            ("fails", "the handler failed"),
+            ("unchecked", "the check failed"),
+        ] {
+            assert_eq!(run.handle_event_line(line).await, Err(error), "{line}");
+        }
+
+        assert!(run.handled.lock().unwrap().is_empty());
+    }
+
+    /// A Run that overrides `handle_error` to set a failed Event aside and go on, as one
+    /// with a Retry queue does. Its Handler fails on every Event.
+    struct SetsFailuresAside {
+        hs_pubkey: PublicKey,
+        set_aside: Mutex<Vec<(String, &'static str)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Run<Line, &'static str> for SetsFailuresAside {
+        fn instance_name(&self) -> &'static str {
+            "SetsFailuresAside"
+        }
+
+        fn hs_pubkey(&self) -> &PublicKey {
+            &self.hs_pubkey
+        }
+
+        async fn run_internal(self: Arc<Self>) -> Result<RunOutcome, &'static str> {
+            Ok(RunOutcome::Completed)
+        }
+
+        async fn handle(&self, _event: &Line) -> Result<(), &'static str> {
+            Err("the handler failed")
+        }
+
+        async fn handle_error(
+            &self,
+            event: &Line,
+            error: &'static str,
+        ) -> Result<(), &'static str> {
+            let failure = (event.0.clone(), error);
+            self.set_aside.lock().unwrap().push(failure);
+            Ok(())
+        }
+    }
+
+    /// A Run whose `handle_error` answers `Ok` goes on with its Batch: each failed Event is
+    /// given to it with the Handler's error, and none fails the Run.
+    #[tokio::test]
+    async fn a_run_whose_handle_error_answers_ok_goes_on_with_its_batch() {
+        let run = SetsFailuresAside {
+            hs_pubkey: Keypair::random().public_key(),
+            set_aside: Mutex::default(),
+        };
+
+        for line in ["first", "second"] {
+            assert_eq!(run.handle_event_line(line).await, Ok(()), "{line}");
+        }
+
+        assert_eq!(
+            *run.set_aside.lock().unwrap(),
+            [
+                ("first".to_string(), "the handler failed"),
+                ("second".to_string(), "the handler failed"),
+            ]
+        );
     }
 }
