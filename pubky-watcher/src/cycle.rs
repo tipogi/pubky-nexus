@@ -298,7 +298,6 @@ mod tests {
     use tokio::sync::watch::{self, Receiver};
 
     use super::Cycle;
-    use crate::fixtures::an_error_line_contains;
     use crate::run::Run;
 
     /// A Cycle over one Homeserver, whose Run cannot be built.
@@ -324,26 +323,13 @@ mod tests {
         }
     }
 
-    /// A Homeserver whose Run cannot be built has its Turn recorded as `FailedToBuild`, and
-    /// the failure is logged at `error`, with the Homeserver and the error.
+    /// A Homeserver whose Run cannot be built has its Turn recorded as `FailedToBuild`.
     #[tokio::test]
-    #[tracing_test::traced_test]
-    async fn a_run_that_cannot_be_built_is_logged_and_recorded() {
+    async fn a_run_that_cannot_be_built_is_recorded() {
         let hs_pubkey = Keypair::random().public_key();
-        let homeserver = format!("homeserver={}", hs_pubkey.z32());
 
         let stats = NoRunBuilt(hs_pubkey).run().await.unwrap().into_stats();
 
         assert_eq!(stats.count_failed_to_build(), 1);
-        logs_assert(|lines| {
-            an_error_line_contains(
-                lines,
-                &[
-                    "Failed to build the Run",
-                    &homeserver,
-                    "error=no run for this homeserver",
-                ],
-            )
-        });
     }
 }

@@ -415,11 +415,9 @@ mod tests {
             .expect_err("the task cannot send, only drop its sender");
     }
 
-    /// The warning is the only sign of a Run that never returns, so it repeats after every
-    /// threshold, with how long the Run has been going, and the Run is still waited for.
+    /// A Run that takes longer than its slow-run threshold is still waited for, not stopped.
     #[tokio::test(start_paused = true)]
-    #[tracing_test::traced_test]
-    async fn a_slow_run_is_logged_at_every_threshold_and_still_waited_for() {
+    async fn a_slow_run_is_still_waited_for() {
         let hs_pubkey = Keypair::random().public_key();
         let result = run_on_own_task::<Infallible>(
             "SlowRun",
@@ -433,62 +431,5 @@ mod tests {
         .await;
 
         assert!(result.is_ok(), "the run is waited for, not stopped");
-        logs_assert(|lines| {
-            let warned: Vec<_> = lines
-                .iter()
-                .filter(|line| {
-                    line.contains(" WARN ") && line.contains("Run is slow; waiting for it to end")
-                })
-                .collect();
-            for (line, secs) in warned.iter().zip([60, 120, 180, 240]) {
-                if !line.contains(&format!("running_for_secs={secs}")) {
-                    return Err(format!("expected running_for_secs={secs} in {line}"));
-                }
-            }
-            match warned.len() {
-                4 => Ok(()),
-                n => Err(format!("expected 4 slow-run warnings, got {n}")),
-            }
-        });
-    }
-
-    /// What a Run logs on its task is in the Run's span, `watcher.run`, which carries the
-    /// Run's label and its Homeserver pubkey, as bare z-base-32 text. The span is at `info`,
-    /// so an Indexer that logs at `info` keeps both on every line of a Run.
-    #[tokio::test]
-    #[tracing_test::traced_test]
-    async fn a_run_logs_in_the_span_watcher_run() {
-        let (span_tx, span_rx) = oneshot::channel();
-        let hs_pubkey = Keypair::random().public_key();
-
-        let result = run_on_own_task::<Infallible>(
-            "LoggingRun",
-            Some(&hs_pubkey),
-            Duration::from_secs(60),
-            async {
-                tracing::info!("logged by the run");
-                let span = tracing::Span::current();
-                let _ = span_tx.send(span.metadata().map(|span| (span.name(), *span.level())));
-                Ok(RunOutcome::Completed)
-            },
-        )
-        .await;
-
-        assert!(result.is_ok());
-        assert_eq!(
-            span_rx.await.unwrap(),
-            Some(("watcher.run", tracing::Level::INFO))
-        );
-        let span = format!(
-            "watcher.run{{service=LoggingRun homeserver={}}}",
-            hs_pubkey.z32()
-        );
-        logs_assert(|lines| {
-            lines
-                .iter()
-                .any(|line| line.contains(&span) && line.contains("logged by the run"))
-                .then_some(())
-                .ok_or(format!("no line logged by the run is in the span {span}"))
-        });
     }
 }

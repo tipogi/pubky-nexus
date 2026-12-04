@@ -1,6 +1,5 @@
 //! Test fixtures shared by the unit tests: random User pubkeys, the Stream events of one,
-//! the Protocol violation of a Cursor that does not advance, a leaked value, and a check of
-//! the captured logs.
+//! the Protocol violation of a Cursor that does not advance, and a leaked value.
 
 use pubky::{EventCursor, Keypair, PubkyResource, PublicKey};
 
@@ -35,14 +34,4 @@ pub(crate) fn not_advanced(
         previous: EventCursor::new(previous),
         got: EventCursor::new(got),
     }
-}
-
-/// Checks that one `ERROR` line of the captured logs contains every one of `texts` (its
-/// message, a `field=value`), for `logs_assert`: the `Err` says that none does.
-pub(crate) fn an_error_line_contains(lines: &[&str], texts: &[&str]) -> Result<(), String> {
-    lines
-        .iter()
-        .any(|line| line.contains(" ERROR ") && texts.iter().all(|text| line.contains(text)))
-        .then_some(())
-        .ok_or(format!("no error line contains all of {texts:?}"))
 }

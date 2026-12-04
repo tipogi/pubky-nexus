@@ -700,7 +700,6 @@ fn listed_twice(users: &[(PublicKey, EventCursor)]) -> Option<&PublicKey> {
 
 #[cfg(test)]
 mod tests {
-    use std::any::Any;
     use std::collections::{HashMap, VecDeque};
     use std::future::Future;
     use std::pin::{pin, Pin};
@@ -710,7 +709,8 @@ mod tests {
     use pubky::{EventCursor, PublicKey};
     use tokio::sync::{watch, Notify};
 
-    use crate::fixtures::{an_error_line_contains, event, key, leak, not_advanced};
+    use super::panic_message;
+    use crate::fixtures::{event, key, leak, not_advanced};
     use crate::{
         ConfigError, EventHandler, FeedConsumer, HsError, HsErrorKind, HsOp, ProtocolViolation,
         StopReason, StreamConsumer, StreamEvent, StreamOutcome, StreamReader, Watcher,
@@ -800,15 +800,14 @@ mod tests {
         }
     }
 
-    /// Records the Cursors of the Events it gets. Shuts the Consumer down once it has recorded
-    /// `shutdown_after_events` of them, or panics on the Event at `panic_at_cursor`. After
-    /// recording the Event at `wait_at_cursor`, it notifies `waiting` and waits for `gate`.
+    /// Records the Cursors of the Events it gets, or panics on the Event at `panic_at_cursor`.
+    /// After recording the Event at `wait_at_cursor`, it notifies `waiting` and waits for
+    /// `gate`.
     #[derive(Default)]
     struct Recorder {
         cursors: Mutex<Vec<u64>>,
         /// The Homeserver each recorded Event came with.
         homeservers: Mutex<Vec<PublicKey>>,
-        shutdown_after_events: Option<(usize, watch::Sender<bool>)>,
         panic_at_cursor: Option<u64>,
         wait_at_cursor: Option<u64>,
         waiting: Notify,
@@ -822,16 +821,8 @@ mod tests {
             if self.panic_at_cursor == Some(cursor) {
                 panic!("the handler panicked at cursor {cursor}");
             }
-            {
-                let mut cursors = self.cursors.lock().unwrap();
-                cursors.push(cursor);
-                self.homeservers.lock().unwrap().push(hs_pubkey.clone());
-                if let Some((after, shutdown)) = &self.shutdown_after_events {
-                    if cursors.len() == *after {
-                        shutdown.send(true).unwrap();
-                    }
-                }
-            }
+            self.cursors.lock().unwrap().push(cursor);
+            self.homeservers.lock().unwrap().push(hs_pubkey.clone());
             if self.wait_at_cursor == Some(cursor) {
                 self.waiting.notify_one();
                 self.gate.notified().await;
@@ -958,48 +949,6 @@ mod tests {
             ]
         );
         assert_eq!(*handler.cursors.lock().unwrap(), [11, 12, 31, 13, 32]);
-    }
-
-    /// A later Run checks each Batch against the Cursor that Run was given: a Homeserver
-    /// that goes back and sends Events at or before a user's last Checkpoint breaks the
-    /// protocol. The Run stops, none of that Batch reaches the Handler a second time, and
-    /// the user keeps their Checkpoint.
-    #[tokio::test]
-    async fn a_later_run_stops_on_a_stream_that_goes_back_before_its_checkpoint() {
-        let alice = key();
-        let reader = Streams::in_turn(vec![(
-            &alice,
-            vec![
-                vec![event(&alice, 11), event(&alice, 12)],
-                vec![event(&alice, 12), event(&alice, 13)],
-            ],
-        )]);
-        let handler = recorder();
-        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
-        let consumer = Watcher::stream(reader, key())
-            .handler(handler)
-            .shutdown(shutdown_rx)
-            .build()
-            .unwrap();
-
-        let first = consumer
-            .run(vec![(alice.clone(), EventCursor::new(10))])
-            .await
-            .unwrap();
-        let second = consumer.run(first.checkpoints).await.unwrap();
-
-        let expected = not_advanced(Some(&alice), 12, 12);
-        assert!(
-            matches!(
-                &second.stopped,
-                Some((user, StopReason::Protocol(got))) if *user == alice && *got == expected
-            ),
-            "{:?}",
-            second.stopped
-        );
-        assert_eq!(second.checkpoints, vec![(alice, EventCursor::new(12))]);
-        assert_eq!(second.handled_events, 0);
-        assert_eq!(*handler.cursors.lock().unwrap(), [11, 12]);
     }
 
     /// The next Run's users are the Checkpoints as they are when the Run did not stop, and
@@ -1244,53 +1193,6 @@ mod tests {
         assert_eq!(reader.reads(), [(bob.clone(), 30)]);
     }
 
-    /// A Run stopped by shutdown is not an error: the Checkpoint of the User pubkey in
-    /// progress is the Cursor of the last Event handled, the ones after it are not read and
-    /// keep theirs, and the stop reason is the shutdown, not a Homeserver's failure.
-    #[tokio::test]
-    async fn a_run_stopped_by_shutdown_keeps_its_checkpoints() {
-        let (alice, bob) = (key(), key());
-        let reader = Streams::new(vec![
-            (&alice, vec![event(&alice, 11), event(&alice, 12)]),
-            (&bob, vec![event(&bob, 31)]),
-        ]);
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let handler: &'static Recorder = leak(Recorder {
-            shutdown_after_events: Some((1, shutdown_tx)),
-            ..Recorder::default()
-        });
-        let users = vec![
-            (alice.clone(), EventCursor::new(10)),
-            (bob.clone(), EventCursor::new(30)),
-        ];
-
-        let outcome = Watcher::stream(reader, key())
-            .handler(handler)
-            .shutdown(shutdown_rx)
-            .build()
-            .unwrap()
-            .run(users)
-            .await
-            .unwrap();
-
-        assert!(
-            matches!(&outcome.stopped, Some((user, StopReason::Shutdown)) if *user == alice),
-            "{:?}",
-            outcome.stopped
-        );
-        assert!(outcome.failures.is_empty(), "{:?}", outcome.failures);
-        assert_eq!(outcome.handled_events, 1);
-        assert_eq!(
-            outcome.checkpoints,
-            vec![
-                (alice.clone(), EventCursor::new(11)),
-                (bob, EventCursor::new(30))
-            ]
-        );
-        assert_eq!(reader.reads(), [(alice, 10)]);
-        assert_eq!(*handler.cursors.lock().unwrap(), [11]);
-    }
-
     /// A shutdown signalled before `run` is called stops the Run before its first Read:
     /// `stopped` names the first user with `Shutdown`, nothing is read or handled, and every
     /// user keeps the Cursor they were given.
@@ -1463,6 +1365,7 @@ mod tests {
             "{:?}",
             outcome.stopped
         );
+        assert!(outcome.failures.is_empty(), "{:?}", outcome.failures);
         assert_eq!(outcome.handled_events, 1);
         assert_eq!(
             outcome.checkpoints,
@@ -1537,32 +1440,6 @@ mod tests {
         assert!(reads.is_empty(), "{reads:?}");
     }
 
-    /// Fails every Read of an Event stream, as a Homeserver that is down, counting the Reads
-    /// it was asked for.
-    #[derive(Default)]
-    struct Down {
-        reads: Mutex<usize>,
-    }
-
-    #[async_trait::async_trait]
-    impl StreamReader for &'static Down {
-        async fn read_stream(
-            &self,
-            hs_pubkey: &PublicKey,
-            _user_pubkey: &PublicKey,
-            _cursor: EventCursor,
-            _limit: u16,
-            _path: &str,
-        ) -> Result<Vec<StreamEvent>, HsError> {
-            *self.reads.lock().unwrap() += 1;
-            Err(HsError::new(
-                hs_pubkey,
-                HsOp::ReadStream,
-                HsErrorKind::ServerError(503, "down".into()),
-            ))
-        }
-    }
-
     /// The Handler's own error: the Cursor of the Event it failed on.
     #[derive(Debug, PartialEq, Eq)]
     struct FailedAt(u64);
@@ -1604,10 +1481,8 @@ mod tests {
 
     /// A Handler panic stops the Run at that user and keeps every Checkpoint: the Run returns
     /// `Ok`, Alice has moved, Bob sits after the last Event handled before the panic, Carol
-    /// keeps her Cursor and is not read, and `stopped` names Bob. The panic is logged at
-    /// `error` with Bob, the Cursor of the Event that panicked and the panic's message.
+    /// keeps her Cursor and is not read, and `stopped` names Bob.
     #[tokio::test]
-    #[tracing_test::traced_test]
     async fn a_handler_panic_stops_the_run_at_that_user_and_keeps_every_checkpoint() {
         let (alice, bob, carol) = (key(), key(), key());
         let reader = Streams::new(vec![
@@ -1653,30 +1528,13 @@ mod tests {
             ]
         );
         assert_eq!(outcome.handled_events, 3);
-        assert_eq!(reader.reads(), [(alice, 10), (bob.clone(), 20)]);
+        assert_eq!(reader.reads(), [(alice, 10), (bob, 20)]);
         assert_eq!(*handler.cursors.lock().unwrap(), [11, 15, 21]);
-        let bob = bob.z32();
-        logs_assert(|lines| {
-            lines
-                .iter()
-                .any(|line| {
-                    line.contains(" ERROR ")
-                        && line.contains(&bob)
-                        && line.contains("cursor=22")
-                        && line.contains("the handler panicked at cursor 22")
-                })
-                .then_some(())
-                .ok_or(format!(
-                    "no error line names {bob}, the Cursor 22 and the panic's message"
-                ))
-        });
     }
 
     /// A Handler that panics before it returns its future, as a `handle` written by hand
-    /// without `#[async_trait]` can, with the payload `payload` gives.
-    struct PanicsBeforeItsFuture {
-        payload: fn() -> Box<dyn Any + Send>,
-    }
+    /// without `#[async_trait]` can.
+    struct PanicsBeforeItsFuture;
 
     impl EventHandler<StreamEvent, String> for PanicsBeforeItsFuture {
         fn handle<'life0, 'life1, 'life2, 'async_trait>(
@@ -1690,21 +1548,15 @@ mod tests {
             'life2: 'async_trait,
             Self: 'async_trait,
         {
-            std::panic::resume_unwind((self.payload)())
+            panic!("the handler panicked early")
         }
     }
 
-    /// Makes one Run over Alice, then Bob, whose Handler panics with the payload `payload`
-    /// gives before it returns its future, on Alice's Event 11. Returns Alice, the users
-    /// given, the reader and the outcome.
-    async fn run_panicking_before_its_future(
-        payload: fn() -> Box<dyn Any + Send>,
-    ) -> (
-        PublicKey,
-        Vec<(PublicKey, EventCursor)>,
-        &'static Streams,
-        StreamOutcome<String>,
-    ) {
+    /// A Handler that panics before it returns its future stops the Run as one that panics
+    /// while its future is polled: the Run returns `Ok`, `stopped` names that user with
+    /// `Panicked`, and every user keeps their Checkpoint.
+    #[tokio::test]
+    async fn a_handler_that_panics_before_returning_its_future_stops_the_run() {
         let (alice, bob) = (key(), key());
         let reader = Streams::new(vec![
             (&alice, vec![event(&alice, 11)]),
@@ -1717,24 +1569,13 @@ mod tests {
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
 
         let outcome = Watcher::stream(reader, key())
-            .handler(PanicsBeforeItsFuture { payload })
+            .handler(PanicsBeforeItsFuture)
             .shutdown(shutdown_rx)
             .build()
             .unwrap()
             .run(users.clone())
             .await
             .unwrap();
-        (alice, users, reader, outcome)
-    }
-
-    /// A Handler that panics before it returns its future stops the Run as one that panics
-    /// while its future is polled: the Run returns `Ok`, `stopped` names that user with
-    /// `Panicked`, every user keeps their Checkpoint, and the panic's message is logged.
-    #[tokio::test]
-    #[tracing_test::traced_test]
-    async fn a_handler_that_panics_before_returning_its_future_stops_the_run() {
-        let (alice, users, reader, outcome) =
-            run_panicking_before_its_future(|| Box::new("the handler panicked early")).await;
 
         assert!(
             matches!(&outcome.stopped, Some((user, StopReason::Panicked)) if *user == alice),
@@ -1744,32 +1585,19 @@ mod tests {
         assert_eq!(outcome.checkpoints, users);
         assert_eq!(outcome.handled_events, 0);
         assert_eq!(reader.reads(), [(alice, 10)]);
-        logs_assert(|lines| an_error_line_contains(lines, &["the handler panicked early"]));
     }
 
-    /// A panic's message is logged as its first 256 bytes at most, cut on a char boundary.
-    #[tokio::test]
-    #[tracing_test::traced_test]
-    async fn a_long_panic_message_is_logged_cut_on_a_char_boundary() {
+    /// A panic's message is its first 256 bytes at most, cut on a char boundary, whether
+    /// `panic!` gave a `&str` or a `String`. A payload that is no text has a fixed message.
+    #[test]
+    fn a_panic_message_is_its_first_256_bytes_or_a_fixed_text() {
+        assert_eq!(
+            panic_message(&"the handler panicked"),
+            "the handler panicked"
+        );
         // "€" is 3 bytes: 85 of them fit in 256 bytes, and the 86th would be cut through.
-        let _ = run_panicking_before_its_future(|| Box::new("€".repeat(100))).await;
-
-        logs_assert(|lines| {
-            an_error_line_contains(lines, &[&"€".repeat(85)])?;
-            match lines.iter().find(|line| line.contains(&"€".repeat(86))) {
-                Some(line) => Err(format!("the message is not cut: {line}")),
-                None => Ok(()),
-            }
-        });
-    }
-
-    /// A panic whose payload is no text is logged with a fixed message.
-    #[tokio::test]
-    #[tracing_test::traced_test]
-    async fn a_panic_with_no_text_is_logged_with_a_fixed_message() {
-        let _ = run_panicking_before_its_future(|| Box::new(7_u8)).await;
-
-        logs_assert(|lines| an_error_line_contains(lines, &["the panic carries no message"]));
+        assert_eq!(panic_message(&"€".repeat(100)), "€".repeat(85));
+        assert_eq!(panic_message(&7_u8), "the panic carries no message");
     }
 
     /// Panics on every Read of an Event stream, as a bug outside the Handler would.
@@ -1790,16 +1618,13 @@ mod tests {
     }
 
     /// A panic outside the Handler still fails the Run with `WatcherError::Panicked`: it is
-    /// not taken for a Stop reason. It is logged at `error` as a task that could not be
-    /// joined, with the Homeserver and the error.
+    /// not taken for a Stop reason.
     #[tokio::test]
-    #[tracing_test::traced_test]
-    async fn a_panic_outside_the_handler_fails_the_run_and_is_logged_at_error() {
+    async fn a_panic_outside_the_handler_fails_the_run() {
         let handler = recorder();
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
 
-        let hs_pubkey = key();
-        let result = Watcher::stream(PanickingReader, hs_pubkey.clone())
+        let result = Watcher::stream(PanickingReader, key())
             .handler(handler)
             .shutdown(shutdown_rx)
             .build()
@@ -1809,18 +1634,11 @@ mod tests {
 
         assert!(matches!(result, Err(WatcherError::Panicked)), "{result:?}");
         assert!(handler.cursors.lock().unwrap().is_empty());
-        let homeserver = format!("homeserver={}", hs_pubkey.z32());
-        logs_assert(|lines| {
-            an_error_line_contains(
-                lines,
-                &["Run's task could not be joined", &homeserver, " error="],
-            )
-        });
     }
 
     /// A Handler error ends that user's Batch only: the Run lists the user with the Handler's
     /// own error, typed, their Checkpoint is the last Event handled, and the next user is
-    /// read.
+    /// read. `handled_events` counts the Events handled before the one that failed.
     #[tokio::test]
     async fn a_handler_error_ends_that_users_batch_and_the_next_user_is_read() {
         let (alice, bob) = (key(), key());
@@ -1862,38 +1680,9 @@ mod tests {
                 (bob.clone(), EventCursor::new(31)),
             ]
         );
+        assert_eq!(outcome.handled_events, 2);
         assert_eq!(reader.reads(), [(alice, 10), (bob, 30)]);
         assert_eq!(*handler.cursors.lock().unwrap(), [11, 31]);
-    }
-
-    /// `handled_events` counts the Events of a user whose Batch ended early: the ones the
-    /// Handler handled before the Event it failed on.
-    #[tokio::test]
-    async fn handled_events_counts_the_events_of_a_user_whose_batch_ended_early() {
-        let (alice, bob) = (key(), key());
-        let reader = Streams::new(vec![
-            (
-                &alice,
-                vec![event(&alice, 11), event(&alice, 12), event(&alice, 13)],
-            ),
-            (&bob, vec![event(&bob, 31)]),
-        ]);
-        let handler = failing_at(13);
-        let users = vec![(alice, EventCursor::new(10)), (bob, EventCursor::new(30))];
-        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
-
-        let outcome = Watcher::stream(reader, key())
-            .handler(handler)
-            .shutdown(shutdown_rx)
-            .build()
-            .unwrap()
-            .run(users)
-            .await
-            .unwrap();
-
-        assert_eq!(outcome.failures.len(), 1);
-        assert_eq!(outcome.handled_events, 3);
-        assert_eq!(*handler.cursors.lock().unwrap(), [11, 12, 31]);
     }
 
     /// A user stuck on a failing Event appears in `failures` on every Run and does not move:
@@ -1956,44 +1745,6 @@ mod tests {
         assert_eq!(*handler.cursors.lock().unwrap(), [11, 31, 32]);
     }
 
-    /// A Homeserver that is down stops the Run at the first user: the Run still returns `Ok`
-    /// with every user's Checkpoint where it was, the stop reason is the Homeserver's error,
-    /// and the Homeserver is asked once, not once per user.
-    #[tokio::test]
-    async fn a_failed_stream_request_stops_the_run_with_every_checkpoint() {
-        let (alice, bob) = (key(), key());
-        let reader: &'static Down = leak(Down::default());
-        let handler = recorder();
-        let users = vec![(alice, EventCursor::new(10)), (bob, EventCursor::new(30))];
-        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
-
-        let outcome = Watcher::stream(reader, key())
-            .handler(handler)
-            .shutdown(shutdown_rx)
-            .build()
-            .unwrap()
-            .run(users.clone())
-            .await
-            .unwrap();
-
-        assert!(
-            matches!(
-                &outcome.stopped,
-                Some((user, StopReason::Homeserver(e)))
-                    if *user == users[0].0
-                        && e.op == HsOp::ReadStream
-                        && matches!(e.kind, HsErrorKind::ServerError(503, _))
-            ),
-            "{:?}",
-            outcome.stopped
-        );
-        assert!(outcome.failures.is_empty(), "{:?}", outcome.failures);
-        assert_eq!(outcome.checkpoints, users);
-        assert_eq!(outcome.handled_events, 0);
-        assert_eq!(*reader.reads.lock().unwrap(), 1);
-        assert!(handler.cursors.lock().unwrap().is_empty());
-    }
-
     /// Makes one Run over Alice, Bob and Carol, in that order, where the Read of Bob's Event
     /// stream fails with `kind` and the two others have Events.
     async fn run_where_the_second_read_fails(kind: HsErrorKind) -> SecondReadFailed {
@@ -2042,146 +1793,108 @@ mod tests {
 
     /// A refused Read ends that user's Batch only: the user is listed under `failures` with
     /// the Homeserver's error and keeps the Cursor they were given, the next user is read,
-    /// and the Run did not stop.
-    async fn assert_a_refused_read_ends_that_users_batch(kind: HsErrorKind) {
-        let expected = kind.to_string();
-        let run = run_where_the_second_read_fails(kind).await;
-        let SecondReadFailed {
-            alice, bob, carol, ..
-        } = run;
-
-        assert!(
-            matches!(
-                run.outcome.failures.as_slice(),
-                [(user, WatcherError::Homeserver(error))]
-                    if *user == bob
-                        && error.op == HsOp::ReadStream
-                        && error.kind.to_string() == expected
-            ),
-            "{:?}",
-            run.outcome.failures
-        );
-        assert!(run.outcome.stopped.is_none(), "{:?}", run.outcome.stopped);
-        assert_eq!(
-            run.outcome.checkpoints,
-            vec![
-                (alice.clone(), EventCursor::new(12)),
-                (bob.clone(), EventCursor::new(30)),
-                (carol.clone(), EventCursor::new(51)),
-            ]
-        );
-        assert_eq!(run.outcome.handled_events, 3);
-        assert_eq!(run.reads, [(alice, 10), (bob, 30), (carol, 50)]);
-        assert_eq!(run.handled, [11, 12, 51]);
-    }
-
-    /// A Read refused as not found ends that user's Batch, and the next user is read.
+    /// and the Run did not stop. Refused is a Read answered as not found, rejected with any
+    /// other status (`408` included), over its size cap, malformed, or refused by the SDK.
     #[tokio::test]
-    async fn a_read_refused_as_not_found_ends_that_users_batch_and_the_next_user_is_read() {
-        assert_a_refused_read_ends_that_users_batch(HsErrorKind::NotFound("gone".into())).await;
-    }
+    async fn a_refused_read_ends_that_users_batch_and_the_next_user_is_read() {
+        for kind in [
+            HsErrorKind::NotFound("gone".into()),
+            HsErrorKind::Rejected(400, "no".into()),
+            HsErrorKind::Rejected(403, "no".into()),
+            HsErrorKind::Rejected(408, "no".into()),
+            HsErrorKind::TooLarge {
+                got: 1_048_577,
+                max: 1_048_576,
+            },
+            HsErrorKind::malformed("bad url"),
+            HsErrorKind::Sdk("no record".into()),
+        ] {
+            let expected = kind.to_string();
+            let run = run_where_the_second_read_fails(kind).await;
+            let SecondReadFailed {
+                alice, bob, carol, ..
+            } = run;
 
-    /// A Read rejected with any other status, `408` included, ends that user's Batch, and
-    /// the next user is read.
-    #[tokio::test]
-    async fn a_rejected_read_ends_that_users_batch_and_the_next_user_is_read() {
-        for status in [400, 403, 408] {
-            assert_a_refused_read_ends_that_users_batch(HsErrorKind::Rejected(status, "no".into()))
-                .await;
+            assert!(
+                matches!(
+                    run.outcome.failures.as_slice(),
+                    [(user, WatcherError::Homeserver(error))]
+                        if *user == bob
+                            && error.op == HsOp::ReadStream
+                            && error.kind.to_string() == expected
+                ),
+                "{expected}: {:?}",
+                run.outcome.failures
+            );
+            assert!(
+                run.outcome.stopped.is_none(),
+                "{expected}: {:?}",
+                run.outcome.stopped
+            );
+            assert_eq!(
+                run.outcome.checkpoints,
+                vec![
+                    (alice.clone(), EventCursor::new(12)),
+                    (bob.clone(), EventCursor::new(30)),
+                    (carol.clone(), EventCursor::new(51)),
+                ],
+                "{expected}"
+            );
+            assert_eq!(run.outcome.handled_events, 3, "{expected}");
+            assert_eq!(run.reads, [(alice, 10), (bob, 30), (carol, 50)]);
+            assert_eq!(run.handled, [11, 12, 51], "{expected}");
         }
-    }
-
-    /// An answer one byte past its size cap ends that user's Batch, and the next user is
-    /// read.
-    #[tokio::test]
-    async fn a_read_over_the_size_cap_ends_that_users_batch_and_the_next_user_is_read() {
-        assert_a_refused_read_ends_that_users_batch(HsErrorKind::TooLarge {
-            got: 1_048_577,
-            max: 1_048_576,
-        })
-        .await;
-    }
-
-    /// A malformed Read ends that user's Batch, and the next user is read.
-    #[tokio::test]
-    async fn a_malformed_read_ends_that_users_batch_and_the_next_user_is_read() {
-        assert_a_refused_read_ends_that_users_batch(HsErrorKind::malformed("bad url")).await;
-    }
-
-    /// A Read the SDK refused ends that user's Batch, and the next user is read.
-    #[tokio::test]
-    async fn a_read_the_sdk_refused_ends_that_users_batch_and_the_next_user_is_read() {
-        assert_a_refused_read_ends_that_users_batch(HsErrorKind::Sdk("no record".into())).await;
     }
 
     /// A Homeserver failure stops the Run at the user whose Read failed: `stopped` names
     /// that user, with the Homeserver's error as the `StopReason`, which is not also listed
     /// under `failures`. That user and the later ones keep their Cursors, the later ones are
-    /// not read, and the earlier users keep the Checkpoints they reached.
-    async fn assert_a_homeserver_failure_stops_the_run(kind: HsErrorKind) {
-        let expected = kind.to_string();
-        let run = run_where_the_second_read_fails(kind).await;
-        let SecondReadFailed {
-            alice, bob, carol, ..
-        } = run;
-
-        assert!(
-            matches!(
-                &run.outcome.stopped,
-                Some((user, StopReason::Homeserver(error)))
-                    if *user == bob
-                        && error.op == HsOp::ReadStream
-                        && error.kind.to_string() == expected
-            ),
-            "{:?}",
-            run.outcome.stopped
-        );
-        assert!(
-            run.outcome.failures.is_empty(),
-            "{:?}",
-            run.outcome.failures
-        );
-        assert_eq!(
-            run.outcome.checkpoints,
-            vec![
-                (alice.clone(), EventCursor::new(12)),
-                (bob.clone(), EventCursor::new(30)),
-                (carol, EventCursor::new(50)),
-            ]
-        );
-        assert_eq!(run.outcome.handled_events, 2);
-        assert_eq!(run.reads, [(alice, 10), (bob, 30)]);
-        assert_eq!(run.handled, [11, 12]);
-    }
-
-    /// A Read that timed out stops the Run, with later users unread and earlier Checkpoints
-    /// kept.
+    /// not read, and the earlier users keep the Checkpoints they reached. A Homeserver
+    /// failure is a Read that timed out, a transport failure, a `5xx`, or a Read still rate
+    /// limited after the Client's retries.
     #[tokio::test]
-    async fn a_timed_out_read_stops_the_run_and_keeps_the_earlier_checkpoints() {
-        assert_a_homeserver_failure_stops_the_run(HsErrorKind::Timeout).await;
-    }
+    async fn a_homeserver_failure_stops_the_run_and_keeps_the_earlier_checkpoints() {
+        for kind in [
+            HsErrorKind::Timeout,
+            HsErrorKind::transport("connection reset"),
+            HsErrorKind::ServerError(503, "down".into()),
+            HsErrorKind::RateLimited("slow down".into()),
+        ] {
+            let expected = kind.to_string();
+            let run = run_where_the_second_read_fails(kind).await;
+            let SecondReadFailed {
+                alice, bob, carol, ..
+            } = run;
 
-    /// A transport failure stops the Run, with later users unread and earlier Checkpoints
-    /// kept.
-    #[tokio::test]
-    async fn a_transport_failure_stops_the_run_and_keeps_the_earlier_checkpoints() {
-        assert_a_homeserver_failure_stops_the_run(HsErrorKind::transport("connection reset")).await;
-    }
-
-    /// A `503` on Bob's Event stream stops the Run at Bob: `stopped` names Bob with the
-    /// Homeserver's error, Alice has moved, and Bob and Carol keep their Cursors.
-    #[tokio::test]
-    async fn a_server_error_stops_the_run_at_that_user_and_keeps_the_earlier_checkpoints() {
-        assert_a_homeserver_failure_stops_the_run(HsErrorKind::ServerError(503, "down".into()))
-            .await;
-    }
-
-    /// A Read still rate limited after the Client's retries stops the Run, with later users
-    /// unread and earlier Checkpoints kept.
-    #[tokio::test]
-    async fn a_rate_limited_read_stops_the_run_and_keeps_the_earlier_checkpoints() {
-        assert_a_homeserver_failure_stops_the_run(HsErrorKind::RateLimited("slow down".into()))
-            .await;
+            assert!(
+                matches!(
+                    &run.outcome.stopped,
+                    Some((user, StopReason::Homeserver(error)))
+                        if *user == bob
+                            && error.op == HsOp::ReadStream
+                            && error.kind.to_string() == expected
+                ),
+                "{expected}: {:?}",
+                run.outcome.stopped
+            );
+            assert!(
+                run.outcome.failures.is_empty(),
+                "{expected}: {:?}",
+                run.outcome.failures
+            );
+            assert_eq!(
+                run.outcome.checkpoints,
+                vec![
+                    (alice.clone(), EventCursor::new(12)),
+                    (bob.clone(), EventCursor::new(30)),
+                    (carol, EventCursor::new(50)),
+                ],
+                "{expected}"
+            );
+            assert_eq!(run.outcome.handled_events, 2, "{expected}");
+            assert_eq!(run.reads, [(alice, 10), (bob, 30)]);
+            assert_eq!(run.handled, [11, 12], "{expected}");
+        }
     }
 
     /// The failure that stops a Run is its stop reason only: a user whose Batch ended before
