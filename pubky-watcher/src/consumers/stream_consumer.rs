@@ -1122,7 +1122,7 @@ mod tests {
             (
                 vec![event(&bob, 31), event(&bob, 32), event(&bob, 33)],
                 ProtocolViolation::TooManyEvents {
-                    user_pubkey: bob.clone(),
+                    user_pubkey: Some(bob.clone()),
                     got: 3,
                     limit: 2,
                 },

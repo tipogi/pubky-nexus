@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::{FutureExt, Stream, StreamExt};
+use pubky::errors::RequestError;
 use pubky::pkarr::errors::ResolveError as PkarrResolveError;
 use pubky::pkarr::{ResolvePolicy, SignedPacket};
 use pubky::{EventCursor, Method, Pubky, PubkyHttpClient, PubkyResource, PublicKey};
@@ -11,6 +12,7 @@ use tracing::{error, trace, warn};
 
 use super::fetch::{
     fetch_capped, read_stream_capped, MAX_ERROR_BODY, MAX_EVENTS_BODY, MAX_RESOURCE_SIZE,
+    MAX_STREAM_EVENT_SIZE,
 };
 use super::{ClientError, EventType, HsError, HsErrorKind, HsOp, PkdnsLookup, PkdnsLookupError};
 
@@ -27,6 +29,10 @@ pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Waits between the retries of a rate-limited Read of an Event stream.
 const READ_STREAM_429_BACKOFF_SECS: [u64; 3] = [1, 2, 3];
+
+/// How the SDK's stream error starts when an Event is over [`MAX_STREAM_EVENT_SIZE`]: the
+/// SDK (`pubky` 0.18) gives that error no type of its own.
+const SDK_EVENT_TOO_LARGE: &str = "SSE event exceeds the configured limit";
 
 /// A Stream event: an Event read from an Event stream. Besides what every Event names, it
 /// carries its User pubkey and its own Cursor.
@@ -102,7 +108,7 @@ pub trait StreamReader: Send + Sync + 'static {
     /// `GET /events-stream?user=<pk>:<cursor>&limit=&path=<path>`, not live: the Events of
     /// `user_pubkey` after `cursor` whose Resource path starts with `path` (e.g. `/pub/`).
     /// The Batch holds at most `limit` Events, each a [`StreamEvent`]. A rate-limited request
-    /// is retried.
+    /// is retried. An Event over 64 KiB fails the Read with [`HsErrorKind::TooLarge`].
     async fn read_stream(
         &self,
         hs_pubkey: &PublicKey,
@@ -288,13 +294,17 @@ impl WatcherClient {
     }
 
     /// A Client over an SDK you set up, for a setting [`Self::builder`] does not offer.
-    /// The same as [`Self::from_shared`] over a new [`Arc`].
+    /// The same as [`Self::from_shared`] over a new [`Arc`], request timeout included.
     pub fn from_pubky(pubky: Pubky) -> Self {
         Self::from_shared(Arc::new(pubky))
     }
 
     /// A Client over an SDK you share with the rest of your Indexer.
     /// Blobs are capped at [`DEFAULT_MAX_FILE_SIZE`] until [`Self::with_max_file_size`].
+    ///
+    /// Its requests have the timeout that SDK was built with, not
+    /// [`DEFAULT_REQUEST_TIMEOUT`]. With none, a Read of a Homeserver that never ends its
+    /// answer never ends either.
     pub fn from_shared(pubky: Arc<Pubky>) -> Self {
         Self {
             pubky,
@@ -381,6 +391,7 @@ impl WatcherClient {
             .add_users(vec![(user_pubkey, Some(cursor))])
             .map_err(HsErrorKind::from_sdk)?
             .limit(limit)
+            .max_event_bytes(MAX_STREAM_EVENT_SIZE)
             .path(path)
             .subscribe()
             .await
@@ -395,7 +406,8 @@ impl WatcherClient {
 /// the connection open once it has sent them is not waited for; one that has already sent
 /// more than asked is logged, and the excess dropped. Pubky uses SSE framing regardless of
 /// `EventStreamBuilder::live()`, so a failure after the response headers arrives as a
-/// stream item, which fails the Read as a transport error.
+/// stream item, which fails the Read: as too large for an Event over
+/// [`MAX_STREAM_EVENT_SIZE`], else as a transport error.
 async fn read_stream_events<S>(
     stream: &mut S,
     limit: u16,
@@ -411,7 +423,7 @@ where
         let Some(result) = stream.next().await else {
             break;
         };
-        let event = result.map_err(HsErrorKind::transport)?;
+        let event = result.map_err(stream_failure)?;
         events.push(StreamEvent::from(event));
     }
 
@@ -428,6 +440,20 @@ where
     }
 
     Ok(events)
+}
+
+/// Classifies an error an Event stream's response gave in place of an Event.
+fn stream_failure(error: pubky::Error) -> HsErrorKind {
+    match &error {
+        pubky::Error::Request(RequestError::Validation { message })
+            if message.starts_with(SDK_EVENT_TOO_LARGE) =>
+        {
+            // The SDK stops reading at the cap, so the Event's size is only known to be over it
+            let max = MAX_STREAM_EVENT_SIZE as u64;
+            HsErrorKind::TooLarge { got: max + 1, max }
+        }
+        _ => HsErrorKind::transport(error),
+    }
 }
 
 /// The PKDNS lookup behind `Pubky::get_homeserver_of`, which folds a missing packet and a
@@ -1306,6 +1332,28 @@ mod tests {
             .unwrap_err();
 
         assert!(matches!(kind, HsErrorKind::Transport(_)), "{kind:?}");
+    }
+
+    /// The error the SDK ends the stream with at an Event over the cap fails the Read as
+    /// too large.
+    #[tokio::test]
+    async fn stream_event_over_the_size_cap_fails_the_read_as_too_large() {
+        let error = pubky::Error::from(RequestError::Validation {
+            message: format!(
+                "SSE event exceeds the configured limit of {MAX_STREAM_EVENT_SIZE} bytes"
+            ),
+        });
+        let user = pubky::Keypair::random().public_key();
+        let mut stream = futures::stream::iter([stream_event(1), Err(error)]);
+
+        let kind = read_stream_events(&mut stream, 10, &hs_pubkey(), &user)
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(kind, HsErrorKind::TooLarge { max, .. } if max == MAX_STREAM_EVENT_SIZE as u64),
+            "{kind:?}"
+        );
     }
 
     // --- read_stream_with ---

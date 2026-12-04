@@ -42,7 +42,7 @@ impl FeedConsumerBuilder<Missing> {
 
 impl<H> FeedConsumerBuilder<H> {
     /// The most Events a Run asks for ([`DEFAULT_EVENTS_LIMIT`] by default). Zero is
-    /// rejected by [`Self::build`].
+    /// rejected by [`Self::build`]. A Batch that holds more fails the Run.
     pub fn events_limit(mut self, limit: u16) -> Self {
         self.events_limit = limit;
         self
@@ -114,14 +114,18 @@ where
     /// Makes one Run: reads the Batch after `cursor`, hands each Event to the Handler in
     /// order, and returns the Checkpoint to start the next Run from.
     ///
-    /// The Batch's Cursor is checked before any Event is handled, with the Protocol check
-    /// [`FeedBatch::closing_cursor`]: it must be a number, a Batch with Events must close with
-    /// one that advances past `cursor`, and a Batch with no Events must not move it. A Protocol
-    /// violation fails the Run with [`WatcherError::Protocol`]. An Events feed that answers
-    /// with a failed status, or with a Batch over the size cap, is no Protocol violation: the
-    /// Read fails with an [`HsError`](crate::HsError), and the Run with
+    /// The Batch is checked before any Event is handled, with the Protocol checks
+    /// [`FeedBatch::check_limit`], that it holds no more Events than asked for, and
+    /// [`FeedBatch::closing_cursor`]: its Cursor must be a number, a Batch with Events must
+    /// close with one that advances past `cursor`, and a Batch with no Events must not move
+    /// it. A Protocol violation fails the Run with [`WatcherError::Protocol`]. An Events feed
+    /// that answers with a failed status, or with a Batch over the size cap, is no Protocol
+    /// violation: the Read fails with an [`HsError`](crate::HsError), and the Run with
     /// [`WatcherError::Homeserver`]. An idle Homeserver answers no Events, and the Cursor stays
     /// where it was. A Handler error fails the Run.
+    ///
+    /// An Event line that is not `PUT <uri>` or `DEL <uri>` is skipped. A Batch's such lines
+    /// are logged once, with their count and the first of them.
     ///
     /// The loop that catches up, one Run after the other, and when to back the Homeserver off
     /// instead, are in the crate's `feed_consumer` example (`examples/feed_consumer.rs`).
@@ -205,9 +209,12 @@ where
         }
 
         let batch = FeedBatch::split(&lines);
+        batch.check_limit(config.events_limit)?;
         let closing_cursor = batch.closing_cursor(self.cursor)?;
 
         let mut handled_events = 0;
+        let mut unrecognized_lines = 0;
+        let mut first_unrecognized = None;
         for line in &batch.event_lines {
             if *config.shutdown_rx.borrow() {
                 debug!(
@@ -224,10 +231,20 @@ where
                 }
                 Ok(EventLineOutcome::Skipped) => {}
                 Ok(EventLineOutcome::Unrecognized { reason }) => {
-                    warn!(%reason, "Skipping an unrecognized event line");
+                    unrecognized_lines += 1;
+                    first_unrecognized.get_or_insert(reason);
                 }
                 Err(never) => match never {},
             }
+        }
+
+        // One log line per Batch: a Homeserver chooses how many such lines it sends
+        if let Some(reason) = first_unrecognized {
+            warn!(
+                unrecognized_lines,
+                %reason,
+                "Skipped the batch's unrecognized event lines; the reason is the first one's"
+            );
         }
 
         Ok(FeedOutcome::completed(closing_cursor, handled_events))
@@ -465,6 +482,39 @@ mod tests {
             );
             assert!(handler.events.lock().unwrap().is_empty(), "{lines:?}");
         }
+    }
+
+    /// A Batch with more Events than asked for is a Protocol violation too: the Run fails
+    /// and none of them is handled.
+    #[tokio::test]
+    async fn a_batch_over_the_events_limit_fails_the_run_before_any_event_is_handled() {
+        let handler = leak(Recorder::default());
+        let reader = Lines::new(&[
+            "PUT pubky://a/pub/x",
+            "PUT pubky://a/pub/y",
+            "PUT pubky://a/pub/z",
+            "cursor: 13",
+        ]);
+
+        let error = Watcher::feed(reader, hs_pubkey())
+            .handler(handler)
+            .events_limit(2)
+            .build()
+            .expect("a valid configuration")
+            .run(EventCursor::new(10))
+            .await
+            .unwrap_err();
+
+        let expected = ProtocolViolation::TooManyEvents {
+            user_pubkey: None,
+            got: 3,
+            limit: 2,
+        };
+        assert!(
+            matches!(&error, WatcherError::Protocol(got) if *got == expected),
+            "{error:?}"
+        );
+        assert!(handler.events.lock().unwrap().is_empty());
     }
 
     /// A Run stopped by shutdown is not an error. Its Checkpoint is the Cursor it started

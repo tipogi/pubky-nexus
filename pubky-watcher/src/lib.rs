@@ -37,6 +37,7 @@
 //!   the queue and its limits.
 //! - **[`protocol`].** The Protocol checks. The rules of an Events feed and an Event stream,
 //!   which the Consumers apply, for an Indexer's own Run to apply too:
+//!   [`FeedBatch::check_limit`](protocol::FeedBatch::check_limit),
 //!   [`FeedBatch::closing_cursor`](protocol::FeedBatch::closing_cursor),
 //!   [`check_stream_limit`](protocol::check_stream_limit),
 //!   [`check_stream_cursors`](protocol::check_stream_cursors) and

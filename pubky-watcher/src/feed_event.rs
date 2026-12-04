@@ -3,7 +3,7 @@
 
 use std::convert::Infallible;
 
-use crate::client::EventType;
+use crate::client::{format_error_body, EventType, MAX_ERROR_BODY};
 use crate::run::{EventLineOutcome, FromEventLine};
 
 /// A Feed event: an Event read from a Homeserver's Events feed, `PUT <uri>` or `DEL <uri>`.
@@ -46,7 +46,8 @@ impl FeedEvent {
 /// Parsing never fails: an empty line is [`EventLineOutcome::Skipped`], and a line that is
 /// not `PUT <uri>` or `DEL <uri>` is [`EventLineOutcome::Unrecognized`]. Only the first space
 /// separates the Event type from the URI: Homeservers write a stored file's name unencoded,
-/// and a name may contain spaces.
+/// and a name may contain spaces. The reason of an unrecognized line holds the Homeserver's
+/// text cut to its first 4 KiB and escaped, as it is for a log.
 impl FromEventLine for FeedEvent {
     type Error = Infallible;
 
@@ -57,7 +58,7 @@ impl FromEventLine for FeedEvent {
 
         let Some((event_type, uri)) = line.split_once(' ') else {
             return Ok(EventLineOutcome::Unrecognized {
-                reason: format!("expected `<METHOD> <uri>`, got: {line}"),
+                reason: format!("expected `<METHOD> <uri>`, got: {}", quoted(line)),
             });
         };
 
@@ -66,14 +67,14 @@ impl FromEventLine for FeedEvent {
             "DEL" => EventType::Del,
             other => {
                 return Ok(EventLineOutcome::Unrecognized {
-                    reason: format!("unknown event method: {other}"),
+                    reason: format!("unknown event method: {}", quoted(other)),
                 });
             }
         };
 
         if uri.trim().is_empty() {
             return Ok(EventLineOutcome::Unrecognized {
-                reason: format!("missing uri in event line: {line}"),
+                reason: format!("missing uri in event line: {}", quoted(line)),
             });
         }
 
@@ -81,9 +82,15 @@ impl FromEventLine for FeedEvent {
     }
 }
 
+/// `text` as the Homeserver sent it, cut to its first 4 KiB and escaped.
+fn quoted(text: &str) -> String {
+    format!("{:?}", format_error_body(text.as_bytes(), MAX_ERROR_BODY))
+}
+
 #[cfg(test)]
 mod tests {
     use super::FeedEvent;
+    use crate::client::MAX_ERROR_BODY;
     use crate::run::{EventLineOutcome, FromEventLine};
     use crate::EventType;
 
@@ -168,6 +175,26 @@ mod tests {
         assert!(unrecognized("PUT "));
         assert!(unrecognized("PATCH pubky://a/pub/x"));
         assert!(unrecognized("put pubky://a/pub/x"));
+    }
+
+    /// The reason of an unrecognized line holds at most the first 4 KiB of what the
+    /// Homeserver sent, whichever part of the line is wrong.
+    #[test]
+    fn the_reason_of_an_unrecognized_line_is_capped() {
+        let long = "x".repeat(MAX_ERROR_BODY * 4);
+        for line in [
+            long.clone(),
+            format!("{long} pubky://a/pub/x"),
+            format!("PUT {}", " ".repeat(MAX_ERROR_BODY * 4)),
+        ] {
+            let EventLineOutcome::Unrecognized { reason } =
+                FeedEvent::from_event_line(&line).unwrap()
+            else {
+                panic!("the line parsed");
+            };
+
+            assert!(reason.len() < MAX_ERROR_BODY + 100, "{}", reason.len());
+        }
     }
 
     /// A cursor line that reaches the parser is no Event either.

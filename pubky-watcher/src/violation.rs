@@ -13,8 +13,9 @@ use crate::{StopReason, StreamEvent, WatcherError};
 
 /// A Protocol violation: an answer from a Homeserver that breaks the rules of its Events
 /// feed or Event stream, as a Protocol check finds it. The Protocol checks are
-/// [`FeedBatch::closing_cursor`], [`check_stream_limit`], [`check_stream_cursors`] and
-/// [`check_stream_user_pubkey`]; each stops nothing: the caller decides what follows.
+/// [`FeedBatch::check_limit`], [`FeedBatch::closing_cursor`], [`check_stream_limit`],
+/// [`check_stream_cursors`] and [`check_stream_user_pubkey`]; each stops nothing: the caller
+/// decides what follows.
 ///
 /// The Consumers handle none of the answer's Events and stop: see [`WatcherError::Protocol`]
 /// and [`StopReason::Protocol`].
@@ -65,18 +66,16 @@ pub enum ProtocolViolation {
         /// The Batch's cursor line ([`FeedBatch::cursor`]).
         got: EventCursor,
     },
-    /// An Event stream's Batch held more Events than were asked for.
-    /// Found by [`check_stream_limit`].
-    #[error(
-        "the event stream of {} sent {got} events, more than the {limit} requested",
-        .user_pubkey.z32()
-    )]
+    /// A Batch held more Events than were asked for.
+    /// Found by [`FeedBatch::check_limit`] and [`check_stream_limit`].
+    #[error("{}", too_many_events(.user_pubkey.as_ref(), *.got, *.limit))]
     TooManyEvents {
-        /// The User pubkey whose Event stream it was.
-        user_pubkey: PublicKey,
-        /// The Events the Batch held.
+        /// The User pubkey whose Event stream it was, from [`check_stream_limit`]; `None`
+        /// from [`FeedBatch::check_limit`].
+        user_pubkey: Option<PublicKey>,
+        /// The Events the Batch held: on an Events feed, its Event lines.
         got: usize,
-        /// The Events asked for: the `limit` given to [`check_stream_limit`].
+        /// The Events asked for: the `limit` the Protocol check was given.
         limit: u16,
     },
     /// A User pubkey's Event stream held an Event of another User pubkey.
@@ -105,6 +104,16 @@ fn cursor_not_advanced(
         ),
         Some(user_pubkey) => format!(
             "the event stream of {} sent cursor {got}, which does not advance past {previous}",
+            user_pubkey.z32()
+        ),
+    }
+}
+
+fn too_many_events(user_pubkey: Option<&PublicKey>, got: usize, limit: u16) -> String {
+    match user_pubkey {
+        None => format!("the events feed sent {got} events, more than the {limit} requested"),
+        Some(user_pubkey) => format!(
+            "the event stream of {} sent {got} events, more than the {limit} requested",
             user_pubkey.z32()
         ),
     }

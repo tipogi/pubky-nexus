@@ -12,6 +12,10 @@ pub(crate) const MAX_RESOURCE_SIZE: usize = 2 * 1024 * 1024;
 /// Worst case: 1 000 Event lines × 4 160 bytes/line ≈ 4 MiB; 5 MiB gives headroom.
 pub(crate) const MAX_EVENTS_BODY: usize = 5 * 1024 * 1024;
 
+/// Max bytes for one Event of an Event stream (`/events-stream`).
+/// Worst case is near an Events feed line's 4 160 bytes; 64 KiB gives headroom.
+pub(crate) const MAX_STREAM_EVENT_SIZE: usize = 64 * 1024;
+
 /// Truncates a byte slice to `max` bytes for safe embedding in error messages.
 pub(crate) fn format_error_body(bytes: &[u8], max: usize) -> String {
     if bytes.len() > max {

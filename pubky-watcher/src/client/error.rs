@@ -150,10 +150,12 @@ pub enum HsErrorKind {
     #[error("transport failed: {0}")]
     Transport(String),
     /// The response is larger than the cap for its kind of Read: see
-    /// [`ResourceReader`](super::ResourceReader).
+    /// [`ResourceReader`](super::ResourceReader) and, for one Event of an Event stream,
+    /// [`StreamReader::read_stream`](super::StreamReader::read_stream).
     #[error("{got} bytes, over the {max} byte limit")]
     TooLarge {
-        /// The size the Homeserver announced, or the bytes read before stopping.
+        /// The size the Homeserver announced, or the bytes read before stopping; one byte
+        /// over the cap for an Event of an Event stream.
         /// In bytes, as the cap ([`HsErrorKind::TooLarge`]).
         got: u64,
         /// The cap the Read was under.

@@ -8,7 +8,8 @@
 //! - **An Events feed**, read through [`FeedReader`](crate::FeedReader): a `text/plain` body
 //!   with one Event line per Event (`PUT <uri>` / `DEL <uri>`), closed by a
 //!   `cursor: <value>` line. [`FeedBatch::split`] splits it into its Event lines and its
-//!   Cursor, and [`FeedBatch::closing_cursor`] is its Protocol check.
+//!   Cursor; [`FeedBatch::check_limit`] and [`FeedBatch::closing_cursor`] are its Protocol
+//!   checks.
 //! - **An Event stream**, read through [`StreamReader`](crate::StreamReader):
 //!   [`check_stream_limit`], [`check_stream_cursors`] and [`check_stream_user_pubkey`].
 
@@ -75,7 +76,27 @@ impl<'a> FeedBatch<'a> {
         !self.event_lines.is_empty()
     }
 
-    /// The Protocol check of an Events feed's Batch: the Cursor that closes this Batch, read
+    /// A Protocol check of an Events feed's Batch: the Batch, read with `limit`, holds no
+    /// more than `limit` Event lines. Call it before any Event of the Batch is handled.
+    ///
+    /// Like [`Self::has_events`], it counts every Event line, one that parses as skipped or
+    /// unrecognized included: a Homeserver sends one line per Event it was asked for.
+    ///
+    /// Its error is always [`ProtocolViolation::TooManyEvents`] with no User pubkey. It
+    /// stops nothing: the caller decides what follows.
+    pub fn check_limit(&self, limit: u16) -> Result<(), ProtocolViolation> {
+        let got = self.event_lines.len();
+        if got > usize::from(limit) {
+            return Err(ProtocolViolation::TooManyEvents {
+                user_pubkey: None,
+                got,
+                limit,
+            });
+        }
+        Ok(())
+    }
+
+    /// A Protocol check of an Events feed's Batch: the Cursor that closes this Batch, read
     /// after `requested`, the Cursor the Batch was read from. Call it before any Event of the
     /// Batch is handled, and store the Cursor it returns once they are.
     ///
@@ -173,8 +194,8 @@ pub fn check_stream_user_pubkey(
 /// It is kept apart from [`check_stream_cursors`] and [`check_stream_user_pubkey`], so that a
 /// Run can take it or leave it.
 ///
-/// Its error is always [`ProtocolViolation::TooManyEvents`]. It stops nothing: the caller
-/// decides what follows.
+/// Its error is always [`ProtocolViolation::TooManyEvents`] naming `user_pubkey`. It stops
+/// nothing: the caller decides what follows.
 pub fn check_stream_limit(
     user_pubkey: &PublicKey,
     limit: u16,
@@ -182,7 +203,7 @@ pub fn check_stream_limit(
 ) -> Result<(), ProtocolViolation> {
     if events.len() > usize::from(limit) {
         return Err(ProtocolViolation::TooManyEvents {
-            user_pubkey: user_pubkey.clone(),
+            user_pubkey: Some(user_pubkey.clone()),
             got: events.len(),
             limit,
         });
@@ -272,6 +293,26 @@ mod tests {
 
         assert_eq!(batch.event_lines, vec!["garbage"]);
         assert!(batch.has_events());
+    }
+
+    // --- FeedBatch::check_limit ---
+
+    /// A Batch may hold as many Event lines as were asked for, and one more is too many.
+    /// The cursor line is no Event line.
+    #[test]
+    fn a_feed_batch_of_one_event_line_past_the_limit_is_too_many() {
+        let lines = lines(&["PUT pubky://a/pub/x", "garbage", "cursor: 12"]);
+        let batch = FeedBatch::split(&lines);
+
+        assert_eq!(batch.check_limit(2), Ok(()));
+        assert_eq!(
+            batch.check_limit(1),
+            Err(ProtocolViolation::TooManyEvents {
+                user_pubkey: None,
+                got: 2,
+                limit: 1,
+            })
+        );
     }
 
     // --- FeedBatch::closing_cursor ---
@@ -495,7 +536,7 @@ mod tests {
         assert_eq!(
             check_stream_limit(&alice, 2, &events),
             Err(ProtocolViolation::TooManyEvents {
-                user_pubkey: alice.clone(),
+                user_pubkey: Some(alice.clone()),
                 got: 3,
                 limit: 2,
             })

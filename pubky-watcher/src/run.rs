@@ -17,6 +17,7 @@ use std::{future::Future, sync::Arc, time::Duration};
 use pubky::PublicKey;
 use tracing::{error, trace, warn, Instrument};
 
+use crate::client::{format_error_body, MAX_ERROR_BODY};
 #[cfg(doc)]
 use crate::retry::dispatch_retryable_error;
 
@@ -54,6 +55,11 @@ pub enum RunError<Err> {
     BudgetSpent,
 }
 
+/// `text`, cut to its first 4 KiB: what a log line holds of a Homeserver's Event line.
+fn capped(text: impl Display) -> String {
+    format_error_body(text.to_string().as_bytes(), MAX_ERROR_BODY)
+}
+
 impl<Err> RunError<Err> {
     /// Whether the Run panicked ([`RunError::Panicked`]).
     pub fn is_panic(&self) -> bool {
@@ -75,7 +81,7 @@ pub enum EventLineOutcome<E> {
     /// Logged and skipped by [`Run::handle_event_line`].
     Unrecognized {
         /// Why the Resource was not recognised, for the log.
-        /// Logged by [`Run::handle_event_line`].
+        /// Logged by [`Run::handle_event_line`], cut to its first 4 KiB.
         reason: String,
     },
 }
@@ -147,7 +153,8 @@ where
 
     /// Parses one Event line and hands its Event to [`Self::handle_event`]. A line that does
     /// not parse, or names a Resource the Indexer does not recognise, is logged and
-    /// skipped: Event lines come from untrusted Homeservers.
+    /// skipped: Event lines come from untrusted Homeservers. What is logged of it is cut to
+    /// its first 4 KiB.
     async fn handle_event_line(&self, line: &str) -> Result<(), Err>
     where
         E: FromEventLine + Debug,
@@ -157,14 +164,14 @@ where
             // Invalid Event lines come from untrusted Homeservers; treat as bad peer data, not
             // the Indexer's errors.
             Err(e) => {
-                warn!(error = %e, "Invalid event line");
+                warn!(error = %capped(e), "Invalid event line");
                 return Ok(());
             }
         };
         match outcome {
             EventLineOutcome::Skipped => {}
             EventLineOutcome::Unrecognized { reason } => {
-                warn!(%reason, "Unrecognized event URI");
+                warn!(reason = %capped(reason), "Unrecognized event URI");
             }
             EventLineOutcome::Parsed(event) => {
                 trace!(?event, "Processing event");

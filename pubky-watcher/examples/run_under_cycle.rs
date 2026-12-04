@@ -2,9 +2,9 @@
 //! it one Turn, in which the Run reads one Batch of its Events feed.
 //!
 //! An Indexer takes this path when it brings its own Cursor store, Retry queue or backoff.
-//! The example keeps its Cursor in memory, checks each Batch with the Protocol check
-//! [`FeedBatch::closing_cursor`] before handling any Event, and fails fast on any error,
-//! a Protocol violation included. From the workspace root:
+//! The example keeps its Cursor in memory, checks each Batch with the Protocol checks
+//! [`FeedBatch::check_limit`] and [`FeedBatch::closing_cursor`] before handling any Event,
+//! and fails fast on any error, a Protocol violation included. From the workspace root:
 //!
 //! ```bash
 //! cargo run -p pubky-watcher --example run_under_cycle
@@ -61,6 +61,7 @@ impl Run<FeedEvent, BoxError> for PrintRun {
         let batch = FeedBatch::split(&lines);
         // Checked before any Event is handled, so that a Batch with a Protocol violation
         // reaches no Handler and leaves the stored Cursor where it was.
+        batch.check_limit(EVENTS_PER_RUN)?;
         let next = batch.closing_cursor(cursor)?;
         if !batch.has_events() {
             println!("No new events");
