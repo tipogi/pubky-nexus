@@ -21,22 +21,9 @@ impl UserResumePoints {
     /// no longer among `users` is passed over.
     pub async fn order(&self, hs_id: &str, users: &mut [(PublicKey, EventCursor)]) {
         let inner = self.inner.lock().await;
-        let position_of: HashMap<&str, usize> = inner
-            .get(hs_id)
-            .into_iter()
-            .flatten()
-            .enumerate()
-            .map(|(position, user_id)| (user_id.as_str(), position))
-            .collect();
+        let unfinished = inner.get(hs_id).map(Vec::as_slice).unwrap_or_default();
 
-        users.sort_by_cached_key(|(user_pk, _)| {
-            let user_id = user_pk.z32();
-            let position = position_of
-                .get(user_id.as_str())
-                .copied()
-                .unwrap_or(usize::MAX);
-            (position, user_id)
-        });
+        order_unfinished_first(unfinished, users, |(user_pk, _)| user_pk);
     }
 
     /// Records the users the homeserver's run did not finish, in the order its next run
@@ -51,6 +38,29 @@ impl UserResumePoints {
             inner.insert(hs_id.to_string(), unfinished);
         }
     }
+}
+
+/// Orders `keys` for a run: first the ones named in `unfinished`, in its order, then the
+/// others by key. An entry of `unfinished` that is no longer among `keys` is passed over.
+pub(crate) fn order_unfinished_first<T>(
+    unfinished: &[String],
+    keys: &mut [T],
+    pk_of: impl Fn(&T) -> &PublicKey,
+) {
+    let position_of: HashMap<&str, usize> = unfinished
+        .iter()
+        .enumerate()
+        .map(|(position, user_id)| (user_id.as_str(), position))
+        .collect();
+
+    keys.sort_by_cached_key(|key| {
+        let user_id = pk_of(key).z32();
+        let position = position_of
+            .get(user_id.as_str())
+            .copied()
+            .unwrap_or(usize::MAX);
+        (position, user_id)
+    });
 }
 
 #[cfg(test)]

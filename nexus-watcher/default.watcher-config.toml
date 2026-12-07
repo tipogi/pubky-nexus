@@ -26,6 +26,14 @@ external_user_concurrency = 4
 write_permits = 8
 # With primary_indexing = "key": users a run of the primary has in progress at once
 primary_user_concurrency = 10
+# Keys the watcher's pool has in progress at once, over every homeserver. The pool reads
+# every bound key, the primary's included, each on the homeserver it is hosted on, so
+# primary_indexing, primary_user_concurrency, external_user_concurrency and
+# external_hs_monitoring_interval_ms are not read. Its cycles tick at
+# primary_hs_monitoring_interval_ms.
+key_pool_concurrency = 32
+# /events-stream requests the pool keeps in flight on one homeserver, the primary included
+hs_request_concurrency = 10
 # Maximum number of monitored external homeservers.
 monitored_homeservers_limit = 50
 primary_hs_monitoring_interval_ms = 5000

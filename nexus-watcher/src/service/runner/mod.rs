@@ -9,6 +9,7 @@ pub use homeserver::HsEventProcessorRunner;
 pub use key_based::KeyBasedEventProcessorRunner;
 pub use key_based_hs_backoff::HomeserverBackoff;
 pub use key_based_user_backoff::UserNotFoundBackoff;
+pub(crate) use key_based_user_resume::order_unfinished_first;
 pub use key_based_user_resume::UserResumePoints;
 pub use primary_key_based::PrimaryKeyBasedRunner;
 

@@ -3,13 +3,15 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 use crate::errors::EventProcessorError;
 use crate::homeserver::HomeserverClient;
 use nexus_common::models::homeserver::HsBlacklist;
-use nexus_common::models::user::UserHsCursor;
 use pubky::{EventCursor, PublicKey};
 use pubky_social_specs::PubkyId;
 use tokio::sync::watch::Receiver;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info};
 
-use super::key_pass::{run_passes, KeyOutcome, KeyPass, PlannedKey, StopsRunOnPanic};
+use super::key_pass::{
+    keys_with_cursors, run_passes, unfinished_keys, KeyOutcome, KeyPass, PlannedKey,
+    StopsRunOnPanic,
+};
 use super::stop_signal::StopSignal;
 use super::{RunOutcome, TEventProcessor};
 use crate::events::retry::RetryScheduler;
@@ -124,21 +126,7 @@ impl TEventProcessor for KeyBasedEventProcessor {
         let outcome_of: HashMap<PublicKey, KeyOutcome> =
             ended_passes.into_iter().flatten().collect();
 
-        // The users the run never read come before the ones it cut short. Were the ones
-        // cut short first again, a few users whose events are slow to handle would be in
-        // progress in every run, and the users behind them would never start.
-        let never_read = users
-            .iter()
-            .filter(|user| !outcome_of.contains_key(&user.pk));
-        let cut_short = users.iter().filter(|user| {
-            outcome_of
-                .get(&user.pk)
-                .is_some_and(|outcome| !outcome.is_finished())
-        });
-        let unfinished: Vec<String> = never_read
-            .chain(cut_short)
-            .map(|user| user.pk.z32())
-            .collect();
+        let unfinished = unfinished_keys(users.iter().map(|user| &user.pk), &outcome_of);
 
         if stop.budget_spent() {
             info!(
@@ -189,10 +177,6 @@ impl KeyBasedEventProcessor {
         let mut planned = Vec::with_capacity(users.len());
         for (pk, cursor) in users {
             if self.user_not_found_backoff.consume_skip(&pk).await {
-                debug!(
-                    user_id = %pk.z32(), action = "skip_user",
-                    "Skipping user due to prior 404 (NotFound404) backoff",
-                );
                 continue;
             }
             planned.push(PlannedKey {
@@ -214,25 +198,7 @@ impl KeyBasedEventProcessor {
         let user_ids = user_hs_resolver::get_user_ids_by_homeserver(hs_id).await?;
         debug!(user_count = user_ids.len(), "Resolved users");
 
-        let mut valid_users: Vec<(PublicKey, &str)> = Vec::with_capacity(user_ids.len());
-        for user_id in &user_ids {
-            let Ok(user_pk) = user_id.parse::<PublicKey>() else {
-                warn!(%user_id, "Invalid user public key, skipping");
-                continue;
-            };
-            valid_users.push((user_pk, user_id.as_str()));
-        }
-
-        let user_id_strs: Vec<&str> = valid_users.iter().map(|(_, id)| *id).collect();
-        let cursors = UserHsCursor::read(&user_id_strs, hs_id).await?;
-
-        let users = valid_users
-            .into_iter()
-            .zip(cursors)
-            .map(|((pk, _), cursor)| (pk, EventCursor::new(cursor)))
-            .collect();
-
-        Ok(users)
+        keys_with_cursors(hs_id, &user_ids).await
     }
 
     /// One user's pass in this run: the fetch ([`KeyPass::fetch`]), left if the run stops

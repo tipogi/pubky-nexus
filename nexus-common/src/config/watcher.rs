@@ -20,6 +20,10 @@ pub const DEFAULT_WRITE_PERMITS: u16 = 8;
 pub const DEFAULT_PRIMARY_USER_CONCURRENCY: u16 = 10;
 /// Default for [WatcherConfig::primary_max_backoff_secs]
 pub const DEFAULT_PRIMARY_MAX_BACKOFF_SECS: u64 = 30;
+/// Default for [WatcherConfig::key_pool_concurrency]
+pub const DEFAULT_KEY_POOL_CONCURRENCY: u16 = 32;
+/// Default for [WatcherConfig::hs_request_concurrency]
+pub const DEFAULT_HS_REQUEST_CONCURRENCY: u16 = 10;
 /// Default for [WatcherConfig::monitored_homeservers_limit]
 pub const DEFAULT_MONITORED_HOMESERVERS_LIMIT: usize = 50;
 /// Default for [WatcherConfig::primary_hs_monitoring_interval_ms]
@@ -201,6 +205,29 @@ pub struct WatcherConfig {
     )]
     pub primary_user_concurrency: u16,
 
+    /// Keys the watcher's pool has in progress at once, over every homeserver: a key is in
+    /// progress from the moment its task starts until its events are handled and its cursor
+    /// is stored. A key waiting for its homeserver's place ([Self::hs_request_concurrency])
+    /// or for a write permit ([Self::write_permits]) keeps its place in the pool. At least 1.
+    ///
+    /// The pool reads every bound key, on the primary homeserver and on the others alike,
+    /// so [Self::primary_indexing], [Self::primary_user_concurrency],
+    /// [Self::external_user_concurrency] and [Self::external_hs_monitoring_interval_ms] are
+    /// not read while it is what the watcher starts.
+    #[serde(
+        default = "default_key_pool_concurrency",
+        deserialize_with = "deserialize_at_least_one"
+    )]
+    pub key_pool_concurrency: u16,
+
+    /// `/events-stream` requests the watcher's pool keeps in flight on one homeserver, the
+    /// primary included. At least 1.
+    #[serde(
+        default = "default_hs_request_concurrency",
+        deserialize_with = "deserialize_at_least_one"
+    )]
+    pub hs_request_concurrency: u16,
+
     /// Maximum number of monitored homeservers
     pub monitored_homeservers_limit: usize,
 
@@ -292,6 +319,8 @@ impl Default for WatcherConfig {
             external_user_concurrency: DEFAULT_EXTERNAL_USER_CONCURRENCY,
             write_permits: DEFAULT_WRITE_PERMITS,
             primary_user_concurrency: DEFAULT_PRIMARY_USER_CONCURRENCY,
+            key_pool_concurrency: DEFAULT_KEY_POOL_CONCURRENCY,
+            hs_request_concurrency: DEFAULT_HS_REQUEST_CONCURRENCY,
             monitored_homeservers_limit: DEFAULT_MONITORED_HOMESERVERS_LIMIT,
             primary_hs_monitoring_interval_ms: DEFAULT_PRIMARY_HS_MONITORING_INTERVAL_MS,
             external_hs_monitoring_interval_ms: DEFAULT_EXTERNAL_HS_MONITORING_INTERVAL_MS,
@@ -331,6 +360,14 @@ fn default_write_permits() -> u16 {
 
 fn default_primary_user_concurrency() -> u16 {
     DEFAULT_PRIMARY_USER_CONCURRENCY
+}
+
+fn default_key_pool_concurrency() -> u16 {
+    DEFAULT_KEY_POOL_CONCURRENCY
+}
+
+fn default_hs_request_concurrency() -> u16 {
+    DEFAULT_HS_REQUEST_CONCURRENCY
 }
 
 fn deserialize_events_limit<'de, D: Deserializer<'de>>(d: D) -> Result<u16, D::Error> {

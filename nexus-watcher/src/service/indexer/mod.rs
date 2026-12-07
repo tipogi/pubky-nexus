@@ -1,11 +1,13 @@
 mod homeserver;
 mod key_based;
 mod key_pass;
+mod key_pool;
 mod stop_signal;
 
 pub use homeserver::HsEventProcessor;
 pub(crate) use homeserver::HsMapping;
 pub use key_based::KeyBasedEventProcessor;
+pub(crate) use key_pool::KeyPool;
 
 use std::{fmt::Display, future::Future, sync::Arc, time::Duration};
 

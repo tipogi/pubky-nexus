@@ -17,11 +17,76 @@ pull from which HS.
 These run as parallel tasks started in `NexusWatcher::start`, each driving one
 runner; the sections below group each config field under the runner it drives:
 
+- [Experiment: indexing from one pool of keys](#experiment-indexing-from-one-pool-of-keys)
 - [Section 2: Bulk indexing of primary HS](#2-indexing-the-primary-hs-bulk)
 - [Section 3: Key-based indexing of externally-hosted users](#3-indexing-externally-hosted-users-key-based)
 - [Section 4: User → HS resolution](#4-user--hs-resolution)
 - [Section 5: Event retry & backoff](#5-event-retry--backoff--watcherretry)
 - [Section 6: Quick reference](#6-quick-reference)
+
+---
+
+## Experiment: indexing from one pool of keys
+
+> **Experiment.** On this branch the watcher starts one indexing task, the `KeyPool`,
+> in place of the two tasks of sections 2 and 3. Their code and config fields are
+> left in place, unused: `primary_indexing`, `primary_user_concurrency`,
+> `external_user_concurrency` and `external_hs_monitoring_interval_ms` are not read.
+
+The watcher indexes **keys**, not homeservers. Each tick of the indexing task
+(`primary_hs_monitoring_interval_ms`) is one **cycle**:
+
+1. **Plan.** One graph read returns every user with a `HOSTED_BY` binding that is
+   not stale, with the HS it is hosted on. Blacklisted HSs
+   (`external_hs_pk_blacklist`) are left out, and so are the HSs past the first
+   `monitored_homeservers_limit` in hosted-trust order. The primary HS is always
+   selected and takes no slot of that limit. Each key's cursor on its HS is read
+   from Redis. The keys the previous cycle left unfinished come first: those it
+   never read, then those it cut short.
+2. **Pool.** Each key is read on a task of its own, `key_pool_concurrency` keys in
+   progress at once. A key starts when another one ends.
+3. **A key's pass.** One `/events-stream` request to the key's HS, from the key's
+   cursor, for at most `key_based_events_limit` events. With no events the pass
+   ends there. With events it takes a write permit (`write_permits`), handles them
+   in order and writes the cursor.
+4. **End.** The cycle waits for every task and aborts none.
+
+A key on the primary and a key on a third-party HS are read by the same code. Order
+between two keys' events is not kept, on the primary either: a reply, tag or follow
+handled before its target goes to the retry queue as a missing dependency. A key is
+read only once Nexus knows it (key discovery, or `PUT /v0/ingest/{user_id}`), so a
+new user of the primary nobody references is not indexed, and the moderator's tags
+are read only if `moderation_id` is bound. The watcher warns at start when it is
+not.
+
+A cycle has one time budget of 8 minutes. Once it is spent no key starts, the keys
+handling events finish the event they are on and write their cursor, and the next
+cycle starts with the keys left. A spent budget is not a failure.
+
+An events request that fails in transport, answers 5xx or exhausts its rate-limit
+retries, or an answer whose events come out of cursor order, ends the cycle with
+that error, as does a failure of Nexus's own Neo4j or Redis. A `404` for one user
+backs that user off alone.
+
+Each cycle logs one line, `Cycle ended`, with `keys_planned`, `keys_read`,
+`keys_with_events`, `keys_unfinished` and `duration_ms`.
+
+### `key_pool_concurrency`
+
+> Keys the pool has in progress at once, over every HS.
+
+At least `1`, validated at deserialize time. A key is in progress from the moment
+its task starts until its events are handled and its cursor is stored. A key waiting
+for its HS's place (`hs_request_concurrency`) or for a write permit keeps its place
+in the pool.
+
+### `hs_request_concurrency`
+
+> `/events-stream` requests the pool keeps in flight on one HS, the primary
+> included.
+
+At least `1`, validated at deserialize time. A key holds its HS's place for its
+request alone, not while its events are handled.
 
 ---
 
@@ -412,6 +477,8 @@ avoid hammering an HS for content that may not exist yet.
 | Field | TOML path | Type | Default |
 |---|---|---|---|
 | `homeserver` | `[watcher]` | `PubkyId` | Synonym HS |
+| `key_pool_concurrency` | `[watcher]` | `u16` | `32` |
+| `hs_request_concurrency` | `[watcher]` | `u16` | `10` |
 | `primary_indexing` | `[watcher]` | `"batch"` \| `"key"` | `"batch"` |
 | `primary_user_concurrency` | `[watcher]` | `u16` | `10` |
 | `primary_max_backoff_secs` | `[watcher]` | `u64` s | `30` |

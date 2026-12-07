@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::{future::Future, panic::resume_unwind, sync::Arc, sync::LazyLock};
 
 use nexus_common::models::user::UserHsCursor;
@@ -77,6 +78,52 @@ pub(super) struct PassEnd {
     /// Nexus's own Neo4j or Redis is. The pass only reports it: what stops is the caller's
     /// to decide.
     pub(super) stops_reading: Option<EventProcessorError>,
+}
+
+/// The keys among `user_ids`, each with the cursor stored for it on the homeserver `hs_id`,
+/// read from Redis in one call. An id that is not a public key is skipped.
+pub(super) async fn keys_with_cursors(
+    hs_id: &str,
+    user_ids: &[String],
+) -> Result<Vec<(PublicKey, EventCursor)>, EventProcessorError> {
+    let mut valid_users: Vec<(PublicKey, &str)> = Vec::with_capacity(user_ids.len());
+    for user_id in user_ids {
+        let Ok(user_pk) = user_id.parse::<PublicKey>() else {
+            warn!(%user_id, "Invalid user public key, skipping");
+            continue;
+        };
+        valid_users.push((user_pk, user_id.as_str()));
+    }
+
+    let user_id_strs: Vec<&str> = valid_users.iter().map(|(_, id)| *id).collect();
+    let cursors = UserHsCursor::read(&user_id_strs, hs_id).await?;
+
+    let keys = valid_users
+        .into_iter()
+        .zip(cursors)
+        .map(|((pk, _), cursor)| (pk, EventCursor::new(cursor)))
+        .collect();
+
+    Ok(keys)
+}
+
+/// The keys of a run's plan that it left unfinished, as the IDs the next run starts with:
+/// the keys it never read, then the keys it cut short, each in their planned order.
+///
+/// Were the ones cut short first again, a few keys whose events are slow to handle would
+/// be in progress in every run, and the keys behind them would never start.
+pub(super) fn unfinished_keys<'a>(
+    planned: impl Iterator<Item = &'a PublicKey> + Clone,
+    outcome_of: &HashMap<PublicKey, KeyOutcome>,
+) -> Vec<String> {
+    let never_read = planned.clone().filter(|pk| !outcome_of.contains_key(*pk));
+    let cut_short = planned.filter(|pk| {
+        outcome_of
+            .get(*pk)
+            .is_some_and(|outcome| !outcome.is_finished())
+    });
+
+    never_read.chain(cut_short).map(|pk| pk.z32()).collect()
 }
 
 /// Stops the run when the pass that holds it panics. It is dropped as the panic unwinds
