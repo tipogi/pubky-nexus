@@ -63,6 +63,10 @@ primary_user_concurrency = 10
 key_pool_concurrency = 32
 # /events-stream requests the pool keeps in flight on one homeserver, the primary included
 hs_request_concurrency = 10
+# How long (in seconds) a homeserver the pool marked down stays out before its keys are
+# planned again. The mark is the down_until property of its :Homeserver node, so it
+# survives a restart. Keep it well above pubky_http_request_timeout_secs.
+hs_down_recheck_secs = 600
 # Maximum number of monitored external homeservers.
 monitored_homeservers_limit = 50
 primary_hs_monitoring_interval_ms = 5000

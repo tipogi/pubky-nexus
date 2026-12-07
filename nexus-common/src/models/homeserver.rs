@@ -98,6 +98,20 @@ impl Homeserver {
         exec_single_row(query).await
     }
 
+    /// Marks the homeserver `id` down in the graph for `pause_ms` from now. Until then no
+    /// cycle of the watcher's pool plans its keys.
+    pub async fn set_down_until(id: &str, pause_ms: u64) -> GraphResult<()> {
+        let query = queries::put::set_homeserver_down_until(id, pause_ms);
+        exec_single_row(query).await
+    }
+
+    /// Removes the down mark of the homeserver `id` from the graph: see
+    /// [`Self::set_down_until`].
+    pub async fn remove_down_until(id: &str) -> GraphResult<()> {
+        let query = queries::put::remove_homeserver_down_until(id);
+        exec_single_row(query).await
+    }
+
     /// Retrieves a homeserver from Neo4j.
     ///
     /// Note that the cursor in the returned homeserver will have the default value, as it is not persisted in the graph.

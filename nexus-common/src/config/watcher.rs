@@ -24,6 +24,8 @@ pub const DEFAULT_PRIMARY_MAX_BACKOFF_SECS: u64 = 30;
 pub const DEFAULT_KEY_POOL_CONCURRENCY: u16 = 32;
 /// Default for [WatcherConfig::hs_request_concurrency]
 pub const DEFAULT_HS_REQUEST_CONCURRENCY: u16 = 10;
+/// Default for [WatcherConfig::hs_down_recheck_secs]
+pub const DEFAULT_HS_DOWN_RECHECK_SECS: u64 = 600;
 /// Default for [WatcherConfig::monitored_homeservers_limit]
 pub const DEFAULT_MONITORED_HOMESERVERS_LIMIT: usize = 50;
 /// Default for [WatcherConfig::primary_hs_monitoring_interval_ms]
@@ -228,6 +230,18 @@ pub struct WatcherConfig {
     )]
     pub hs_request_concurrency: u16,
 
+    /// How long (in seconds) a homeserver the pool marked down stays out before it is
+    /// tried again. The pool writes `down_until`, now plus this pause, on the
+    /// `:Homeserver` node of a homeserver whose events request failed, and plans none of
+    /// its keys until then. The pause does not grow: a homeserver that fails again when
+    /// it is tried is marked for the same pause.
+    ///
+    /// Keep it well above the HTTP request timeout
+    /// ([NetConfig::pubky_http_request_timeout_secs](crate::NetConfig), 300 s by default):
+    /// a homeserver that hangs is only found down once a request times out.
+    #[serde(default = "default_hs_down_recheck_secs")]
+    pub hs_down_recheck_secs: u64,
+
     /// Maximum number of monitored homeservers
     pub monitored_homeservers_limit: usize,
 
@@ -321,6 +335,7 @@ impl Default for WatcherConfig {
             primary_user_concurrency: DEFAULT_PRIMARY_USER_CONCURRENCY,
             key_pool_concurrency: DEFAULT_KEY_POOL_CONCURRENCY,
             hs_request_concurrency: DEFAULT_HS_REQUEST_CONCURRENCY,
+            hs_down_recheck_secs: DEFAULT_HS_DOWN_RECHECK_SECS,
             monitored_homeservers_limit: DEFAULT_MONITORED_HOMESERVERS_LIMIT,
             primary_hs_monitoring_interval_ms: DEFAULT_PRIMARY_HS_MONITORING_INTERVAL_MS,
             external_hs_monitoring_interval_ms: DEFAULT_EXTERNAL_HS_MONITORING_INTERVAL_MS,
@@ -368,6 +383,10 @@ fn default_key_pool_concurrency() -> u16 {
 
 fn default_hs_request_concurrency() -> u16 {
     DEFAULT_HS_REQUEST_CONCURRENCY
+}
+
+fn default_hs_down_recheck_secs() -> u64 {
+    DEFAULT_HS_DOWN_RECHECK_SECS
 }
 
 fn deserialize_events_limit<'de, D: Deserializer<'de>>(d: D) -> Result<u16, D::Error> {

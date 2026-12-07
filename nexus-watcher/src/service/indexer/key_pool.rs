@@ -1,9 +1,10 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use nexus_common::db::{fetch_all_rows_from_graph, queries, GraphResult};
-use nexus_common::models::homeserver::HsBlacklist;
+use nexus_common::models::homeserver::{Homeserver, HsBlacklist};
 use nexus_common::WatcherConfig;
 use pubky::PublicKey;
 use pubky_social_specs::PubkyId;
@@ -21,7 +22,7 @@ use super::{run_on_own_task, RunError, RunOutcome};
 use crate::errors::EventProcessorError;
 use crate::events::retry::RetryScheduler;
 use crate::events::EventHandler;
-use crate::homeserver::HomeserverClient;
+use crate::homeserver::{HomeserverClient, HsStreamEvent};
 use crate::service::runner::{order_unfinished_first, UserNotFoundBackoff};
 use crate::service::{WritePermits, KEY_BASED_RUN_BUDGET, KEY_BASED_SLOW_RUN_MARGIN};
 
@@ -43,7 +44,16 @@ use crate::service::{WritePermits, KEY_BASED_RUN_BUDGET, KEY_BASED_SLOW_RUN_MARG
 ///    ([`CycleHomeserver::mark_down`]) and only its keys leave it: see [`Self::key_pass`].
 ///    Keys of other homeservers go on.
 /// 5. **End.** The cycle waits for every task, and never aborts one. The keys it did not
-///    finish come first in the next cycle.
+///    finish come first in the next cycle. Each homeserver marked down gets `down_until`
+///    written on its `:Homeserver` node: see [`Self::record_homeserver_states`].
+///
+/// The plans of later cycles leave the keys of a marked homeserver out until its
+/// `down_until` passes, also after a restart of the watcher. Then its keys are planned
+/// again, with no place ahead of the others: the list of unfinished keys holds only keys of
+/// the last plan. If the homeserver answers, the mark is removed; if it fails, it is marked again
+/// for the same pause ([`WatcherConfig::hs_down_recheck_secs`]). There is no growing pause
+/// and no separate checker: [`WatcherConfig::hs_request_concurrency`] bounds how many
+/// requests a homeserver that is still down receives before it is marked again.
 ///
 /// A cycle has one time budget ([`KEY_BASED_RUN_BUDGET`]). Once it is spent no key starts,
 /// the keys handling events finish the event they are on and write their cursor, and the
@@ -72,6 +82,10 @@ pub(crate) struct KeyPool {
     /// See [`WatcherConfig::hs_request_concurrency`]
     hs_request_concurrency: usize,
 
+    /// How long a homeserver marked down stays out of the plan, see
+    /// [`WatcherConfig::hs_down_recheck_secs`]
+    hs_down_recheck: Duration,
+
     /// The keys the last cycle left unfinished, in the order the next one takes them: one
     /// list for the pool. Kept in memory only: after a restart, a cycle starts from the
     /// first key.
@@ -91,14 +105,42 @@ struct CycleHomeserver {
     /// ([`EventProcessorError::is_homeserver_failure`]). A channel, so every key waiting on
     /// the homeserver is woken at once.
     down: watch::Sender<bool>,
+
+    /// Whether the plan found a `down_until` that has passed on its node: the homeserver
+    /// was marked down, and this cycle tries it again
+    was_down: bool,
+
+    /// Whether the homeserver answered an events request in this cycle, with events, with
+    /// none or with a `404` for the user
+    answered: AtomicBool,
 }
 
 impl CycleHomeserver {
-    fn new(id: PubkyId, request_concurrency: usize) -> Self {
+    fn new(id: PubkyId, request_concurrency: usize, was_down: bool) -> Self {
         Self {
             id,
             request_slots: Semaphore::new(request_concurrency.max(1)),
             down: watch::channel(false).0,
+            was_down,
+            answered: AtomicBool::new(false),
+        }
+    }
+
+    /// Whether the cycle found the homeserver up again: it carried a mark that has passed,
+    /// it answered, and no request of the cycle marked it down.
+    fn came_back(&self) -> bool {
+        self.was_down && self.answered.load(Ordering::SeqCst) && !self.is_down()
+    }
+
+    /// Notes what an events request to the homeserver gave. An answer with events, with
+    /// none, or with a `404` for the user says the homeserver is up.
+    fn note_fetch(&self, fetched: &Result<Vec<HsStreamEvent>, EventProcessorError>) {
+        let answered = match fetched {
+            Ok(_) => true,
+            Err(err) => err.is_not_found(),
+        };
+        if answered {
+            self.answered.store(true, Ordering::SeqCst);
         }
     }
 
@@ -136,6 +178,14 @@ impl CycleHomeserver {
         // The sender is `self.down`, so the channel is open while this waits
         let _ = down_rx.wait_for(|down| *down).await;
     }
+}
+
+/// A row of the plan's graph read: a selected homeserver with the users bound to it.
+struct SelectedHomeserver {
+    id: String,
+    /// Whether its node carries a `down_until` that has passed
+    was_down: bool,
+    user_ids: Vec<String>,
 }
 
 /// A cycle's plan: its keys, in the order they start, and the homeservers they are read on.
@@ -186,6 +236,7 @@ struct CycleSummary {
     /// Keys left unread because their homeserver was marked down
     keys_skipped_down: usize,
     homeservers_marked_down: usize,
+    homeservers_came_back: usize,
     /// The keys the cycle did not finish, in the order the next one takes them
     unfinished: Vec<String>,
 }
@@ -206,6 +257,11 @@ impl CycleSummary {
             .iter()
             .filter(|homeserver| homeserver.is_down())
             .count();
+        let homeservers_came_back = plan
+            .homeservers
+            .iter()
+            .filter(|homeserver| homeserver.came_back())
+            .count();
         let outcome_of: HashMap<PublicKey, KeyOutcome> = reports
             .into_iter()
             .filter_map(|key| Some((key.pk, key.outcome?)))
@@ -217,6 +273,7 @@ impl CycleSummary {
             keys_with_events,
             keys_skipped_down,
             homeservers_marked_down,
+            homeservers_came_back,
             unfinished: unfinished_keys(plan.keys.iter().map(|key| &key.planned.pk), &outcome_of),
         }
     }
@@ -230,6 +287,7 @@ impl CycleSummary {
             keys_skipped_down = self.keys_skipped_down,
             keys_unfinished = self.unfinished.len(),
             homeservers_marked_down = self.homeservers_marked_down,
+            homeservers_came_back = self.homeservers_came_back,
             duration_ms = duration.as_millis(),
             "Cycle ended",
         );
@@ -263,6 +321,7 @@ impl KeyPool {
             hs_blacklist: HsBlacklist::from_config(&config.stack),
             key_concurrency: usize::from(config.key_pool_concurrency),
             hs_request_concurrency: usize::from(config.hs_request_concurrency),
+            hs_down_recheck: Duration::from_secs(config.hs_down_recheck_secs),
             unfinished: Mutex::new(Vec::new()),
             shutdown_rx,
         }
@@ -320,15 +379,75 @@ impl KeyPool {
         summary.log(started.elapsed());
         *self.unfinished.lock().await = summary.unfinished;
 
-        stop.outcome()
+        let recorded = self.record_homeserver_states(&plan.homeservers).await;
+
+        // The error that ended the cycle comes before one of recording its marks
+        let outcome = stop.outcome()?;
+        recorded?;
+        Ok(outcome)
+    }
+
+    /// Records in the graph each homeserver whose state changed in the cycle, once every
+    /// task has ended:
+    /// - a homeserver marked down gets `down_until`, now plus
+    ///   [`WatcherConfig::hs_down_recheck_secs`], whether or not it carried a mark;
+    /// - a homeserver that answered and carried a `down_until` that had passed has it
+    ///   removed.
+    ///
+    /// Nothing is written for any other homeserver, so an idle cycle writes nothing to the
+    /// graph. A write that fails does not keep the others from being tried; the first
+    /// such error is returned. A mark that is not written loses nothing: the homeserver is
+    /// planned again and marked by the next cycle.
+    async fn record_homeserver_states(
+        &self,
+        homeservers: &[Arc<CycleHomeserver>],
+    ) -> Result<(), EventProcessorError> {
+        let pause_ms = u64::try_from(self.hs_down_recheck.as_millis()).unwrap_or(u64::MAX);
+        let mut first_error = None;
+
+        for homeserver in homeservers {
+            let hs_id: &str = homeserver.id.as_ref();
+            let recorded = if homeserver.is_down() {
+                // The line that names the homeserver was logged when it was marked
+                Homeserver::set_down_until(hs_id, pause_ms)
+                    .await
+                    .inspect(|()| {
+                        debug!(
+                            homeserver = %hs_id,
+                            down_for_secs = self.hs_down_recheck.as_secs(),
+                            "Wrote down_until on the homeserver's node",
+                        )
+                    })
+            } else if homeserver.came_back() {
+                Homeserver::remove_down_until(hs_id).await.inspect(|()| {
+                    info!(
+                        homeserver = %hs_id, action = "mark_hs_up",
+                        "Homeserver answered again; its down mark is removed",
+                    )
+                })
+            } else {
+                continue;
+            };
+
+            if let Err(e) = recorded {
+                error!(homeserver = %hs_id, error = ?e, "Failed to record the homeserver's state");
+                first_error.get_or_insert(e);
+            }
+        }
+
+        match first_error {
+            Some(e) => Err(e.into()),
+            None => Ok(()),
+        }
     }
 
     /// The plan: the keys this cycle reads, in the order they start, each with the
     /// homeserver it is hosted on and its stored cursor there.
     ///
     /// One graph read returns every key whose `HOSTED_BY` binding is not stale, with its
-    /// homeserver, leaving out the blacklisted homeservers and the ones outside the trust
-    /// selection (see [`queries::get::get_keys_by_selected_homeserver`]). The cursors are
+    /// homeserver, leaving out the blacklisted homeservers, the ones marked down and the
+    /// ones outside the trust selection (see
+    /// [`queries::get::get_keys_by_selected_homeserver`]). The cursors are
     /// then read from Redis, per homeserver. The keys the last cycle left unfinished come
     /// first, and the keys a previous `404` backs off for this cycle (see
     /// [`UserNotFoundBackoff`]) are left out.
@@ -338,7 +457,12 @@ impl KeyPool {
     async fn plan(&self) -> Result<Plan, EventProcessorError> {
         let mut keys = Vec::new();
         let mut homeservers = Vec::new();
-        for (hs_id, user_ids) in self.keys_by_selected_homeserver().await? {
+        for selected in self.keys_by_selected_homeserver().await? {
+            let SelectedHomeserver {
+                id: hs_id,
+                was_down,
+                user_ids,
+            } = selected;
             // A format-valid id need not be a curve point, and then no key's stream on it
             // can be read. That never changes, so its keys are left out instead of failing
             // each of them.
@@ -353,6 +477,7 @@ impl KeyPool {
             let homeserver = Arc::new(CycleHomeserver::new(
                 homeserver_id,
                 self.hs_request_concurrency,
+                was_down,
             ));
             for (pk, cursor) in keys_with_cursors(&hs_id, &user_ids).await? {
                 keys.push(PoolKey {
@@ -387,9 +512,11 @@ impl KeyPool {
         })
     }
 
-    /// The plan's graph read: each selected homeserver's ID with the IDs of the users bound
-    /// to it.
-    async fn keys_by_selected_homeserver(&self) -> GraphResult<Vec<(String, Vec<String>)>> {
+    /// The plan's graph read: each selected homeserver's ID, whether it carries a
+    /// `down_until` that has passed, and the IDs of the users bound to it. A homeserver
+    /// whose `down_until` is in the future has no row, so the cycle spends no request and
+    /// no cursor read on its keys.
+    async fn keys_by_selected_homeserver(&self) -> GraphResult<Vec<SelectedHomeserver>> {
         let query = queries::get::get_keys_by_selected_homeserver(
             self.primary_homeserver.as_ref(),
             self.monitored_homeservers_limit,
@@ -398,7 +525,13 @@ impl KeyPool {
         let rows = fetch_all_rows_from_graph(query).await?;
 
         rows.into_iter()
-            .map(|row| Ok((row.get("homeserver_id")?, row.get("user_ids")?)))
+            .map(|row| {
+                Ok(SelectedHomeserver {
+                    id: row.get("homeserver_id")?,
+                    was_down: row.get("was_down")?,
+                    user_ids: row.get("user_ids")?,
+                })
+            })
             .collect()
     }
 
@@ -461,6 +594,7 @@ impl KeyPool {
             fetched = fetch => fetched,
         };
         report.events = fetched.as_ref().ok().map(Vec::len);
+        homeserver.note_fetch(&fetched);
 
         let end = self.pass.settle(&key, fetched, stop).await;
         match end.stops_reading {

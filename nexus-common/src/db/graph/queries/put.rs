@@ -475,6 +475,34 @@ pub fn create_homeserver(homeserver_id: &str) -> Query {
     .param("id", homeserver_id)
 }
 
+/// Marks a homeserver down until `pause_ms` from now: sets `down_until`, a timestamp in
+/// milliseconds, on its node. While it is in the future,
+/// [`get::get_keys_by_selected_homeserver`](super::get::get_keys_by_selected_homeserver)
+/// plans none of the homeserver's keys.
+///
+/// The property is optional and absent while the homeserver is up. It is not indexed data:
+/// if it is lost, the homeserver is tried once and marked again.
+pub fn set_homeserver_down_until(homeserver_id: &str, pause_ms: u64) -> Query {
+    Query::new(
+        "set_homeserver_down_until",
+        "MATCH (hs:Homeserver {id: $id})
+         SET hs.down_until = timestamp() + $pause_ms",
+    )
+    .param("id", homeserver_id)
+    .param("pause_ms", i64::try_from(pause_ms).unwrap_or(i64::MAX))
+}
+
+/// Removes a homeserver's `down_until` (see [`set_homeserver_down_until`]): the homeserver
+/// is up.
+pub fn remove_homeserver_down_until(homeserver_id: &str) -> Query {
+    Query::new(
+        "remove_homeserver_down_until",
+        "MATCH (hs:Homeserver {id: $id})
+         REMOVE hs.down_until",
+    )
+    .param("id", homeserver_id)
+}
+
 /// Records an address the moderator took down, and the moderator tag that took it down;
 /// see [`crate::models::takedown`]. A second tag on the same address keeps the first.
 pub fn record_takedown(uri: &str, tag_uri: &str) -> Query {

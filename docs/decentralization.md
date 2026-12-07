@@ -38,7 +38,8 @@ The watcher indexes **keys**, not homeservers. Each tick of the indexing task
 
 1. **Plan.** One graph read returns every user with a `HOSTED_BY` binding that is
    not stale, with the HS it is hosted on. Blacklisted HSs
-   (`external_hs_pk_blacklist`) are left out, and so are the HSs past the first
+   (`external_hs_pk_blacklist`) are left out, as are the HSs marked down
+   (`hs_down_recheck_secs`), and so are the HSs past the first
    `monitored_homeservers_limit` in hosted-trust order. The primary HS is always
    selected and takes no slot of that limit. Each key's cursor on its HS is read
    from Redis. The keys the previous cycle left unfinished come first: those it
@@ -49,7 +50,8 @@ The watcher indexes **keys**, not homeservers. Each tick of the indexing task
    cursor, for at most `key_based_events_limit` events. With no events the pass
    ends there. With events it takes a write permit (`write_permits`), handles them
    in order and writes the cursor.
-4. **End.** The cycle waits for every task and aborts none.
+4. **End.** The cycle waits for every task and aborts none. It then writes the
+   state of each HS that changed to the graph (`hs_down_recheck_secs`).
 
 A key on the primary and a key on a third-party HS are read by the same code. Order
 between two keys' events is not kept, on the primary either: a reply, tag or follow
@@ -72,16 +74,53 @@ whose events come out of cursor order, marks that key's HS down for the cycle:
 - its keys already handling fetched events finish. A `PUT` among them whose content
   the HS no longer serves fails as that one event and goes to the retry queue.
 
-Keys of the other HSs go on. The keys skipped or dropped count as unfinished, so
-they come first once they are planned again. A `404` for one user backs that user
-off alone, and a failed content fetch, an error of one event or a spent budget mark
-no HS. A failure of Nexus's own Neo4j or Redis marks no HS either: it ends the
-cycle.
+Keys of the other HSs go on. The keys skipped or dropped count as unfinished in the
+cycle's log line. They are in no plan while the HS stays marked
+(`hs_down_recheck_secs`), and once they are planned again they take their usual
+place in the order, not the first. A `404` for one user backs that user off alone,
+and a failed content fetch, an error of one event or a spent budget mark no HS. A
+failure of Nexus's own Neo4j or Redis marks no HS either: it ends the cycle.
 
 Each cycle logs one line, `Cycle ended`, with `keys_planned`, `keys_read`,
 `keys_with_events`, `keys_skipped_down`, `keys_unfinished`,
-`homeservers_marked_down` and `duration_ms`. One more line names a HS when it is
-marked down.
+`homeservers_marked_down`, `homeservers_came_back` and `duration_ms`. One more line
+names a HS when it is marked down, and one when its mark is removed.
+
+### `hs_down_recheck_secs`
+
+> How long a HS the pool marked down stays out before its keys are planned again.
+
+At the end of a cycle, each HS marked down in it gets `down_until`, now plus this
+pause, on its `:Homeserver` node: a timestamp in milliseconds, absent while the HS
+is up. While `down_until` is in the future the plan holds none of the HS's keys, so
+a cycle spends no request and no cursor read on them, also after a restart of the
+watcher. A node without the property is read as up, so existing nodes need nothing.
+
+Once `down_until` has passed, the HS's keys are planned again:
+
+- if the HS answers, the property is removed at the end of that cycle and its keys
+  go on from their stored cursors;
+- if it fails, it gets a new `down_until` for the same pause.
+
+The pause does not grow and nothing probes a down HS: `hs_request_concurrency`
+bounds how many requests a HS that is still down receives before it is marked
+again. A cycle in which no HS changed state writes nothing to the graph.
+
+One query lists the HSs marked down:
+
+```cypher
+MATCH (hs:Homeserver) WHERE hs.down_until > timestamp()
+RETURN hs.id, hs.down_until
+```
+
+`down_until` is not indexed data: if it is lost, the HS is tried once and marked
+again. It is a different fact from the `stale` flag of a `HOSTED_BY` binding, which
+says the user's published record no longer names that HS; a HS that is offline
+leaves that flag untouched.
+
+*Tuning:* keep it well above `pubky_http_request_timeout_secs` (`300` by default):
+a HS that hangs is only found down once a request times out. Larger → fewer
+requests to a dead HS, slower to notice one coming back.
 
 ### `key_pool_concurrency`
 
@@ -491,6 +530,7 @@ avoid hammering an HS for content that may not exist yet.
 | `homeserver` | `[watcher]` | `PubkyId` | Synonym HS |
 | `key_pool_concurrency` | `[watcher]` | `u16` | `32` |
 | `hs_request_concurrency` | `[watcher]` | `u16` | `10` |
+| `hs_down_recheck_secs` | `[watcher]` | `u64` s | `600` |
 | `primary_indexing` | `[watcher]` | `"batch"` \| `"key"` | `"batch"` |
 | `primary_user_concurrency` | `[watcher]` | `u16` | `10` |
 | `primary_max_backoff_secs` | `[watcher]` | `u64` s | `30` |
