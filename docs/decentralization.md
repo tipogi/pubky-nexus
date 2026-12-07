@@ -63,13 +63,25 @@ A cycle has one time budget of 8 minutes. Once it is spent no key starts, the ke
 handling events finish the event they are on and write their cursor, and the next
 cycle starts with the keys left. A spent budget is not a failure.
 
-An events request that fails in transport, answers 5xx or exhausts its rate-limit
-retries, or an answer whose events come out of cursor order, ends the cycle with
-that error, as does a failure of Nexus's own Neo4j or Redis. A `404` for one user
-backs that user off alone.
+**A failing HS takes only its own keys out of the cycle.** An events request that
+fails in transport, answers 5xx or exhausts its rate-limit retries, or an answer
+whose events come out of cursor order, marks that key's HS down for the cycle:
+
+- its keys that have not sent their request are skipped;
+- its keys waiting for its answer are woken and dropped, which moves no cursor;
+- its keys already handling fetched events finish. A `PUT` among them whose content
+  the HS no longer serves fails as that one event and goes to the retry queue.
+
+Keys of the other HSs go on. The keys skipped or dropped count as unfinished, so
+they come first once they are planned again. A `404` for one user backs that user
+off alone, and a failed content fetch, an error of one event or a spent budget mark
+no HS. A failure of Nexus's own Neo4j or Redis marks no HS either: it ends the
+cycle.
 
 Each cycle logs one line, `Cycle ended`, with `keys_planned`, `keys_read`,
-`keys_with_events`, `keys_unfinished` and `duration_ms`.
+`keys_with_events`, `keys_skipped_down`, `keys_unfinished`,
+`homeservers_marked_down` and `duration_ms`. One more line names a HS when it is
+marked down.
 
 ### `key_pool_concurrency`
 

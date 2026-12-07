@@ -276,18 +276,30 @@ impl EventProcessorError {
     pub fn should_not_retry_now(&self) -> bool {
         matches!(
             self,
-            Self::GraphQueryFailed(true, _)
-                | Self::IndexOperationFailed(true, _)
-                | Self::HsEventsStreamRateLimitExhausted
+            Self::GraphQueryFailed(true, _) | Self::IndexOperationFailed(true, _)
+        ) || self.is_homeserver_failure()
+    }
+
+    /// Returns whether this error says the homeserver an events request went to is
+    /// failing: the [`Self::should_not_retry_now`] errors that are not Nexus's own Neo4j or
+    /// Redis failing.
+    ///
+    /// A run bound to one homeserver ends on them, and its runner backs the homeserver off.
+    /// The pool of keys marks that one homeserver down and goes on with the keys of the
+    /// others.
+    pub fn is_homeserver_failure(&self) -> bool {
+        matches!(
+            self,
+            Self::HsEventsStreamRateLimitExhausted
                 | Self::HsEventsStreamTransportFailed(_)
                 // Only the /events-stream request maps a 5xx to this variant. A 5xx
                 // on any other fetch (a file a user can point at any host) stays a
                 // per-event error, or one such file would stall the whole run.
                 | Self::HsEventsStreamServerError(_)
 
-                // For a key-based runner, this indicates the external HS either
-                // has a temporary glitch or is malicious. Including it here to
-                // abort this run and let the runner apply per-HS backoff.
+                // This indicates the HS either has a temporary glitch or is malicious.
+                // Including it here to stop reading the HS: a key-based runner aborts
+                // the run and applies per-HS backoff.
                 | Self::EventCursorOutOfOrder { .. }
         )
     }

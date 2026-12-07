@@ -7,7 +7,7 @@ use nexus_common::models::homeserver::HsBlacklist;
 use nexus_common::WatcherConfig;
 use pubky::PublicKey;
 use pubky_social_specs::PubkyId;
-use tokio::sync::watch::Receiver;
+use tokio::sync::watch::{self, Receiver};
 use tokio::sync::{Mutex, Semaphore, SemaphorePermit};
 use tokio::time::Instant;
 use tracing::{debug, error, info, warn};
@@ -39,7 +39,10 @@ use crate::service::{WritePermits, KEY_BASED_RUN_BUDGET, KEY_BASED_SLOW_RUN_MARG
 /// 3. **A key's pass.** One `/events-stream` request to the key's homeserver, of which at
 ///    most [`WatcherConfig::hs_request_concurrency`] are in flight per homeserver. With no
 ///    events the pass ends there; with events it is [`KeyPass::settle`].
-/// 4. **End.** The cycle waits for every task, and never aborts one. The keys it did not
+/// 4. **A homeserver fails.** The homeserver is marked down for the cycle
+///    ([`CycleHomeserver::mark_down`]) and only its keys leave it: see [`Self::key_pass`].
+///    Keys of other homeservers go on.
+/// 5. **End.** The cycle waits for every task, and never aborts one. The keys it did not
 ///    finish come first in the next cycle.
 ///
 /// A cycle has one time budget ([`KEY_BASED_RUN_BUDGET`]). Once it is spent no key starts,
@@ -77,16 +80,25 @@ pub(crate) struct KeyPool {
     shutdown_rx: Receiver<bool>,
 }
 
-/// A homeserver in one cycle: what the keys read on it share.
+/// A homeserver in one cycle: what the keys read on it share. Dropped when the cycle ends.
 struct CycleHomeserver {
+    id: PubkyId,
+
     /// The places for `/events-stream` requests in flight on this homeserver
     request_slots: Semaphore,
+
+    /// Set once one of its events requests shows the homeserver is failing
+    /// ([`EventProcessorError::is_homeserver_failure`]). A channel, so every key waiting on
+    /// the homeserver is woken at once.
+    down: watch::Sender<bool>,
 }
 
 impl CycleHomeserver {
-    fn new(request_concurrency: usize) -> Self {
+    fn new(id: PubkyId, request_concurrency: usize) -> Self {
         Self {
+            id,
             request_slots: Semaphore::new(request_concurrency.max(1)),
+            down: watch::channel(false).0,
         }
     }
 
@@ -96,6 +108,40 @@ impl CycleHomeserver {
         // Acquiring fails only on a closed semaphore, and this one is never closed
         self.request_slots.acquire().await.ok()
     }
+
+    /// Marks the homeserver down for the cycle after `err`, the failure of one of its
+    /// events requests, and wakes its keys that wait on it. Logs the line that names the
+    /// homeserver once: a homeserver already marked stays as it is.
+    fn mark_down(&self, err: &EventProcessorError) {
+        let already_down = self.down.send_replace(true);
+        if already_down {
+            return;
+        }
+
+        warn!(
+            homeserver = %self.id, action = "mark_hs_down", ?err,
+            "Homeserver marked down for this cycle; its keys not read yet are left to a later one",
+        );
+    }
+
+    /// Whether the homeserver was marked down in this cycle.
+    fn is_down(&self) -> bool {
+        *self.down.borrow()
+    }
+
+    /// Resolves once the homeserver is marked down, at once if it already is. Any number
+    /// of keys may wait on it.
+    async fn marked_down(&self) {
+        let mut down_rx = self.down.subscribe();
+        // The sender is `self.down`, so the channel is open while this waits
+        let _ = down_rx.wait_for(|down| *down).await;
+    }
+}
+
+/// A cycle's plan: its keys, in the order they start, and the homeservers they are read on.
+struct Plan {
+    keys: Vec<PoolKey>,
+    homeservers: Vec<Arc<CycleHomeserver>>,
 }
 
 /// A key of a cycle's plan, with what it shares with the other keys of its homeserver.
@@ -108,12 +154,16 @@ struct PoolKey {
 /// How a key's pass in a cycle went.
 struct KeyReport {
     pk: PublicKey,
-    /// How the pass ended. `None` when the key was not read: the cycle stopped before its
-    /// homeserver answered, or its request failed with the error that ends the cycle.
+    /// How the pass ended. `None` when the key was not read: the cycle stopped or its
+    /// homeserver was marked down before the homeserver answered, or its request failed
+    /// with the error that marks the homeserver down.
     outcome: Option<KeyOutcome>,
     /// How many events the homeserver answered the key's request with. `None` when it gave
     /// no such answer.
     events: Option<usize>,
+    /// Whether the key was left because its homeserver was marked down: before its
+    /// request, or while it waited for the answer
+    skipped_for_down_homeserver: bool,
 }
 
 impl KeyReport {
@@ -122,6 +172,7 @@ impl KeyReport {
             pk,
             outcome: None,
             events: None,
+            skipped_for_down_homeserver: false,
         }
     }
 }
@@ -132,16 +183,28 @@ struct CycleSummary {
     /// Keys whose homeserver answered their request, with events or with none
     keys_read: usize,
     keys_with_events: usize,
+    /// Keys left unread because their homeserver was marked down
+    keys_skipped_down: usize,
+    homeservers_marked_down: usize,
     /// The keys the cycle did not finish, in the order the next one takes them
     unfinished: Vec<String>,
 }
 
 impl CycleSummary {
-    fn of(keys: &[PoolKey], reports: Vec<KeyReport>) -> Self {
+    fn of(plan: &Plan, reports: Vec<KeyReport>) -> Self {
         let keys_read = reports.iter().filter(|key| key.events.is_some()).count();
         let keys_with_events = reports
             .iter()
             .filter(|key| key.events.is_some_and(|events| events > 0))
+            .count();
+        let keys_skipped_down = reports
+            .iter()
+            .filter(|key| key.skipped_for_down_homeserver)
+            .count();
+        let homeservers_marked_down = plan
+            .homeservers
+            .iter()
+            .filter(|homeserver| homeserver.is_down())
             .count();
         let outcome_of: HashMap<PublicKey, KeyOutcome> = reports
             .into_iter()
@@ -149,10 +212,12 @@ impl CycleSummary {
             .collect();
 
         Self {
-            keys_planned: keys.len(),
+            keys_planned: plan.keys.len(),
             keys_read,
             keys_with_events,
-            unfinished: unfinished_keys(keys.iter().map(|key| &key.planned.pk), &outcome_of),
+            keys_skipped_down,
+            homeservers_marked_down,
+            unfinished: unfinished_keys(plan.keys.iter().map(|key| &key.planned.pk), &outcome_of),
         }
     }
 
@@ -162,7 +227,9 @@ impl CycleSummary {
             keys_planned = self.keys_planned,
             keys_read = self.keys_read,
             keys_with_events = self.keys_with_events,
+            keys_skipped_down = self.keys_skipped_down,
             keys_unfinished = self.unfinished.len(),
+            homeservers_marked_down = self.homeservers_marked_down,
             duration_ms = duration.as_millis(),
             "Cycle ended",
         );
@@ -225,18 +292,23 @@ impl KeyPool {
             KEY_BASED_RUN_BUDGET,
         ));
 
-        let keys = self
+        let plan = self
             .plan()
             .await
             .inspect_err(|e| error!(error = ?e, "Failed to plan the cycle"))?;
 
-        let reports = run_passes(keys.iter().cloned(), self.key_concurrency, &stop, |key| {
-            let (pool, stop) = (self.clone(), stop.clone());
-            async move { pool.key_pass(key, &stop).await }
-        })
+        let reports = run_passes(
+            plan.keys.iter().cloned(),
+            self.key_concurrency,
+            &stop,
+            |key| {
+                let (pool, stop) = (self.clone(), stop.clone());
+                async move { pool.key_pass(key, &stop).await }
+            },
+        )
         .await;
 
-        let summary = CycleSummary::of(&keys, reports);
+        let summary = CycleSummary::of(&plan, reports);
         if stop.budget_spent() {
             info!(
                 action = "stop_cycle",
@@ -263,8 +335,9 @@ impl KeyPool {
     ///
     /// Every graph and Redis read a cycle makes before it handles a key is made here.
     #[tracing::instrument(name = "dx.users.resolve", skip_all)]
-    async fn plan(&self) -> Result<Vec<PoolKey>, EventProcessorError> {
+    async fn plan(&self) -> Result<Plan, EventProcessorError> {
         let mut keys = Vec::new();
+        let mut homeservers = Vec::new();
         for (hs_id, user_ids) in self.keys_by_selected_homeserver().await? {
             // A format-valid id need not be a curve point, and then no key's stream on it
             // can be read. That never changes, so its keys are left out instead of failing
@@ -277,17 +350,21 @@ impl KeyPool {
                 continue;
             };
 
-            let homeserver = Arc::new(CycleHomeserver::new(self.hs_request_concurrency));
+            let homeserver = Arc::new(CycleHomeserver::new(
+                homeserver_id,
+                self.hs_request_concurrency,
+            ));
             for (pk, cursor) in keys_with_cursors(&hs_id, &user_ids).await? {
                 keys.push(PoolKey {
                     planned: PlannedKey {
                         pk,
-                        homeserver: homeserver_id.clone(),
+                        homeserver: homeserver.id.clone(),
                         cursor,
                     },
                     homeserver: homeserver.clone(),
                 });
             }
+            homeservers.push(homeserver);
         }
         debug!(key_count = keys.len(), "Resolved keys");
 
@@ -304,7 +381,10 @@ impl KeyPool {
             planned.push(key);
         }
 
-        Ok(planned)
+        Ok(Plan {
+            keys: planned,
+            homeservers,
+        })
     }
 
     /// The plan's graph read: each selected homeserver's ID with the IDs of the users bound
@@ -323,13 +403,23 @@ impl KeyPool {
     }
 
     /// One key's pass in a cycle: the fetch ([`KeyPass::fetch`]) under one of its
-    /// homeserver's request places, left if the cycle stops before the homeserver answers,
-    /// then what the fetch gave ([`KeyPass::settle`]). Sets `stop` on the error that ends
-    /// the cycle, or once the budget is spent.
+    /// homeserver's request places, then what the fetch gave ([`KeyPass::settle`]).
     ///
-    /// A key waiting for its homeserver's place keeps its place in the pool. Leaving a
-    /// fetch, or the wait for a place, loses nothing: no cursor has moved. Once the key's
-    /// events are being handled the pass is never left before it returns.
+    /// A key waiting for its homeserver's place keeps its place in the pool. The key is
+    /// left unread, which moves no cursor and so loses no event, when:
+    /// - the cycle stops before its homeserver answers;
+    /// - its homeserver is marked down before its request is sent, or while it waits for
+    ///   the answer: the pass is woken and dropped.
+    ///
+    /// Once the key's events are being handled the pass is never left before it returns: a
+    /// stop of the cycle is read between two events, and a homeserver marked down
+    /// meanwhile does not cut it short. A `PUT` among them whose content the homeserver no
+    /// longer serves fails as that one event and goes to the retry queue.
+    ///
+    /// An error that says the key's homeserver is failing
+    /// ([`EventProcessorError::is_homeserver_failure`]) marks that homeserver down for the
+    /// cycle, and the cycle goes on. A failure of Nexus's own Neo4j or Redis marks no
+    /// homeserver and sets `stop`, as does a spent budget.
     #[tracing::instrument(
         name = "dx.user_events.process",
         skip_all,
@@ -361,18 +451,29 @@ impl KeyPool {
         let fetched = tokio::select! {
             biased;
             () = stop.stopped() => return report,
+            // Checked before the request is sent, and again whenever the pass is woken
+            // while it waits for a place or for the answer
+            () = homeserver.marked_down() => {
+                debug!(action = "skip_user", "Homeserver is marked down; leaving the key unread");
+                report.skipped_for_down_homeserver = true;
+                return report;
+            }
             fetched = fetch => fetched,
         };
         report.events = fetched.as_ref().ok().map(Vec::len);
 
         let end = self.pass.settle(&key, fetched, stop).await;
-        if let Some(err) = end.stops_reading {
-            error!(
-                action = "abort_cycle",
-                ?err,
-                "Got should-not-retry-now error while processing key; ending the cycle",
-            );
-            stop.fail(err);
+        match end.stops_reading {
+            Some(err) if err.is_homeserver_failure() => homeserver.mark_down(&err),
+            Some(err) => {
+                error!(
+                    action = "abort_cycle",
+                    ?err,
+                    "Got should-not-retry-now error while processing key; ending the cycle",
+                );
+                stop.fail(err);
+            }
+            None => {}
         }
         report.outcome = end.outcome;
 
