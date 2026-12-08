@@ -7,6 +7,7 @@ use opentelemetry::{global, KeyValue};
 use pubky::{EventCursor, PublicKey};
 use pubky_social_specs::PubkyId;
 use tokio::task::{JoinError, JoinSet};
+use tokio::time::Instant;
 use tracing::{debug, error, info, warn, Instrument};
 
 use super::handle_event_read_from;
@@ -16,6 +17,7 @@ use crate::errors::EventProcessorError;
 use crate::events::retry::RetryScheduler;
 use crate::events::{Event, EventHandler};
 use crate::homeserver::{HomeserverClient, HsStreamEvent};
+use crate::service::constants::SLOW_KEY_PASS_THRESHOLD;
 use crate::service::runner::UserNotFoundBackoff;
 use crate::service::WritePermits;
 
@@ -309,6 +311,9 @@ impl KeyPass {
     ///
     /// Returns how the batch ended and, when it met one, the error after which reading must
     /// not go on now.
+    ///
+    /// Warns when the batch took more than [`SLOW_KEY_PASS_THRESHOLD`] under the permit,
+    /// however it ended.
     async fn index_under_write_permit(
         &self,
         key: &PlannedKey,
@@ -320,9 +325,12 @@ impl KeyPass {
         }
 
         let user_id = key.pk.z32();
+        let events_fetched = stream_events.len();
         let _permit = self.write_permits.acquire().await;
+        // Started with the permit in hand, so the wait behind other keys is not counted
+        let handling_started = Instant::now();
 
-        match self
+        let (outcome, stops_reading) = match self
             .index_batch_and_store_cursor(key, &user_id, stream_events, stop)
             .await
         {
@@ -335,7 +343,21 @@ impl KeyPass {
                 );
                 (KeyOutcome::Failed, None)
             }
+        };
+
+        let duration = handling_started.elapsed();
+        if duration > SLOW_KEY_PASS_THRESHOLD {
+            warn!(
+                %user_id, homeserver = %key.homeserver, action = "warn_slow_pass",
+                handling_secs = duration.as_secs(),
+                threshold_secs = SLOW_KEY_PASS_THRESHOLD.as_secs(),
+                events_fetched,
+                ?outcome,
+                "Handling the key's events took longer than the threshold; the pass was not stopped",
+            );
         }
+
+        (outcome, stops_reading)
     }
 
     /// Runs the events fetched for a single key through their checks and handlers, then

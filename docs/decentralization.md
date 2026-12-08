@@ -86,6 +86,14 @@ Each cycle logs one line, `Cycle ended`, with `keys_planned`, `keys_read`,
 `homeservers_marked_down`, `homeservers_came_back` and `duration_ms`. One more line
 names a HS when it is marked down, and one when its mark is removed.
 
+A warning with `action = "warn_slow_pass"` names a key whose events took more than 5
+minutes to handle, counted from the moment its pass held the write permit: the
+events request and the waits before the permit are not in it. Its fields are
+`user_id`, `homeserver`, `handling_secs`, `threshold_secs`, `events_fetched` and
+`outcome` (`Done`, `Partial` when a stop of the cycle cut the pass short, `Failed`).
+It is logged once, when the handling ends, and stops nothing: the pass runs to its
+end and the cycle keeps its budget.
+
 ### `hs_down_recheck_secs`
 
 > How long a HS the pool marked down stays out before its keys are planned again.
