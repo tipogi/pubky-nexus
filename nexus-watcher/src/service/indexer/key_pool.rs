@@ -59,6 +59,12 @@ use crate::service::{WritePermits, KEY_BASED_RUN_BUDGET, KEY_BASED_SLOW_RUN_MARG
 /// the keys handling events finish the event they are on and write their cursor, and the
 /// next cycle starts with the keys left. A spent budget is not a failure.
 ///
+/// A key's pass has a time limit of its own
+/// ([`KEY_PASS_TIME_LIMIT`](crate::service::constants::KEY_PASS_TIME_LIMIT)), counted from
+/// the moment it holds its write permit. A pass that spends it starts no further event,
+/// writes the cursor it reached and gives back its permit and its place in the pool. Its key
+/// is not among the keys left: it takes its usual place in the next cycle.
+///
 /// Order between two keys' events is not kept: a reply, tag or follow handled before its
 /// target goes to the retry queue as a missing dependency.
 pub(crate) struct KeyPool {
@@ -545,9 +551,10 @@ impl KeyPool {
     ///   the answer: the pass is woken and dropped.
     ///
     /// Once the key's events are being handled the pass is never left before it returns: a
-    /// stop of the cycle is read between two events, and a homeserver marked down
-    /// meanwhile does not cut it short. A `PUT` among them whose content the homeserver no
-    /// longer serves fails as that one event and goes to the retry queue.
+    /// stop of the cycle and the pass's time limit are read between two events, and a
+    /// homeserver marked down meanwhile does not cut it short. A `PUT` among them whose
+    /// content the homeserver no longer serves fails as that one event and goes to the retry
+    /// queue.
     ///
     /// An error that says the key's homeserver is failing
     /// ([`EventProcessorError::is_homeserver_failure`]) marks that homeserver down for the

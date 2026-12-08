@@ -86,13 +86,28 @@ Each cycle logs one line, `Cycle ended`, with `keys_planned`, `keys_read`,
 `homeservers_marked_down`, `homeservers_came_back` and `duration_ms`. One more line
 names a HS when it is marked down, and one when its mark is removed.
 
-A warning with `action = "warn_slow_pass"` names a key whose events took more than 5
-minutes to handle, counted from the moment its pass held the write permit: the
-events request and the waits before the permit are not in it. Its fields are
-`user_id`, `homeserver`, `handling_secs`, `threshold_secs`, `events_fetched` and
-`outcome` (`Done`, `Partial` when a stop of the cycle cut the pass short, `Failed`).
-It is logged once, when the handling ends, and stops nothing: the pass runs to its
-end and the cycle keeps its budget.
+**A key's pass has a time limit of its own:** 5 minutes of handling its events,
+counted from the moment the pass holds its write permit. The events request and the
+waits before the permit are not in it. The limit is read between two events, never
+before the first:
+
+- past it the pass starts no further event, writes the cursor of the last event it
+  handled and gives back its write permit and its place in the pool;
+- the event in progress is never cut, so a key holds its permit for the limit plus
+  one event;
+- the events left are read in the next cycle, where the key takes its usual place
+  in the order, not the first. It does not count as unfinished in the cycle's log
+  line.
+
+Nothing pauses such a key, and the cycle keeps its budget.
+
+A warning with `action = "warn_slow_pass"` names a key whose events took more than
+the limit to handle. Its fields are `user_id`, `homeserver`, `handling_secs`,
+`limit_secs`, `events_fetched` and `outcome`: `LimitSpent` when the limit stopped
+the pass, `Done` when its last event ended past the limit, `Failed` when the pass
+ended on an error. A pass past its limit that a stop of the cycle also reached is
+logged as `LimitSpent`, so `Partial` is rare in this line. It is logged once, when
+the handling ends.
 
 ### `hs_down_recheck_secs`
 

@@ -36,8 +36,8 @@ pub struct KeyBasedEventProcessor {
     /// requests the run keeps in flight on the homeserver.
     pub user_concurrency: usize,
 
-    /// The watcher's cap on database writers. A user takes one permit for their whole batch,
-    /// and only when it has events.
+    /// The watcher's cap on database writers. A user takes one permit for the events their
+    /// pass handles, and only when it has events.
     pub write_permits: WritePermits,
 
     pub event_handler: Arc<dyn EventHandler>,

@@ -23,8 +23,10 @@ pub const KEY_BASED_RUN_BUDGET: Duration = Duration::from_secs(8 * 60);
 /// makes two requests (its resource, then its `src` blob). Each request is bounded by
 /// `pubky_http_request_timeout_secs`, so this is three times its default (300 s)
 pub const KEY_BASED_SLOW_RUN_MARGIN: Duration = Duration::from_secs(3 * 300);
-/// How long a key's pass may take to handle its fetched events, counted from the moment it
-/// holds its write permit, before it is logged as slow. The pass is not stopped: the line
-/// only measures. It is the default `pubky_http_request_timeout_secs` (300 s), the longest
-/// one content request of the pass may wait.
-pub(crate) const SLOW_KEY_PASS_THRESHOLD: Duration = Duration::from_secs(5 * 60);
+/// How long a key's pass may handle its fetched events, counted from the moment it holds its
+/// write permit. Past it the pass starts no further event: it stores the cursor it reached,
+/// gives back its permit and is logged as slow, and the next cycle reads the events left.
+/// The event in progress is never cut, so a pass holds its permit for the limit plus one
+/// event. It is the default `pubky_http_request_timeout_secs` (300 s), the longest one
+/// content request of the pass may wait.
+pub(crate) const KEY_PASS_TIME_LIMIT: Duration = Duration::from_secs(5 * 60);

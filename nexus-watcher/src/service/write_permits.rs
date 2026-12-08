@@ -10,8 +10,8 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 /// [`WatcherConfig::write_permits`](nexus_common::WatcherConfig::write_permits).
 ///
 /// One is built per process and shared: a key-based run takes a permit for each user with
-/// new events, for the whole of their batch, and the retry processor one per event. The
-/// batch read of the primary homeserver takes none.
+/// new events, for the events their pass handles, and the retry processor one per event.
+/// The batch read of the primary homeserver takes none.
 #[derive(Debug, Clone)]
 pub struct WritePermits(Arc<Semaphore>);
 

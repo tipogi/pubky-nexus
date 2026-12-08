@@ -17,7 +17,7 @@ use crate::errors::EventProcessorError;
 use crate::events::retry::RetryScheduler;
 use crate::events::{Event, EventHandler};
 use crate::homeserver::{HomeserverClient, HsStreamEvent};
-use crate::service::constants::SLOW_KEY_PASS_THRESHOLD;
+use crate::service::constants::KEY_PASS_TIME_LIMIT;
 use crate::service::runner::UserNotFoundBackoff;
 use crate::service::WritePermits;
 
@@ -56,6 +56,9 @@ pub(super) enum KeyOutcome {
     /// The run stopped before the key's last fetched event. The cursor of the last event
     /// handled, if any, is stored.
     Partial,
+    /// The pass spent its time limit ([`KEY_PASS_TIME_LIMIT`]) before the key's last fetched
+    /// event. The cursor of the last event handled is stored.
+    LimitSpent,
     /// The homeserver does not know the key
     NotFound,
     /// The key's fetch or one of its events failed
@@ -63,9 +66,11 @@ pub(super) enum KeyOutcome {
 }
 
 impl KeyOutcome {
-    /// Whether the run is done with the key, so the next one need not start with it.
+    /// Whether the run is done with the key, so the next one need not start with it. A key
+    /// stopped by its time limit counts: it had its time and its cursor moved, so it takes
+    /// its usual place in the next plan.
     pub(super) fn is_finished(self) -> bool {
-        matches!(self, Self::Done | Self::NotFound)
+        matches!(self, Self::Done | Self::LimitSpent | Self::NotFound)
     }
 }
 
@@ -110,7 +115,8 @@ pub(super) async fn keys_with_cursors(
 }
 
 /// The keys of a run's plan that it left unfinished, as the IDs the next run starts with:
-/// the keys it never read, then the keys it cut short, each in their planned order.
+/// the keys it never read, then the keys it cut short, each in their planned order. A key
+/// whose pass was stopped by its time limit ([`KeyOutcome::LimitSpent`]) is not among them.
 ///
 /// Were the ones cut short first again, a few keys whose events are slow to handle would
 /// be in progress in every run, and the keys behind them would never start.
@@ -206,7 +212,8 @@ where
 /// A key's pass, whoever runs it: one `/events-stream` request to the key's homeserver, then,
 /// only with events, a write permit, the check that the key is still bound to that
 /// homeserver, the events handled in order, the cursor write, and the retry entries of
-/// failed events.
+/// failed events. Under the permit the pass has a time limit of its own
+/// ([`KEY_PASS_TIME_LIMIT`]), read between two events.
 ///
 /// It is bound to no homeserver: each call takes the homeserver from its [`PlannedKey`]. A
 /// run gives a key its pass in two steps, so that it decides itself what may leave a fetch
@@ -219,8 +226,8 @@ pub(super) struct KeyPass {
     /// Bounds execution time per key, preventing timeout and starvation.
     pub(super) limit: u16,
 
-    /// The watcher's cap on database writers. A key takes one permit for its whole batch,
-    /// and only when it has events.
+    /// The watcher's cap on database writers. A key takes one permit for the events it
+    /// handles in a pass, and only when it has events.
     pub(super) write_permits: WritePermits,
 
     pub(super) event_handler: Arc<dyn EventHandler>,
@@ -257,7 +264,8 @@ impl KeyPass {
     /// in [`PassEnd::stops_reading`]. Any other error is the key's alone and is logged.
     ///
     /// Once the key's events are being handled this is never left before it returns: a stop
-    /// is read from `stop` between two events.
+    /// is read from `stop` between two events, as is the pass's time limit
+    /// ([`KEY_PASS_TIME_LIMIT`]).
     pub(super) async fn settle(
         &self,
         key: &PlannedKey,
@@ -292,7 +300,7 @@ impl KeyPass {
         };
 
         match outcome {
-            KeyOutcome::Done | KeyOutcome::Partial => {
+            KeyOutcome::Done | KeyOutcome::Partial | KeyOutcome::LimitSpent => {
                 self.user_not_found_backoff.record_success(&key.pk).await
             }
             KeyOutcome::NotFound => self.user_not_found_backoff.record_failure(&key.pk).await,
@@ -305,15 +313,18 @@ impl KeyPass {
         }
     }
 
-    /// Indexes the events fetched for a single key, under one write permit for the whole
-    /// batch. A key with no new events, as most are, ends here without a permit and
-    /// without touching a database.
+    /// Indexes the events fetched for a single key, under one write permit. A key with no
+    /// new events, as most are, ends here without a permit and without touching a database.
+    ///
+    /// The permit is held for at most [`KEY_PASS_TIME_LIMIT`] plus the event in progress: past
+    /// the limit the batch is stopped between two events, and the permit is given back when
+    /// this returns.
     ///
     /// Returns how the batch ended and, when it met one, the error after which reading must
     /// not go on now.
     ///
-    /// Warns when the batch took more than [`SLOW_KEY_PASS_THRESHOLD`] under the permit,
-    /// however it ended.
+    /// Warns when the batch took more than [`KEY_PASS_TIME_LIMIT`] under the permit, however it
+    /// ended.
     async fn index_under_write_permit(
         &self,
         key: &PlannedKey,
@@ -331,7 +342,7 @@ impl KeyPass {
         let handling_started = Instant::now();
 
         let (outcome, stops_reading) = match self
-            .index_batch_and_store_cursor(key, &user_id, stream_events, stop)
+            .index_batch_and_store_cursor(key, &user_id, stream_events, handling_started, stop)
             .await
         {
             Ok(outcome) => (outcome, None),
@@ -346,14 +357,14 @@ impl KeyPass {
         };
 
         let duration = handling_started.elapsed();
-        if duration > SLOW_KEY_PASS_THRESHOLD {
+        if duration > KEY_PASS_TIME_LIMIT {
             warn!(
                 %user_id, homeserver = %key.homeserver, action = "warn_slow_pass",
                 handling_secs = duration.as_secs(),
-                threshold_secs = SLOW_KEY_PASS_THRESHOLD.as_secs(),
+                limit_secs = KEY_PASS_TIME_LIMIT.as_secs(),
                 events_fetched,
                 ?outcome,
-                "Handling the key's events took longer than the threshold; the pass was not stopped",
+                "Handling the key's events took longer than the time limit of a pass",
             );
         }
 
@@ -361,12 +372,14 @@ impl KeyPass {
     }
 
     /// Runs the events fetched for a single key through their checks and handlers, then
-    /// stores the cursor reached.
+    /// stores the cursor reached. `handling_started` is when the key took its write permit:
+    /// the clock of the pass's time limit.
     async fn index_batch_and_store_cursor(
         &self,
         key: &PlannedKey,
         user_id: &str,
         stream_events: Vec<HsStreamEvent>,
+        handling_started: Instant,
         stop: &StopSignal,
     ) -> Result<KeyOutcome, EventProcessorError> {
         let hs_id: &str = key.homeserver.as_ref();
@@ -391,7 +404,7 @@ impl KeyPass {
         }
 
         let (latest_cursor, result) = self
-            .process_key_events(key, user_id, stream_events, stop)
+            .process_key_events(key, user_id, stream_events, handling_started, stop)
             .await;
 
         if let Some(cursor_val) = latest_cursor {
@@ -413,7 +426,8 @@ impl KeyPass {
     /// indexed are rejected. The complete batch is validated before any handler runs.
     ///
     /// Returns the latest cursor that is safe to persist, plus the processing
-    /// result: whether the whole batch was handled, or `stop` cut it short. Cursor
+    /// result: whether the whole batch was handled, `stop` cut it short, or the pass spent
+    /// its time limit ([`KEY_PASS_TIME_LIMIT`], counted from `handling_started`). Cursor
     /// advancement is intentionally skipped for `UserIdMismatch` and handler errors so
     /// those events are fetched again on the next run.
     async fn process_key_events(
@@ -421,6 +435,7 @@ impl KeyPass {
         key: &PlannedKey,
         user_id: &str,
         stream_events: Vec<HsStreamEvent>,
+        handling_started: Instant,
         stop: &StopSignal,
     ) -> (Option<u64>, Result<KeyOutcome, EventProcessorError>) {
         let hs_id: &str = key.homeserver.as_ref();
@@ -446,7 +461,14 @@ impl KeyPass {
 
         let mut latest_cursor: Option<u64> = None;
 
-        for stream_event in stream_events {
+        for (position, stream_event) in stream_events.into_iter().enumerate() {
+            // The pass's time limit is read between two events, never before the first, so
+            // every pass handles at least one. It is read before the run's stop: a pass that
+            // spent it ends as stopped by it, whatever else stopped.
+            if position > 0 && handling_started.elapsed() > KEY_PASS_TIME_LIMIT {
+                return (latest_cursor, Ok(KeyOutcome::LimitSpent));
+            }
+
             if stop.is_set() {
                 debug!(%user_id, "Run stopped; leaving the rest of the batch to the next run");
                 return (latest_cursor, Ok(KeyOutcome::Partial));
