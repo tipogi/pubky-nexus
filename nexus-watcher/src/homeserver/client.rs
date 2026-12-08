@@ -8,6 +8,7 @@ use nexus_common::models::user::{pkdns_record_of, PkdnsHomeserverResolver, Pkdns
 use nexus_common::WatcherConfig;
 use opentelemetry::metrics::Counter;
 use opentelemetry::{global, KeyValue};
+use pubky::errors::RequestError;
 use pubky::{EventCursor, Method, Pubky, PubkyResource, PublicKey};
 use pubky_social_specs::PubkyId;
 use tracing::{error, trace, warn};
@@ -22,6 +23,15 @@ use crate::METER_NAME;
 
 /// Waits between the retries of a rate-limited `/events-stream` request.
 const USER_EVENTS_429_BACKOFF_SECS: [u64; 3] = [1, 2, 3];
+
+/// The largest event an `/events-stream` response may hold, so a homeserver cannot make a
+/// read hold events of any size. An event is its type, a `pubky://` URI whose path a
+/// homeserver caps at 972 bytes, a cursor and a content hash: about 1 KiB, far below this.
+const MAX_STREAM_EVENT_BYTES: usize = 64 * 1024;
+
+/// How the SDK's stream error starts when an event is over [`MAX_STREAM_EVENT_BYTES`]. The
+/// SDK (`pubky` 0.18) gives that error no type of its own.
+const SDK_EVENT_TOO_LARGE: &str = "SSE event exceeds the configured limit";
 
 /// Counter for events permanently rejected for exceeding a fetch size limit.
 static REJECTED: LazyLock<Counter<u64>> = LazyLock::new(|| {
@@ -198,6 +208,7 @@ impl PubkyHomeserverClient {
             .add_users(vec![(user, Some(EventCursor::new(cursor)))])
             .map_err(HsErrorKind::from_sdk)?
             .limit(limit)
+            .max_event_bytes(MAX_STREAM_EVENT_BYTES)
             .path("/pub/")
             .subscribe()
             .await
@@ -212,7 +223,8 @@ impl PubkyHomeserverClient {
 /// the connection open once it has sent them is not waited for; one that has already sent
 /// more than asked is logged, and the excess dropped. Pubky uses SSE framing regardless of
 /// `EventStreamBuilder::live()`, so a failure after the response headers arrives as a
-/// stream item, which fails the read as a transport error.
+/// stream item, which fails the read: as too large for an event over
+/// [`MAX_STREAM_EVENT_BYTES`], else as a transport error.
 async fn read_user_events<S>(
     stream: &mut S,
     limit: u16,
@@ -228,7 +240,7 @@ where
         let Some(result) = stream.next().await else {
             break;
         };
-        let event = result.map_err(HsErrorKind::transport)?;
+        let event = result.map_err(stream_failure)?;
         events.push(HsStreamEvent::from(event));
     }
 
@@ -245,6 +257,23 @@ where
     }
 
     Ok(events)
+}
+
+/// Classifies an error an `/events-stream` response gave in place of an event.
+fn stream_failure(error: pubky::Error) -> HsErrorKind {
+    let event_too_large = matches!(
+        &error,
+        pubky::Error::Request(RequestError::Validation { message })
+            if message.starts_with(SDK_EVENT_TOO_LARGE)
+    );
+    if !event_too_large {
+        return HsErrorKind::transport(error);
+    }
+
+    // The SDK stops reading the event at the cap, so all that is known of its size is
+    // that it is over it
+    let max = MAX_STREAM_EVENT_BYTES as u64;
+    HsErrorKind::TooLarge { got: max + 1, max }
 }
 
 #[async_trait::async_trait]
@@ -862,6 +891,28 @@ mod tests {
             .unwrap_err();
 
         assert!(matches!(kind, HsErrorKind::Transport(_)), "{kind:?}");
+    }
+
+    /// An event over the size cap fails the read as too large, in the error the SDK ends
+    /// the stream with.
+    #[tokio::test]
+    async fn user_event_over_the_size_cap_fails_the_read_as_too_large() {
+        let error = pubky::Error::from(RequestError::Validation {
+            message: format!(
+                "SSE event exceeds the configured limit of {MAX_STREAM_EVENT_BYTES} bytes"
+            ),
+        });
+        let user = pubky::Keypair::random().public_key();
+        let mut stream = futures::stream::iter([stream_event(1), Err(error)]);
+
+        let kind = read_user_events(&mut stream, 10, &hs_id(), &user)
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(kind, HsErrorKind::TooLarge { max, .. } if max == MAX_STREAM_EVENT_BYTES as u64),
+            "{kind:?}"
+        );
     }
 
     // --- user_events_with ---

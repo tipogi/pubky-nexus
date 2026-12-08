@@ -16,7 +16,7 @@ use super::RetryEvent;
 use super::RetryScheduler;
 use crate::events::{confirm_flip, is_flip, EventHandler, SkipReason};
 use crate::service::indexer::{run_on_own_task, RunError, RunOutcome};
-use crate::service::SLOW_RUN_THRESHOLD;
+use crate::service::{WritePermits, SLOW_RUN_THRESHOLD};
 
 /// Maximum number of retry events to fetch per batch to avoid memory spikes
 const RETRY_BATCH_SIZE: usize = 100;
@@ -33,6 +33,8 @@ pub struct RetryProcessor {
     /// Persistence backend for retry events. Production wiring uses
     /// [`RedisRetryStore`]; tests swap in an in-memory store for isolation.
     pub store: Arc<dyn RetryStore>,
+    /// The watcher's cap on database writers. A run takes one permit per entry it retries.
+    pub write_permits: WritePermits,
 }
 
 impl RetryProcessor {
@@ -70,15 +72,18 @@ impl RetryProcessor {
                     return Ok(RunOutcome::Completed);
                 }
 
+                let _permit = self.write_permits.acquire().await;
                 self.process_retry_event(&index_key, retry_event).await?;
             }
         }
     }
 
-    /// Creates a processor retrying events from the Redis queue through `event_handler`
+    /// Creates a processor retrying events from the Redis queue through `event_handler`,
+    /// each under one of `write_permits`
     pub fn new(
         config: &WatcherConfig,
         event_handler: Arc<dyn EventHandler>,
+        write_permits: WritePermits,
         shutdown_rx: Receiver<bool>,
     ) -> Self {
         let store: Arc<dyn RetryStore> = Arc::new(RedisRetryStore::new());
@@ -87,6 +92,7 @@ impl RetryProcessor {
             shutdown_rx,
             config: config.retry.clone(),
             store,
+            write_permits,
         }
     }
 
@@ -531,6 +537,7 @@ mod tests {
             shutdown_rx,
             config: EventRetryConfig::default(),
             store: store.clone(),
+            write_permits: WritePermits::new(1),
         });
 
         processor
@@ -664,6 +671,7 @@ mod tests {
             shutdown_rx,
             config,
             store: store.clone(),
+            write_permits: WritePermits::new(1),
         });
 
         processor.run_internal().await?;

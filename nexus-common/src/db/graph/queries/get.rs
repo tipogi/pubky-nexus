@@ -939,6 +939,63 @@ pub fn get_all_homeservers_with_active_users() -> Query {
     )
 }
 
+/// The plan of a watcher cycle that reads keys from one pool: every user with a `HOSTED_BY`
+/// binding that is not stale, grouped by the homeserver they are hosted on. One row per
+/// homeserver, with `homeserver_id`, its `user_ids`, and `was_down`: whether the node
+/// carries a `down_until` that has passed, a mark the cycle removes once the homeserver
+/// answers.
+///
+/// Left out:
+/// - the homeservers in `hs_blacklist`;
+/// - the homeservers marked down: a `down_until` (see
+///   [`put::set_homeserver_down_until`](super::put::set_homeserver_down_until)) still in
+///   the future. A node without the property is up;
+/// - the homeservers outside the trust selection: the first `external_hs_limit` homeservers
+///   in the order of [`get_all_homeservers_with_active_users`] (aggregate hosted trust, then
+///   active users, ties in no particular order, for the reasons given there). The primary
+///   homeserver `primary_hs_id` is always selected, comes first and takes no slot of that
+///   limit. Neither does a homeserver left out above: the next one in the order takes its
+///   slot.
+///
+/// Deleted users count, as in [`get_active_users_by_homeserver`]: only their signed record
+/// takes them off the read list.
+pub fn get_keys_by_selected_homeserver(
+    primary_hs_id: &str,
+    external_hs_limit: usize,
+    hs_blacklist: &[String],
+) -> Query {
+    // A limit past `i64::MAX` is no limit; cast as is, it would be a negative slice bound,
+    // which counts from the end of the list
+    let external_hs_limit = i64::try_from(external_hs_limit).unwrap_or(i64::MAX);
+
+    Query::new(
+        "get_keys_by_selected_homeserver",
+        "MATCH (u:User)-[r:HOSTED_BY]->(hs:Homeserver)
+        WHERE NOT coalesce(r.stale, false)
+          AND NOT hs.id IN $hs_blacklist
+          AND coalesce(hs.down_until, 0) <= timestamp()
+        WITH hs.id AS homeserver_id,
+             hs.down_until IS NOT NULL AS was_down,
+             collect(u.id) AS user_ids,
+             sum(coalesce(u.trust, 0.0)) AS hosted_trust,
+             count(u) AS active_users
+        ORDER BY hosted_trust DESC, active_users DESC
+        WITH collect({
+            homeserver_id: homeserver_id, was_down: was_down, user_ids: user_ids
+        }) AS homeservers
+        WITH [h IN homeservers WHERE h.homeserver_id = $primary_hs_id] AS primary,
+             [h IN homeservers WHERE h.homeserver_id <> $primary_hs_id][0..$external_hs_limit]
+                AS external
+        UNWIND primary + external AS h
+        RETURN h.homeserver_id AS homeserver_id,
+               h.was_down AS was_down,
+               h.user_ids AS user_ids",
+    )
+    .param("primary_hs_id", primary_hs_id.to_string())
+    .param("external_hs_limit", external_hs_limit)
+    .param("hs_blacklist", hs_blacklist.to_vec())
+}
+
 /// Retrieves user IDs whose homeserver mapping is stale
 /// (`resolved_at` is older than `ttl_ms`) or missing (no `HOSTED_BY` edge).
 ///

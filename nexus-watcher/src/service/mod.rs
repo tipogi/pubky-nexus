@@ -4,22 +4,29 @@ pub mod runner;
 pub mod stats;
 mod task_runner;
 pub mod user_hs_resolver;
+mod write_permits;
 
 /// Module exports
 pub use constants::{
     KEY_BASED_RUN_BUDGET, KEY_BASED_SLOW_RUN_MARGIN, SLOW_RUN_THRESHOLD, WATCHER_CONFIG_FILE_NAME,
 };
+use indexer::KeyPool;
 pub use indexer::{
     HsEventProcessor, KeyBasedEventProcessor, RunError, RunOutcome, TEventProcessor,
 };
-pub use runner::{HsEventProcessorRunner, KeyBasedEventProcessorRunner, TEventProcessorRunner};
+pub use runner::{
+    primary_runner, HsEventProcessorRunner, KeyBasedEventProcessorRunner, PrimaryKeyBasedRunner,
+    TEventProcessorRunner,
+};
 pub(crate) use task_runner::{run_periodic_tasks, PeriodicTask};
 pub use user_hs_resolver::UserHsResolverRunner;
+pub use write_permits::{WritePermit, WritePermits};
 
 use crate::events::retry::{RetryProcessor, RetryScheduler};
 use crate::events::{DefaultEventHandler, EventHandler};
 use crate::homeserver::{HomeserverClient, PubkyHomeserverClient};
 use crate::service::constants::DEFAULT_WATCHER_CONFIG_TOML;
+use crate::service::indexer::HsMapping;
 use crate::service::task_runner::task_results_into_result;
 use crate::NexusWatcherBuilder;
 use nexus_common::db::PubkyConnector;
@@ -30,7 +37,7 @@ use nexus_common::WatcherConfig;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::watch::Receiver;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 pub struct NexusWatcher {}
 
@@ -64,26 +71,33 @@ impl NexusWatcher {
 
     /// Starts the Nexus Watcher with parallel periodic task loops.
     ///
-    /// Currently runs four tasks, each on its own tick interval:
-    /// 1. **Primary homeserver** ([`WatcherConfig::primary_hs_monitoring_interval_ms`]).
-    /// 2. **External homeservers** ([`WatcherConfig::external_hs_monitoring_interval_ms`]).
-    /// 3. **User HS resolver** ([`WatcherConfig::hs_resolver_interval_ms`]).
-    /// 4. **Retry processor** ([`WatcherConfig::retry_processor_interval_ms`]).
+    /// Currently runs three tasks, each on its own tick interval:
+    /// 1. **Indexing** ([`WatcherConfig::primary_hs_monitoring_interval_ms`]): the
+    ///    `KeyPool`, which reads every bound key on the homeserver it is hosted on, the
+    ///    primary's keys as any other's. Each tick is one cycle.
+    /// 2. **User HS resolver** ([`WatcherConfig::hs_resolver_interval_ms`]).
+    /// 3. **Retry processor** ([`WatcherConfig::retry_processor_interval_ms`]).
     ///
     /// All tasks listen for the shutdown signal to exit gracefully. If any task panics,
     /// an internal cancellation signal is sent so that sibling tasks can finish their
     /// current iteration and exit.
     ///
+    /// The batch read of the primary homeserver and the per-homeserver runners
+    /// ([`primary_runner`], [`KeyBasedEventProcessorRunner`]) are not started: their code
+    /// and config fields are left in place, unused here.
+    ///
     /// The tasks share one [`HomeserverClient`], one event handler and one retry scheduler.
+    /// The pool and the retry processor also share one [`WritePermits`], the cap on how
+    /// many of their keys and events are written at once.
     ///
     /// Expects [`PubkyConnector`] to be initialised.
     pub async fn start(shutdown_rx: Receiver<bool>, config: WatcherConfig) -> Result<(), DynError> {
         debug!(?config, "Running NexusWatcher with ");
 
         Homeserver::persist_if_unknown(config.homeserver.clone()).await?;
+        warn_of_indexing_by_key(&config).await?;
 
-        let primary_hs_monitoring_interval_ms = config.primary_hs_monitoring_interval_ms;
-        let external_hs_monitoring_interval_ms = config.external_hs_monitoring_interval_ms;
+        let indexing_interval_ms = config.primary_hs_monitoring_interval_ms;
         let hs_resolver_interval_ms = config.hs_resolver_interval_ms;
         let retry_processor_interval_ms = config.retry_processor_interval_ms;
 
@@ -94,19 +108,14 @@ impl NexusWatcher {
         let event_handler: Arc<dyn EventHandler> =
             Arc::new(DefaultEventHandler::from_config(&config, client.clone()));
         let retry_scheduler = Arc::new(RetryScheduler::from_config(&config));
+        let write_permits = WritePermits::from_config(&config);
 
-        let hs_runner = Arc::new(HsEventProcessorRunner::new(
-            &config,
-            client.clone(),
-            event_handler.clone(),
-            retry_scheduler.clone(),
-            shutdown_rx.clone(),
-        ));
-        let key_based_runner = Arc::new(KeyBasedEventProcessorRunner::new(
+        let key_pool = Arc::new(KeyPool::new(
             &config,
             client.clone(),
             event_handler.clone(),
             retry_scheduler,
+            write_permits.clone(),
             shutdown_rx.clone(),
         ));
         let user_hs_resolver_runner = Arc::new(UserHsResolverRunner::from_config(
@@ -119,26 +128,15 @@ impl NexusWatcher {
         let retry_processor = Arc::new(RetryProcessor::new(
             &config,
             event_handler,
+            write_permits,
             shutdown_rx.clone(),
         ));
 
         let tasks = vec![
-            PeriodicTask::new(
-                "primary-homeserver",
-                primary_hs_monitoring_interval_ms,
-                move || {
-                    let runner = hs_runner.clone();
-                    async move { runner.run().await.map(|_| ()) }
-                },
-            ),
-            PeriodicTask::new(
-                "external-homeservers",
-                external_hs_monitoring_interval_ms,
-                move || {
-                    let runner = key_based_runner.clone();
-                    async move { runner.run().await.map(|_| ()) }
-                },
-            ),
+            PeriodicTask::new("indexing", indexing_interval_ms, move || {
+                let pool = key_pool.clone();
+                async move { pool.run().await.map_err(DynError::from) }
+            }),
             PeriodicTask::new("user-hs-resolver", hs_resolver_interval_ms, move || {
                 let runner = user_hs_resolver_runner.clone();
                 async move { runner.run().await }
@@ -154,6 +152,33 @@ impl NexusWatcher {
         info!("Nexus Watcher shut down gracefully");
         task_results_into_result(task_results)
     }
+}
+
+/// Warns at start of what indexing from the pool of keys does to a deployment that read the
+/// primary through its batch feed, while no migration seeds the per-key cursors, and of a
+/// moderator the pool does not read.
+async fn warn_of_indexing_by_key(config: &WatcherConfig) -> Result<(), DynError> {
+    warn!(
+        homeserver = %config.homeserver,
+        "Indexing from one pool of keys: only keys bound to a homeserver are read, each on \
+         its own homeserver and from its own cursor, the primary's included. \
+         primary_indexing, primary_user_concurrency, external_user_concurrency and \
+         external_hs_monitoring_interval_ms are not read. A key with no stored cursor is \
+         read from its first event: on a deployment that read the primary through its batch \
+         feed, old follows and tags notify again and their lines are appended to /v0/events \
+         a second time",
+    );
+
+    let moderator = HsMapping::stored(&config.moderation_id, &config.homeserver).await?;
+    if moderator.is_none() {
+        warn!(
+            moderation_id = %config.moderation_id,
+            "The moderator has no homeserver binding, so their tags are not read and nothing \
+             is taken down until their key is ingested",
+        );
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]

@@ -1,9 +1,13 @@
 mod homeserver;
 mod key_based;
+mod key_pass;
+mod key_pool;
+mod stop_signal;
 
 pub use homeserver::HsEventProcessor;
 pub(crate) use homeserver::HsMapping;
 pub use key_based::KeyBasedEventProcessor;
+pub(crate) use key_pool::KeyPool;
 
 use std::{fmt::Display, future::Future, sync::Arc, time::Duration};
 
@@ -145,34 +149,7 @@ pub trait TEventProcessor: Send + Sync + 'static {
         event: &Event,
         error: EventProcessorError,
     ) -> Result<(), EventProcessorError> {
-        if error.should_not_retry_now() {
-            warn!(error = %error, "Got should-not-retry-now error, stopping batch");
-            return Err(error);
-        }
-
-        if !RetryScheduler::should_enqueue_related_event(&error) {
-            // No flip is dropped here: its step runs before the fetch and every failure of it
-            // is queued, so a `social/v1` profile PUT that is 404 or invalid is a `v1` user's
-            // own edit.
-            debug!(
-                event.uri = %event.uri,
-                error = %error,
-                "Error not worth retrying, skipping event"
-            );
-            return Ok(());
-        }
-
-        let Some(scheduler) = self.retry_scheduler() else {
-            return Ok(());
-        };
-
-        let homeserver_id = self.homeserver_id();
-        if error.is_missing_dependency() {
-            scheduler.queue_missing_dep(event, homeserver_id).await
-        } else {
-            warn!(error = %error, "Transient error, queuing event for retry");
-            scheduler.queue_transient(event, homeserver_id).await
-        }
+        settle_event_error(event, error, self.homeserver_id(), self.retry_scheduler()).await
     }
 
     /// Decides whether the given event should be processed by this processor.
@@ -217,22 +194,119 @@ pub trait TEventProcessor: Send + Sync + 'static {
             }
         }
 
-        // The handler stores the line with the key of the homeserver the event was read from.
-        if let Err(e) = self
-            .event_handler()
-            .handle(event, self.homeserver_id())
-            .await
-        {
-            span.record("otel.status_code", "ERROR");
-            span.record("otel.status_message", tracing::field::display(&e));
-
+        let handled =
+            handle_recording_status(event, self.homeserver_id(), self.event_handler().as_ref())
+                .await;
+        if let Err(e) = handled {
             self.handle_error(event, e).await?;
-        } else {
-            span.record("otel.status_code", "OK");
         }
 
         Ok(())
     }
+}
+
+/// Settles the failure of `event`, read from the homeserver `homeserver_id`: what
+/// [`TEventProcessor::handle_error`] does, for any caller that knows the homeserver an event
+/// was read from.
+///
+/// Returns:
+/// - `Ok(())` - Continue processing the batch (errors not worth retrying are dropped, the
+///   rest are queued for retry, with `homeserver_id` as their origin homeserver). Without a
+///   `retry_scheduler` a retryable failure is dropped too.
+/// - `Err(e)` - Stop processing and return error (for errors that should not be retried right now)
+pub(crate) async fn settle_event_error(
+    event: &Event,
+    error: EventProcessorError,
+    homeserver_id: &PubkyId,
+    retry_scheduler: Option<&Arc<RetryScheduler>>,
+) -> Result<(), EventProcessorError> {
+    if error.should_not_retry_now() {
+        warn!(error = %error, "Got should-not-retry-now error, stopping batch");
+        return Err(error);
+    }
+
+    if !RetryScheduler::should_enqueue_related_event(&error) {
+        // No flip is dropped here: its step runs before the fetch and every failure of it
+        // is queued, so a `social/v1` profile PUT that is 404 or invalid is a `v1` user's
+        // own edit.
+        debug!(
+            event.uri = %event.uri,
+            error = %error,
+            "Error not worth retrying, skipping event"
+        );
+        return Ok(());
+    }
+
+    let Some(scheduler) = retry_scheduler else {
+        return Ok(());
+    };
+
+    if error.is_missing_dependency() {
+        scheduler.queue_missing_dep(event, homeserver_id).await
+    } else {
+        warn!(error = %error, "Transient error, queuing event for retry");
+        scheduler.queue_transient(event, homeserver_id).await
+    }
+}
+
+/// Hands `event`, read from the homeserver `homeserver_id`, to `event_handler`, and settles a
+/// failure with [`settle_event_error`].
+///
+/// What [`TEventProcessor::handle_event`] does for a processor bound to one homeserver, for a
+/// caller whose events come from the homeserver of each key it reads. The handler stores the
+/// line with that homeserver's key, fetches content from it, and a retry entry carries it as
+/// origin.
+#[tracing::instrument(
+    name = "event.process",
+    skip_all,
+    fields(
+        event.resource = %event.target.resource_name(),
+        event.uri = %event.uri,
+        event.r#type = %event.event_type,
+        event.user_id = %event.target.user_id(),
+        event.resource_id = event.target.resource_id(),
+        otel.status_code = tracing::field::Empty,
+        otel.status_message = tracing::field::Empty,
+    )
+)]
+pub(crate) async fn handle_event_read_from(
+    event: &Event,
+    homeserver_id: &PubkyId,
+    event_handler: &dyn EventHandler,
+    retry_scheduler: &Arc<RetryScheduler>,
+) -> Result<(), EventProcessorError> {
+    let handled = handle_recording_status(event, homeserver_id, event_handler).await;
+    if let Err(e) = handled {
+        settle_event_error(event, e, homeserver_id, Some(retry_scheduler)).await?;
+    }
+
+    Ok(())
+}
+
+/// Hands `event` to `event_handler` as read from the homeserver `homeserver_id`, and records
+/// on the current span, the event's `event.process`, whether it was handled. The handler's
+/// error is returned for the caller to settle.
+///
+/// The handler stores the line with the key of the homeserver the event was read from.
+async fn handle_recording_status(
+    event: &Event,
+    homeserver_id: &PubkyId,
+    event_handler: &dyn EventHandler,
+) -> Result<(), EventProcessorError> {
+    let handled = event_handler.handle(event, homeserver_id).await;
+
+    let span = tracing::Span::current();
+    match &handled {
+        Ok(()) => {
+            span.record("otel.status_code", "OK");
+        }
+        Err(e) => {
+            span.record("otel.status_code", "ERROR");
+            span.record("otel.status_message", tracing::field::display(e));
+        }
+    }
+
+    handled
 }
 
 /// Runs `run_internal`, a run of the processor `instance_name`, on its own task, and waits for

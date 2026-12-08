@@ -3,49 +3,64 @@ use std::collections::HashMap;
 use pubky::{EventCursor, PublicKey};
 use tokio::sync::Mutex;
 
-/// Where each homeserver's last run stopped at its budget, so the next run starts from there
-/// and every user is reached in turn, however long a full pass over the homeserver takes.
+/// The users each homeserver's last run left unfinished, so the next run starts with them and
+/// every user is reached, however long a full pass over the homeserver takes and however
+/// many users a run has in progress at once.
 ///
 /// Kept in memory only: after a restart, each homeserver starts again from its first user.
 #[derive(Default)]
 pub struct UserResumePoints {
-    /// The user each homeserver's next run starts from, by HS ID.
-    inner: Mutex<HashMap<String, String>>,
+    /// The users each homeserver's last run did not finish, by HS ID, in the order its next
+    /// run takes them.
+    inner: Mutex<HashMap<String, Vec<String>>>,
 }
 
 impl UserResumePoints {
-    /// Orders `users` by key, starting from the homeserver's resume point and wrapping around.
-    /// If the user at the resume point has left the homeserver, the run starts from the next
-    /// user in key order.
+    /// Orders `users` for a run: first the users the homeserver's last run left unfinished,
+    /// in the order it recorded them, then the others by key. A user left unfinished who is
+    /// no longer among `users` is passed over.
     pub async fn order(&self, hs_id: &str, users: &mut [(PublicKey, EventCursor)]) {
-        users.sort_by_cached_key(|(user_pk, _)| user_pk.z32());
-        let Some(resume_at) = self.inner.lock().await.get(hs_id).cloned() else {
-            return;
-        };
-        let start = users.partition_point(|(user_pk, _)| user_pk.z32() < resume_at);
-        users.rotate_left(start);
+        let inner = self.inner.lock().await;
+        let unfinished = inner.get(hs_id).map(Vec::as_slice).unwrap_or_default();
+
+        order_unfinished_first(unfinished, users, |(user_pk, _)| user_pk);
     }
 
-    /// Records that the homeserver's run stopped after `users[index]`, with `users` in the turn
-    /// order [`Self::order`] gave. The next run starts from the user after it, wrapping around.
-    pub async fn record_stop_after(
-        &self,
-        hs_id: &str,
-        users: &[(PublicKey, EventCursor)],
-        index: usize,
-    ) {
-        let (next_user_pk, _) = &users[(index + 1) % users.len()];
-        self.inner
-            .lock()
-            .await
-            .insert(hs_id.to_string(), next_user_pk.z32());
+    /// Records the users the homeserver's run did not finish, in the order its next run
+    /// takes them: the run puts the users it never read before the ones it cut short, so
+    /// no user it cut short keeps the others waiting. None means the run finished every
+    /// user, and the next one starts from the first.
+    pub async fn record_unfinished(&self, hs_id: &str, unfinished: Vec<String>) {
+        let mut inner = self.inner.lock().await;
+        if unfinished.is_empty() {
+            inner.remove(hs_id);
+        } else {
+            inner.insert(hs_id.to_string(), unfinished);
+        }
     }
+}
 
-    /// Records that the homeserver's run reached all its users, so the next run starts from
-    /// the first.
-    pub async fn record_full_pass(&self, hs_id: &str) {
-        self.inner.lock().await.remove(hs_id);
-    }
+/// Orders `keys` for a run: first the ones named in `unfinished`, in its order, then the
+/// others by key. An entry of `unfinished` that is no longer among `keys` is passed over.
+pub(crate) fn order_unfinished_first<T>(
+    unfinished: &[String],
+    keys: &mut [T],
+    pk_of: impl Fn(&T) -> &PublicKey,
+) {
+    let position_of: HashMap<&str, usize> = unfinished
+        .iter()
+        .enumerate()
+        .map(|(position, user_id)| (user_id.as_str(), position))
+        .collect();
+
+    keys.sort_by_cached_key(|key| {
+        let user_id = pk_of(key).z32();
+        let position = position_of
+            .get(user_id.as_str())
+            .copied()
+            .unwrap_or(usize::MAX);
+        (position, user_id)
+    });
 }
 
 #[cfg(test)]
@@ -67,7 +82,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn starts_from_the_first_user_without_a_resume_point() {
+    async fn starts_from_the_first_user_without_unfinished_users() {
         let sorted = sorted_users(3);
         let mut users = sorted.clone();
         users.reverse();
@@ -78,51 +93,57 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn starts_after_the_user_the_last_run_stopped_at_and_wraps_around() {
-        let sorted = sorted_users(3);
+    async fn starts_with_the_unfinished_users_in_the_order_they_were_left() {
+        let sorted = keys(&sorted_users(4));
         let points = UserResumePoints::default();
-        points.record_stop_after("hs", &sorted, 0).await;
+        points
+            .record_unfinished("hs", vec![sorted[3].clone(), sorted[1].clone()])
+            .await;
 
-        let mut users = sorted.clone();
+        let mut users = sorted_users_of(&sorted);
         points.order("hs", &mut users).await;
-        let expected = [&sorted[1], &sorted[2], &sorted[0]].map(|(user_pk, _)| user_pk.z32());
-        assert_eq!(keys(&users), expected);
 
-        // Stopped on the last user of the turn: the next turn starts where this one did
-        points.record_stop_after("hs", &users, 2).await;
-        let mut next = sorted.clone();
-        points.order("hs", &mut next).await;
-        assert_eq!(keys(&next), expected);
-
-        points.record_stop_after("hs", &users, 0).await;
-        let mut next = sorted.clone();
-        points.order("hs", &mut next).await;
-        assert_eq!(keys(&next)[0], sorted[2].0.z32());
+        let expected = [&sorted[3], &sorted[1], &sorted[0], &sorted[2]];
+        assert_eq!(keys(&users).iter().collect::<Vec<_>>(), expected);
     }
 
     #[tokio::test]
-    async fn starts_from_the_next_user_when_the_resume_user_left() {
-        let sorted = sorted_users(3);
+    async fn passes_over_an_unfinished_user_who_left() {
+        let sorted = keys(&sorted_users(3));
         let points = UserResumePoints::default();
-        points.record_stop_after("hs", &sorted, 0).await;
+        points
+            .record_unfinished("hs", vec![sorted[1].clone(), sorted[2].clone()])
+            .await;
 
-        let mut users = vec![sorted[0].clone(), sorted[2].clone()];
+        let mut users = sorted_users_of(&[sorted[0].clone(), sorted[2].clone()]);
         points.order("hs", &mut users).await;
 
-        let expected = [&sorted[2], &sorted[0]].map(|(user_pk, _)| user_pk.z32());
-        assert_eq!(keys(&users), expected);
+        assert_eq!(
+            keys(&users).iter().collect::<Vec<_>>(),
+            [&sorted[2], &sorted[0]]
+        );
     }
 
     #[tokio::test]
-    async fn a_full_pass_starts_the_next_run_from_the_first_user() {
-        let sorted = sorted_users(3);
+    async fn a_run_that_finishes_every_user_starts_the_next_from_the_first_user() {
+        let sorted = keys(&sorted_users(3));
         let points = UserResumePoints::default();
-        points.record_stop_after("hs", &sorted, 1).await;
-        points.record_full_pass("hs").await;
+        points
+            .record_unfinished("hs", vec![sorted[1].clone()])
+            .await;
+        points.record_unfinished("hs", Vec::new()).await;
 
-        let mut users = sorted.clone();
+        let mut users = sorted_users_of(&sorted);
         points.order("hs", &mut users).await;
 
-        assert_eq!(keys(&users), keys(&sorted));
+        assert_eq!(keys(&users), sorted);
+    }
+
+    /// The users with the given keys, in the order given.
+    fn sorted_users_of(user_ids: &[String]) -> Vec<(PublicKey, EventCursor)> {
+        user_ids
+            .iter()
+            .map(|user_id| (user_id.parse().unwrap(), EventCursor::new(0)))
+            .collect()
     }
 }

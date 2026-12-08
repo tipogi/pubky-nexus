@@ -27,6 +27,11 @@ impl HsBlacklist {
     pub fn is_blacklisted(&self, hs_id: &str) -> bool {
         self.0.iter().any(|pk| pk.as_ref() == hs_id)
     }
+
+    /// The blacklisted homeserver IDs, for a graph query that leaves them out.
+    pub fn ids(&self) -> Vec<String> {
+        self.0.iter().map(|pk| pk.to_string()).collect()
+    }
 }
 
 /// Represents a homeserver with its public key, URL, and cursor.
@@ -90,6 +95,20 @@ impl Homeserver {
     /// Stores this homeserver in the graph.
     pub async fn put_to_graph(&self) -> GraphResult<()> {
         let query = queries::put::create_homeserver(&self.id);
+        exec_single_row(query).await
+    }
+
+    /// Marks the homeserver `id` down in the graph for `pause_ms` from now. Until then no
+    /// cycle of the watcher's pool plans its keys.
+    pub async fn set_down_until(id: &str, pause_ms: u64) -> GraphResult<()> {
+        let query = queries::put::set_homeserver_down_until(id, pause_ms);
+        exec_single_row(query).await
+    }
+
+    /// Removes the down mark of the homeserver `id` from the graph: see
+    /// [`Self::set_down_until`].
+    pub async fn remove_down_until(id: &str) -> GraphResult<()> {
+        let query = queries::put::remove_homeserver_down_until(id);
         exec_single_row(query).await
     }
 

@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use pubky::PublicKey;
 use tokio::sync::Mutex;
+use tracing::debug;
 
 /// Upper bound on how many consecutive runs a user can be skipped after repeated 404s.
 const MAX_FAILURES: u32 = 10;
@@ -27,12 +28,16 @@ struct BackoffEntry {
 
 impl UserNotFoundBackoff {
     /// Consumes one unit of the user's pending skip budget, returning `true` if
-    /// the user should be skipped this run.
+    /// the user should be skipped this run. Logs the skip.
     pub async fn consume_skip(&self, user_pk: &PublicKey) -> bool {
         let mut map = self.inner.lock().await;
         match map.get_mut(user_pk) {
             Some(entry) if entry.skips_remaining > 0 => {
                 entry.skips_remaining -= 1;
+                debug!(
+                    user_id = %user_pk.z32(), action = "skip_user",
+                    "Skipping user due to prior 404 (NotFound404) backoff",
+                );
                 true
             }
             _ => false,

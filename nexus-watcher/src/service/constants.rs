@@ -14,9 +14,19 @@ pub const SLOW_RUN_THRESHOLD: Duration = Duration::from_secs(3_600);
 /// not need more than this, so a run that spends it backs the homeserver off like a failure,
 /// doubling up to `max_backoff_secs`: one whose pass keeps needing more gets one budget per
 /// `max_backoff_secs` (1 h by default).
+///
+/// A key-based run of the primary homeserver has the same budget, without the backoff: its
+/// next tick goes on with the users the run left.
 pub const KEY_BASED_RUN_BUDGET: Duration = Duration::from_secs(8 * 60);
 /// How far past its budget an external homeserver's run may go before it is logged as slow.
 /// A run overshoots its budget by the events fetch and the event in progress, and a file event
 /// makes two requests (its resource, then its `src` blob). Each request is bounded by
 /// `pubky_http_request_timeout_secs`, so this is three times its default (300 s)
 pub const KEY_BASED_SLOW_RUN_MARGIN: Duration = Duration::from_secs(3 * 300);
+/// How long a key's pass may handle its fetched events, counted from the moment it holds its
+/// write permit. Past it the pass starts no further event: it stores the cursor it reached,
+/// gives back its permit and is logged as slow, and the next cycle reads the events left.
+/// The event in progress is never cut, so a pass holds its permit for the limit plus one
+/// event. It is the default `pubky_http_request_timeout_secs` (300 s), the longest one
+/// content request of the pass may wait.
+pub(crate) const KEY_PASS_TIME_LIMIT: Duration = Duration::from_secs(5 * 60);
