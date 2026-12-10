@@ -1,3 +1,4 @@
+mod cycle_tail;
 mod homeserver;
 mod key_based;
 mod key_pass;

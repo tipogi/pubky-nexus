@@ -30,3 +30,9 @@ pub const KEY_BASED_SLOW_RUN_MARGIN: Duration = Duration::from_secs(3 * 300);
 /// event. It is the default `pubky_http_request_timeout_secs` (300 s), the longest one
 /// content request of the pass may wait.
 pub(crate) const KEY_PASS_TIME_LIMIT: Duration = Duration::from_secs(5 * 60);
+/// How long a key of the pool waits for its `/events-stream` answer before it may give the
+/// request up at the end of a cycle, once every other pass of the cycle has ended and no key
+/// is left to start. The key is left unread and comes first in the next cycle, and no
+/// homeserver is marked down for it. An answer of at most `key_based_events_limit` events
+/// takes well under a second, so a request this old is hung, not slow.
+pub(crate) const UNANSWERED_REQUEST_FLOOR: Duration = Duration::from_secs(10);

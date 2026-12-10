@@ -13,6 +13,7 @@ use tokio::sync::{Mutex, Semaphore, SemaphorePermit};
 use tokio::time::Instant;
 use tracing::{debug, error, info, warn};
 
+use super::cycle_tail::CycleTail;
 use super::key_pass::{
     keys_with_cursors, run_passes, unfinished_keys, KeyOutcome, KeyPass, PlannedKey,
     StopsRunOnPanic,
@@ -43,8 +44,11 @@ use crate::service::{WritePermits, KEY_BASED_RUN_BUDGET, KEY_BASED_SLOW_RUN_MARG
 /// 4. **A homeserver fails.** The homeserver is marked down for the cycle
 ///    ([`CycleHomeserver::mark_down`]) and only its keys leave it: see [`Self::key_pass`].
 ///    Keys of other homeservers go on.
-/// 5. **End.** The cycle waits for every task, and never aborts one. The keys it did not
-///    finish come first in the next cycle. Each homeserver marked down gets `down_until`
+/// 5. **End.** The cycle waits for every task, and never aborts one. A key still waiting
+///    for its answer once every other pass has ended and no key is left to start gives
+///    its request up, after [`UNANSWERED_REQUEST_FLOOR`] at least: see [`CycleTail`].
+///    Its homeserver is not marked down. The keys the cycle did not finish come first in
+///    the next cycle. Each homeserver marked down gets `down_until`
 ///    written on its `:Homeserver` node: see [`Self::record_homeserver_states`].
 ///
 /// The plans of later cycles leave the keys of a marked homeserver out until its
@@ -67,6 +71,8 @@ use crate::service::{WritePermits, KEY_BASED_RUN_BUDGET, KEY_BASED_SLOW_RUN_MARG
 ///
 /// Order between two keys' events is not kept: a reply, tag or follow handled before its
 /// target goes to the retry queue as a missing dependency.
+///
+/// [`UNANSWERED_REQUEST_FLOOR`]: crate::service::constants::UNANSWERED_REQUEST_FLOOR
 pub(crate) struct KeyPool {
     /// A key's pass, shared by every key of every cycle
     pass: Arc<KeyPass>,
@@ -220,6 +226,8 @@ struct KeyReport {
     /// Whether the key was left because its homeserver was marked down: before its
     /// request, or while it waited for the answer
     skipped_for_down_homeserver: bool,
+    /// Whether the key gave its request up at the end of the cycle, with no answer
+    left_unanswered: bool,
 }
 
 impl KeyReport {
@@ -229,6 +237,7 @@ impl KeyReport {
             outcome: None,
             events: None,
             skipped_for_down_homeserver: false,
+            left_unanswered: false,
         }
     }
 }
@@ -241,6 +250,8 @@ struct CycleSummary {
     keys_with_events: usize,
     /// Keys left unread because their homeserver was marked down
     keys_skipped_down: usize,
+    /// Keys that gave their request up at the end of the cycle, with no answer
+    keys_left_unanswered: usize,
     homeservers_marked_down: usize,
     homeservers_came_back: usize,
     /// The keys the cycle did not finish, in the order the next one takes them
@@ -258,6 +269,7 @@ impl CycleSummary {
             .iter()
             .filter(|key| key.skipped_for_down_homeserver)
             .count();
+        let keys_left_unanswered = reports.iter().filter(|key| key.left_unanswered).count();
         let homeservers_marked_down = plan
             .homeservers
             .iter()
@@ -278,6 +290,7 @@ impl CycleSummary {
             keys_read,
             keys_with_events,
             keys_skipped_down,
+            keys_left_unanswered,
             homeservers_marked_down,
             homeservers_came_back,
             unfinished: unfinished_keys(plan.keys.iter().map(|key| &key.planned.pk), &outcome_of),
@@ -291,6 +304,7 @@ impl CycleSummary {
             keys_read = self.keys_read,
             keys_with_events = self.keys_with_events,
             keys_skipped_down = self.keys_skipped_down,
+            keys_left_unanswered = self.keys_left_unanswered,
             keys_unfinished = self.unfinished.len(),
             homeservers_marked_down = self.homeservers_marked_down,
             homeservers_came_back = self.homeservers_came_back,
@@ -362,13 +376,14 @@ impl KeyPool {
             .await
             .inspect_err(|e| error!(error = ?e, "Failed to plan the cycle"))?;
 
+        let tail = Arc::new(CycleTail::new(plan.keys.len()));
         let reports = run_passes(
             plan.keys.iter().cloned(),
             self.key_concurrency,
             &stop,
             |key| {
-                let (pool, stop) = (self.clone(), stop.clone());
-                async move { pool.key_pass(key, &stop).await }
+                let (pool, stop, tail) = (self.clone(), stop.clone(), tail.clone());
+                async move { pool.key_pass(key, &stop, &tail).await }
             },
         )
         .await;
@@ -548,7 +563,10 @@ impl KeyPool {
     /// left unread, which moves no cursor and so loses no event, when:
     /// - the cycle stops before its homeserver answers;
     /// - its homeserver is marked down before its request is sent, or while it waits for
-    ///   the answer: the pass is woken and dropped.
+    ///   the answer: the pass is woken and dropped;
+    /// - it still waits for the answer, [`UNANSWERED_REQUEST_FLOOR`] at least, once every
+    ///   other pass of the cycle has ended and no key is left to start ([`CycleTail`]). Its
+    ///   homeserver is not marked down, and the key comes first in the next cycle.
     ///
     /// Once the key's events are being handled the pass is never left before it returns: a
     /// stop of the cycle and the pass's time limit are read between two events, and a
@@ -560,13 +578,16 @@ impl KeyPool {
     /// ([`EventProcessorError::is_homeserver_failure`]) marks that homeserver down for the
     /// cycle, and the cycle goes on. A failure of Nexus's own Neo4j or Redis marks no
     /// homeserver and sets `stop`, as does a spent budget.
+    ///
+    /// [`UNANSWERED_REQUEST_FLOOR`]: crate::service::constants::UNANSWERED_REQUEST_FLOOR
     #[tracing::instrument(
         name = "dx.user_events.process",
         skip_all,
         fields(user_id = %key.planned.pk.z32(), homeserver = %key.planned.homeserver)
     )]
-    async fn key_pass(&self, key: PoolKey, stop: &StopSignal) -> KeyReport {
+    async fn key_pass(&self, key: PoolKey, stop: &StopSignal, tail: &CycleTail) -> KeyReport {
         let _stops_run_on_panic = StopsRunOnPanic(stop);
+        let _in_progress = tail.start_pass();
         let PoolKey {
             planned: key,
             homeserver,
@@ -588,6 +609,8 @@ impl KeyPool {
             let _request_slot = homeserver.request_slot().await;
             self.pass.fetch(&key).await
         };
+        let waiting_since = Instant::now();
+        let awaiting_answer = tail.awaiting_answer();
         let fetched = tokio::select! {
             biased;
             () = stop.stopped() => return report,
@@ -598,8 +621,20 @@ impl KeyPool {
                 report.skipped_for_down_homeserver = true;
                 return report;
             }
+            // Before the tail, so an answer that has come is taken
             fetched = fetch => fetched,
+            () = tail.only_answers_awaited(waiting_since) => {
+                warn!(
+                    action = "drop_unanswered_request",
+                    waited_secs = waiting_since.elapsed().as_secs(),
+                    "No answer to the key's events request, and every other pass of the \
+                     cycle has ended; leaving the key unread for the next cycle",
+                );
+                report.left_unanswered = true;
+                return report;
+            }
         };
+        drop(awaiting_answer);
         report.events = fetched.as_ref().ok().map(Vec::len);
         homeserver.note_fetch(&fetched);
 

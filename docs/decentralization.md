@@ -81,8 +81,17 @@ place in the order, not the first. A `404` for one user backs that user off alon
 and a failed content fetch, an error of one event or a spent budget mark no HS. A
 failure of Nexus's own Neo4j or Redis marks no HS either: it ends the cycle.
 
+**A request with no answer does not hold the cycle.** A cycle waits for every key
+before the next one starts. Once every other pass has ended and no key is left to
+start, a key still waiting for its events answer after 10 s gives its request up:
+it moves no cursor, it comes first in the next cycle, and its HS is not marked down,
+since one hung request says little about an HS whose other keys answered. Without
+it, the cycle would wait for the HTTP client's timeout
+(`pubky_http_request_timeout_secs`, 300 s by default), and the timeout would mark
+the HS down.
+
 Each cycle logs one line, `Cycle ended`, with `keys_planned`, `keys_read`,
-`keys_with_events`, `keys_skipped_down`, `keys_unfinished`,
+`keys_with_events`, `keys_skipped_down`, `keys_left_unanswered`, `keys_unfinished`,
 `homeservers_marked_down`, `homeservers_came_back` and `duration_ms`. One more line
 names a HS when it is marked down, and one when its mark is removed.
 
