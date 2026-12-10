@@ -12,12 +12,13 @@ use tokio::task::{Id, JoinError, JoinSet};
 use tokio::time::MissedTickBehavior;
 use tracing::{debug, error, info, warn, Instrument};
 
-use super::user_task::{StopSignal, UserTask};
+use super::user_task::{StopSignal, TaskBackoff, UserTask};
 use crate::errors::EventProcessorError;
 use crate::events::retry::RetryScheduler;
 use crate::events::EventHandler;
 use crate::homeserver::HomeserverClient;
 use crate::service::indexer::UserStep;
+use crate::service::runner::UserNotFoundBackoff;
 use crate::service::user_hs_resolver;
 
 /// Keeps one long-lived task per planned user, see [`UserTask`].
@@ -44,6 +45,12 @@ pub struct UserTaskSupervisor {
     interval: Duration,
     /// HS PKs that must never be indexed: left out of the plan, and re-checked by each task
     hs_blacklist: HsBlacklist,
+    /// The per-user 404 backoff, shared by every task
+    not_found_backoff: Arc<UserNotFoundBackoff>,
+    /// See [WatcherConfig::initial_backoff_secs]: the first pause of each task's own backoff
+    initial_backoff_secs: u64,
+    /// See [WatcherConfig::max_backoff_secs]: the longest pause of each task's own backoff
+    max_backoff_secs: u64,
     event_handler: Arc<dyn EventHandler>,
     client: Arc<dyn HomeserverClient>,
     retry_scheduler: Arc<RetryScheduler>,
@@ -65,6 +72,9 @@ impl UserTaskSupervisor {
             monitored_hs_limit: config.monitored_homeservers_limit,
             interval: Duration::from_millis(config.external_hs_monitoring_interval_ms),
             hs_blacklist: HsBlacklist::from_config(&config.stack),
+            not_found_backoff: Arc::new(UserNotFoundBackoff::default()),
+            initial_backoff_secs: config.initial_backoff_secs,
+            max_backoff_secs: config.max_backoff_secs,
             event_handler,
             client,
             retry_scheduler,
@@ -188,6 +198,8 @@ impl UserTaskSupervisor {
             user_pk.clone(),
             step,
             self.hs_blacklist.clone(),
+            self.not_found_backoff.clone(),
+            TaskBackoff::new(self.initial_backoff_secs, self.max_backoff_secs),
             self.interval,
             StopSignal::new(stop_rx, self.shutdown_rx.clone()),
         );

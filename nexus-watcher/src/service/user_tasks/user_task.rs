@@ -1,20 +1,72 @@
 use std::future::pending;
+use std::sync::Arc;
 use std::time::Duration;
 
 use nexus_common::models::homeserver::HsBlacklist;
 use nexus_common::models::user::UserHsCursor;
 use pubky::{EventCursor, PublicKey};
 use tokio::sync::watch::Receiver;
+use tokio::time::Instant;
 use tracing::{debug, warn};
 
 use crate::errors::EventProcessorError;
 use crate::service::indexer::UserStep;
+use crate::service::runner::UserNotFoundBackoff;
 
 /// Why a user's task skips a pass
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Skip {
     /// The user's homeserver is blacklisted
     Blacklisted,
+    /// The user's stream answered 404 and the user is in the 404 backoff
+    NotFound,
+    /// The task's own backoff has not expired
+    BackedOff,
+}
+
+/// A task's own backoff after an error that ends a homeserver's run in the key-based runner
+/// ([`EventProcessorError::should_not_retry_now`]): the first pause is `initial`, and each
+/// failure in a row doubles it, up to `max`. Plain state in the task, shared with no other.
+pub(super) struct TaskBackoff {
+    initial: Duration,
+    max: Duration,
+    /// The pause the next failure sets
+    next: Duration,
+    /// Until when the task skips its passes, if it is backed off
+    until: Option<Instant>,
+}
+
+impl TaskBackoff {
+    /// A backoff that starts at `initial_secs` and doubles up to `max_secs`, see
+    /// [`WatcherConfig::initial_backoff_secs`](nexus_common::WatcherConfig::initial_backoff_secs)
+    pub(super) fn new(initial_secs: u64, max_secs: u64) -> Self {
+        let initial = Duration::from_secs(initial_secs);
+        Self {
+            initial,
+            max: Duration::from_secs(max_secs),
+            next: initial,
+            until: None,
+        }
+    }
+
+    /// Whether the task is backed off now
+    fn is_active(&self) -> bool {
+        self.until.is_some_and(|until| Instant::now() < until)
+    }
+
+    /// Backs the task off for the next pause, and doubles the one after. Returns the pause set.
+    fn record_failure(&mut self) -> Duration {
+        let pause = self.next;
+        self.until = Some(Instant::now() + pause);
+        self.next = pause.saturating_mul(2).min(self.max);
+        pause
+    }
+
+    /// Ends the backoff and starts the next one from the initial pause
+    fn clear(&mut self) {
+        self.next = self.initial;
+        self.until = None;
+    }
 }
 
 /// Tells a user's task to stop: its own stop signal, which the supervisor sets, or the
@@ -67,6 +119,10 @@ pub(super) struct UserTask {
     /// Today's per-user step, bound to the user's homeserver
     step: UserStep,
     hs_blacklist: HsBlacklist,
+    /// The per-user 404 backoff, shared by every task: it counts skipped passes
+    not_found_backoff: Arc<UserNotFoundBackoff>,
+    /// The task's own backoff
+    backoff: TaskBackoff,
     /// The pause between two passes, see
     /// [`WatcherConfig::external_hs_monitoring_interval_ms`](nexus_common::WatcherConfig::external_hs_monitoring_interval_ms)
     interval: Duration,
@@ -81,6 +137,8 @@ impl UserTask {
         user_pk: PublicKey,
         step: UserStep,
         hs_blacklist: HsBlacklist,
+        not_found_backoff: Arc<UserNotFoundBackoff>,
+        backoff: TaskBackoff,
         interval: Duration,
         stop: StopSignal,
     ) -> Self {
@@ -88,6 +146,8 @@ impl UserTask {
             user_pk,
             step,
             hs_blacklist,
+            not_found_backoff,
+            backoff,
             interval,
             stop,
             cursor: EventCursor::new(0),
@@ -122,13 +182,23 @@ impl UserTask {
         Ok(())
     }
 
-    /// Whether this pass reads the user, or why it is skipped
+    /// Whether this pass reads the user, or why it is skipped. Checks, in order, and skips on
+    /// the first "no": the homeserver blacklist, the shared 404 backoff (which counts this
+    /// skipped pass), the task's own backoff.
     async fn pre_run(&self) -> Result<(), Skip> {
         if self
             .hs_blacklist
             .is_blacklisted(self.step.homeserver_id.as_ref())
         {
             return Err(Skip::Blacklisted);
+        }
+
+        if self.not_found_backoff.consume_skip(&self.user_pk).await {
+            return Err(Skip::NotFound);
+        }
+
+        if self.backoff.is_active() {
+            return Err(Skip::BackedOff);
         }
 
         Ok(())
@@ -144,10 +214,37 @@ impl UserTask {
             .await
     }
 
-    /// Settles a pass's result. An error is logged, and the user is read again at the next
-    /// interval.
+    /// Settles a pass's result on this user alone:
+    ///
+    /// | Result | Action |
+    /// |---|---|
+    /// | `Ok` | Clear the user's 404 backoff and the task's own backoff |
+    /// | 404 for the user's stream | Record a failure in the 404 backoff |
+    /// | An error that ends a homeserver's run in the key-based runner ([`EventProcessorError::should_not_retry_now`]) | Back off the task, see [`TaskBackoff`] |
+    /// | Any other error | Log it; the user is read again at the next interval |
+    ///
+    /// A single event that fails has already gone to the retry queue in [`Self::run`].
     async fn post_run(&mut self, result: Result<(), EventProcessorError>) {
-        if let Err(err) = result {
+        let Err(err) = result else {
+            self.not_found_backoff.record_success(&self.user_pk).await;
+            self.backoff.clear();
+            return;
+        };
+
+        if err.should_not_retry_now() {
+            let pause = self.backoff.record_failure();
+            warn!(
+                ?err,
+                backoff_secs = pause.as_secs(),
+                "User's pass failed; backing off this user's task",
+            );
+        } else if err.is_not_found() {
+            self.not_found_backoff.record_failure(&self.user_pk).await;
+            warn!(
+                ?err,
+                "User event fetch returned 404; backing off this user for future passes"
+            );
+        } else {
             warn!(
                 ?err,
                 "User's pass failed; reading the user again at the next interval"
