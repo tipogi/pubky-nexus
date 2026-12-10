@@ -105,7 +105,7 @@ impl TEventProcessor for KeyBasedEventProcessor {
         let user_step = self.user_step();
         let is_shutdown = || *self.shutdown_rx.borrow();
         for (index, (user_pk, cursor)) in users.iter().enumerate() {
-            if *self.shutdown_rx.borrow() {
+            if is_shutdown() {
                 debug!("Shutdown detected; stopping user iteration");
                 return Ok(RunOutcome::Completed);
             }
@@ -186,14 +186,7 @@ impl KeyBasedEventProcessor {
         let user_ids = user_hs_resolver::get_user_ids_by_homeserver(hs_id).await?;
         debug!(user_count = user_ids.len(), "Resolved users");
 
-        let mut valid_users: Vec<(PublicKey, &str)> = Vec::with_capacity(user_ids.len());
-        for user_id in &user_ids {
-            let Ok(user_pk) = user_id.parse::<PublicKey>() else {
-                warn!(%user_id, "Invalid user public key, skipping");
-                continue;
-            };
-            valid_users.push((user_pk, user_id.as_str()));
-        }
+        let valid_users = user_hs_resolver::valid_user_keys(&user_ids, hs_id);
 
         let user_id_strs: Vec<&str> = valid_users.iter().map(|(_, id)| *id).collect();
         let cursors = UserHsCursor::read(&user_id_strs, hs_id).await?;

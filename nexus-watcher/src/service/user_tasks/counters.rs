@@ -1,6 +1,9 @@
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use tracing::info;
+
+use super::user_task::Skip;
 
 /// What the supervisor and its user tasks did since the supervisor's last tick. The tasks and
 /// the supervisor add to it; the supervisor reads and resets it once per tick, see
@@ -9,13 +12,14 @@ use tracing::info;
 pub(super) struct TickCounters {
     /// Tasks the supervisor started
     pub(super) started: AtomicU64,
-    /// Tasks that ended by themselves: asked to stop, or failed to read the user's cursor
+    /// Tasks that ended by themselves, once asked to stop
     pub(super) stopped: AtomicU64,
     /// Tasks that panicked
     pub(super) panicked: AtomicU64,
     /// Passes that read the user (not skipped)
     pub(super) passes: AtomicU64,
-    /// Passes that stored a new cursor, so handled at least one event
+    /// Passes that moved the task's cursor: they handled at least one event and stored its
+    /// cursor, or found a later one stored when that write failed
     pub(super) passes_with_events: AtomicU64,
     /// Passes skipped because the user's homeserver is blacklisted
     pub(super) skipped_blacklist: AtomicU64,
@@ -37,10 +41,21 @@ impl TickCounters {
         counter.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Logs every counter in one line, with `alive` running tasks, and resets them to zero
-    pub(super) fn log_and_reset(&self, alive: usize) {
+    /// Adds one to the counter of passes skipped for `skip`
+    pub(super) fn add_skip(&self, skip: Skip) {
+        Self::add(match skip {
+            Skip::Blacklisted => &self.skipped_blacklist,
+            Skip::NotFound => &self.skipped_not_found,
+            Skip::BackedOff => &self.skipped_backoff,
+        });
+    }
+
+    /// Logs every counter in one line, with `alive` running tasks and the `elapsed` time the
+    /// counters cover, and resets them to zero
+    pub(super) fn log_and_reset(&self, alive: usize, elapsed: Duration) {
         let take = |counter: &AtomicU64| counter.swap(0, Ordering::Relaxed);
         info!(
+            elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
             tasks_alive = alive,
             tasks_started = take(&self.started),
             tasks_stopped = take(&self.stopped),

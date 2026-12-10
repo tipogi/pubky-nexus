@@ -6,6 +6,7 @@ use crate::errors::EventProcessorError;
 use crate::events::retry::RetryScheduler;
 use crate::events::{Event, EventHandler};
 use crate::homeserver::{HomeserverClient, HsStreamEvent};
+use nexus_common::db::kv::RedisResult;
 use nexus_common::models::user::UserHsCursor;
 use opentelemetry::metrics::Counter;
 use opentelemetry::{global, KeyValue};
@@ -14,7 +15,7 @@ use pubky_social_specs::PubkyId;
 use tracing::{debug, error, info};
 
 use super::hs_mapping::HsMapping;
-use super::{handle_event_read_from, settle_event_error};
+use super::{index_event_read_from, settle_event_error};
 
 /// Counter for per-user stream events a homeserver returned at or below the
 /// ordering floor — a replay of already-indexed data, or a regression against an
@@ -56,7 +57,10 @@ impl UserStep {
     /// of how many events other users have produced.
     ///
     /// `cursor` is the user's stored cursor on this homeserver. It is moved to the cursor this
-    /// step stores, if any, so a caller that keeps it reads on from there.
+    /// step stores, if any, so a caller that keeps it reads on from there. When that write
+    /// fails, it is moved to the cursor stored now, if that can be read: a write below the
+    /// stored cursor is refused, and reading on from the old one would fetch the same batch
+    /// again on every step.
     ///
     /// `is_stopped` is read between two events: once it holds, the step stops after the event
     /// in progress and stores the cursor reached. So is `deadline`, if any: see
@@ -80,10 +84,10 @@ impl UserStep {
             return Ok(());
         }
 
-        // The run listed its users when it started and reaches each one later, so the
-        // mapping may have changed since. Events fetched from a homeserver the user is no
-        // longer read on are left alone, cursor included: after a move they may be the
-        // wipe of what the user took along.
+        // The caller found the user on this homeserver earlier (a run when it listed its users,
+        // a user's task on the tick that started it), so the mapping may have changed since.
+        // Events fetched from a homeserver the user is no longer read on are left alone,
+        // cursor included: after a move they may be the wipe of what the user took along.
         let mapping = HsMapping::stored(&user_id, &self.homeserver_id).await?;
         if !HsMapping::reads_here(mapping.as_ref()) {
             info!(
@@ -107,10 +111,16 @@ impl UserStep {
         if let Some(cursor_val) = latest_cursor {
             match UserHsCursor::write(&user_id, hs_id, cursor_val).await {
                 Ok(()) => *cursor = EventCursor::new(cursor_val),
-                Err(write_err) => error!(
-                    %user_id, %cursor_val, ?write_err,
-                    "Best-effort cursor persist failed; events may be re-processed on next run",
-                ),
+                Err(write_err) => {
+                    error!(
+                        %user_id, %cursor_val, ?write_err,
+                        "Best-effort cursor persist failed; events may be re-processed on next run",
+                    );
+                    // When the stored cursor cannot be read either, the old one is kept
+                    if let Ok(stored) = self.stored_cursor(&user_id).await {
+                        *cursor = stored;
+                    }
+                }
             }
         }
 
@@ -137,7 +147,7 @@ impl UserStep {
         is_stopped: &(dyn Fn() -> bool + Sync),
     ) -> (Option<u64>, Result<(), EventProcessorError>) {
         if is_stopped() {
-            debug!(%user_id, "Shutdown detected; exiting event loop");
+            debug!(%user_id, "Stop detected; exiting event loop");
             return (None, Ok(()));
         }
 
@@ -164,7 +174,7 @@ impl UserStep {
 
         for stream_event in stream_events {
             if is_stopped() {
-                debug!(%user_id, "Shutdown detected; exiting event loop");
+                debug!(%user_id, "Stop detected; exiting event loop");
                 break;
             }
 
@@ -180,7 +190,7 @@ impl UserStep {
 
             match Event::from_stream_event(&stream_event) {
                 Ok(Some(event)) => {
-                    if let Err(err) = self.handle_event(&event).await {
+                    if let Err(err) = self.index_event(&event).await {
                         return (latest_cursor, Err(err));
                     }
                 }
@@ -228,10 +238,20 @@ impl UserStep {
         Ok(())
     }
 
-    /// Processes an event, and settles its failure as
+    /// The user's cursor stored for this homeserver, or the start of the stream when none is
+    pub(crate) async fn stored_cursor(&self, user_id: &str) -> RedisResult<EventCursor> {
+        let stored = UserHsCursor::read(&[user_id], self.homeserver_id.as_ref())
+            .await?
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        Ok(EventCursor::new(stored))
+    }
+
+    /// Indexes an event, and settles its failure as
     /// [`TEventProcessor::handle_event`](super::TEventProcessor::handle_event) does.
-    async fn handle_event(&self, event: &Event) -> Result<(), EventProcessorError> {
-        handle_event_read_from(event, &self.homeserver_id, &self.event_handler, |e| {
+    async fn index_event(&self, event: &Event) -> Result<(), EventProcessorError> {
+        index_event_read_from(event, &self.homeserver_id, &self.event_handler, |e| {
             settle_event_error(event, e, &self.homeserver_id, Some(&self.retry_scheduler))
         })
         .await

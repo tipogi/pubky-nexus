@@ -61,12 +61,13 @@ impl UserHsCursor {
     /// Advances a user's event cursor for `hs_id`, rejecting a value that would
     /// move it backward.
     ///
-    /// Read-then-write is not atomic but is race-free in practice: the key-based
-    /// event processor is its only caller, and it writes a given `(user_id, hs_id)`
-    /// pair from one run at a time (users are processed sequentially within a run,
-    /// and the watcher waits for each run to end before starting the next).
-    /// Per-process only: the invariant would not survive running the watcher as
-    /// several replicas.
+    /// Read-then-write is not atomic but is race-free in practice: the watcher's
+    /// user task (`UserTask`) is its only caller, and the watcher keeps at most one
+    /// task per user, so one task writes a given user's cursor at a time (a moved
+    /// user's new task starts only once the old one has ended). Per-process only:
+    /// the invariant would not survive running the watcher as several replicas.
+    /// The key-based event processor, which is no longer started, writes through
+    /// the same step.
     pub async fn write(user_id: &str, hs_id: &str, cursor: u64) -> RedisResult<()> {
         let stored_cursor = Self::read(&[user_id], hs_id)
             .await?

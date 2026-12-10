@@ -16,7 +16,7 @@ use nexus_common::types::DynError;
 pub type TaskFn =
     Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Result<(), DynError>> + Send>> + Send + Sync>;
 
-/// A periodic task to be run by [`run_periodic_tasks`].
+/// A periodic task to be run by [`run_tasks`].
 ///
 /// Each task has a name (for logging), an interval in milliseconds, and an
 /// async function that will be called on every tick of its interval timer.
@@ -52,7 +52,7 @@ impl PeriodicTask {
 
 /// A boxed async function called once with the cancellation signal (see [`run_tasks`]), whose
 /// future is the whole life of a [`LongRunningTask`].
-pub type LongRunningTaskFn =
+type LongRunningTaskFn =
     Box<dyn FnOnce(Receiver<bool>) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
 
 /// A task that runs as one long future, with its own loop, next to the [`PeriodicTask`]s of
@@ -78,17 +78,6 @@ impl LongRunningTask {
             task_fn: Box::new(move |cancel_rx| Box::pin(f(cancel_rx))),
         }
     }
-}
-
-/// Runs a set of [`PeriodicTask`]s concurrently, each on its own interval tick.
-///
-/// See [`run_tasks`], which this calls without long-running tasks.
-#[cfg(test)]
-pub(crate) async fn run_periodic_tasks(
-    tasks: Vec<PeriodicTask>,
-    shutdown_rx: Receiver<bool>,
-) -> Vec<TaskResult> {
-    run_tasks(tasks, Vec::new(), shutdown_rx).await
 }
 
 /// Runs a set of [`PeriodicTask`]s concurrently, each on its own interval tick, next to a set
@@ -267,7 +256,7 @@ mod tests {
             let _ = shutdown_tx.send(true);
         });
 
-        let results = run_periodic_tasks(tasks, shutdown_rx).await;
+        let results = run_tasks(tasks, Vec::new(), shutdown_rx).await;
 
         assert_eq!(results.len(), 2);
         for r in &results {
@@ -297,7 +286,7 @@ mod tests {
             }),
         ];
 
-        let results = run_periodic_tasks(tasks, shutdown_rx).await;
+        let results = run_tasks(tasks, Vec::new(), shutdown_rx).await;
 
         let panicked: Vec<_> = results
             .iter()
@@ -341,7 +330,7 @@ mod tests {
             let _ = shutdown_tx.send(true);
         });
 
-        let results = run_periodic_tasks(tasks, shutdown_rx).await;
+        let results = run_tasks(tasks, Vec::new(), shutdown_rx).await;
 
         // Both tasks should have completed normally
         for r in &results {
@@ -381,7 +370,7 @@ mod tests {
             let _ = shutdown_tx.send(true);
         });
 
-        let results = run_periodic_tasks(tasks, shutdown_rx).await;
+        let results = run_tasks(tasks, Vec::new(), shutdown_rx).await;
 
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].outcome, TaskOutcome::Completed);
@@ -449,7 +438,7 @@ mod tests {
             let _ = shutdown_tx.send(true);
         });
 
-        let results = run_periodic_tasks(tasks, shutdown_rx).await;
+        let results = run_tasks(tasks, Vec::new(), shutdown_rx).await;
 
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].outcome, TaskOutcome::Completed);

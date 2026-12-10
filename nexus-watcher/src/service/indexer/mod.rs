@@ -131,7 +131,7 @@ pub trait TEventProcessor: Send + Sync + 'static {
 
     /// Processes an event and delegates to [`Self::handle_error`] on failure.
     async fn handle_event(&self, event: &Event) -> Result<(), EventProcessorError> {
-        handle_event_read_from(event, self.homeserver_id(), self.event_handler(), |e| {
+        index_event_read_from(event, self.homeserver_id(), self.event_handler(), |e| {
             self.handle_error(event, e)
         })
         .await
@@ -194,7 +194,7 @@ pub(crate) async fn settle_event_error(
         otel.status_message = tracing::field::Empty,
     )
 )]
-pub(crate) async fn handle_event_read_from<F, Fut>(
+pub(crate) async fn index_event_read_from<F, Fut>(
     event: &Event,
     homeserver_id: &PubkyId,
     event_handler: &Arc<dyn EventHandler>,

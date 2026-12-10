@@ -3,7 +3,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use nexus_common::models::homeserver::HsBlacklist;
-use nexus_common::models::user::UserHsCursor;
 use pubky::{EventCursor, PublicKey};
 use tokio::sync::watch::Receiver;
 use tokio::time::Instant;
@@ -55,12 +54,15 @@ impl TaskBackoff {
         self.until.is_some_and(|until| Instant::now() < until)
     }
 
-    /// Backs the task off for the next pause, and doubles the one after. Returns the pause set.
-    fn record_failure(&mut self) -> Duration {
-        let pause = self.next;
-        self.until = Some(Instant::now() + pause);
-        self.next = pause.saturating_mul(2).min(self.max);
-        pause
+    /// The pause the next failure sets
+    fn next_pause(&self) -> Duration {
+        self.next
+    }
+
+    /// Backs the task off for the next pause, and doubles the one after
+    fn record_failure(&mut self) {
+        self.until = Some(Instant::now() + self.next);
+        self.next = self.next.saturating_mul(2).min(self.max);
     }
 
     /// Ends the backoff and starts the next one from the initial pause
@@ -109,95 +111,56 @@ impl StopSignal {
 /// A user's long-lived task: reads the user on one homeserver, one pass per interval, until
 /// it is asked to stop or the watcher shuts down.
 ///
-/// It reads the user's cursor once, waits a random part of one interval, so that the tasks
-/// do not all read at start, then loops [`Self::pre_run`], [`Self::run`], [`Self::post_run`]
-/// and a sleep of one interval.
+/// It waits a random part of one interval, so that the tasks do not all read at start, then
+/// loops [`Self::pre_run`], [`Self::run`], [`Self::post_run`] and a sleep of one interval. The
+/// first pass reads the user's cursor, which is then carried from pass to pass.
 ///
 /// It is never aborted: a stop is read between two events, and the task ends after the event
 /// in progress, with its cursor stored.
 pub(super) struct UserTask {
-    user_pk: PublicKey,
+    pub(super) user_pk: PublicKey,
     /// Today's per-user step, bound to the user's homeserver
-    step: UserStep,
-    hs_blacklist: HsBlacklist,
+    pub(super) step: UserStep,
+    pub(super) hs_blacklist: HsBlacklist,
     /// The per-user 404 backoff, shared by every task: it counts skipped passes
-    not_found_backoff: Arc<UserNotFoundBackoff>,
+    pub(super) not_found_backoff: Arc<UserNotFoundBackoff>,
     /// The task's own backoff
-    backoff: TaskBackoff,
+    pub(super) backoff: TaskBackoff,
     /// The pause between two passes, see
     /// [`WatcherConfig::external_hs_monitoring_interval_ms`](nexus_common::WatcherConfig::external_hs_monitoring_interval_ms)
-    interval: Duration,
-    stop: StopSignal,
+    pub(super) interval: Duration,
+    pub(super) stop: StopSignal,
     /// What the task did since the supervisor's last tick, shared with the supervisor
-    counters: Arc<TickCounters>,
-    /// The user's cursor on the homeserver: read once at start, then moved by each pass to the
-    /// cursor it stored
-    cursor: EventCursor,
+    pub(super) counters: Arc<TickCounters>,
+    /// The user's cursor on the homeserver, once a pass has read it: each pass moves it to the
+    /// cursor it stored. `None` until a pass reads it, and while reading it fails.
+    pub(super) cursor: Option<EventCursor>,
 }
 
 impl UserTask {
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn new(
-        user_pk: PublicKey,
-        step: UserStep,
-        hs_blacklist: HsBlacklist,
-        not_found_backoff: Arc<UserNotFoundBackoff>,
-        backoff: TaskBackoff,
-        interval: Duration,
-        stop: StopSignal,
-        counters: Arc<TickCounters>,
-    ) -> Self {
-        Self {
-            user_pk,
-            step,
-            hs_blacklist,
-            not_found_backoff,
-            backoff,
-            interval,
-            stop,
-            counters,
-            cursor: EventCursor::new(0),
-        }
-    }
-
-    /// The task's whole life. Ends with `Ok` once it is asked to stop, or with the error that
-    /// kept it from reading the user's cursor at start.
-    pub(super) async fn live(mut self) -> Result<(), EventProcessorError> {
-        let user_id = self.user_pk.z32();
-        let stored = UserHsCursor::read(&[user_id.as_str()], self.step.homeserver_id.as_ref())
-            .await?
-            .into_iter()
-            .next()
-            .unwrap_or_default();
-        self.cursor = EventCursor::new(stored);
-
+    /// The task's whole life: one pass per interval until it is asked to stop
+    pub(super) async fn read_until_stopped(mut self) {
         let interval_ms = u64::try_from(self.interval.as_millis()).unwrap_or(u64::MAX);
         let mut wait = Duration::from_millis(rand::random_range(0..=interval_ms));
         while self.sleep_unless_stopped(wait).await {
-            match self.pre_run().await {
-                Ok(()) => {
-                    TickCounters::add(&self.counters.passes);
-                    let cursor_before = self.cursor.id();
-                    let result = self.run().await;
-                    if self.cursor.id() != cursor_before {
-                        TickCounters::add(&self.counters.passes_with_events);
-                    }
-                    self.post_run(result).await;
-                }
-                Err(skip) => {
-                    TickCounters::add(match skip {
-                        Skip::Blacklisted => &self.counters.skipped_blacklist,
-                        Skip::NotFound => &self.counters.skipped_not_found,
-                        Skip::BackedOff => &self.counters.skipped_backoff,
-                    });
-                    debug!(?skip, "Skipping this pass");
-                }
-            }
+            self.pass().await;
             wait = self.interval;
         }
 
         debug!("User task stopped");
-        Ok(())
+    }
+
+    /// One pass: [`Self::pre_run`], then [`Self::run`] and [`Self::post_run`] unless it skips
+    async fn pass(&mut self) {
+        if let Err(skip) = self.pre_run().await {
+            self.counters.add_skip(skip);
+            debug!(?skip, "Skipping this pass");
+            return;
+        }
+
+        TickCounters::add(&self.counters.passes);
+        let result = self.run().await;
+        self.post_run(result).await;
     }
 
     /// Whether this pass reads the user, or why it is skipped. Checks, in order, and skips on
@@ -222,14 +185,28 @@ impl UserTask {
         Ok(())
     }
 
-    /// One pass: today's per-user step ([`UserStep::process_user`]), with no run budget. The
-    /// cursor it stores is carried to the next pass.
+    /// Today's per-user step ([`UserStep::process_user`]), with no run budget, from the
+    /// task's cursor, read first if the task holds none yet. The cursor the step leaves is
+    /// carried to the next pass.
     async fn run(&mut self) -> Result<(), EventProcessorError> {
+        let mut cursor = match self.cursor {
+            Some(cursor) => cursor,
+            None => self.step.stored_cursor(&self.user_pk.z32()).await?,
+        };
+        let cursor_before = cursor.id();
+
         let stop = &self.stop;
         let is_stopped = || stop.is_set();
-        self.step
-            .process_user(&self.user_pk, &mut self.cursor, None, &is_stopped)
-            .await
+        let result = self
+            .step
+            .process_user(&self.user_pk, &mut cursor, None, &is_stopped)
+            .await;
+
+        self.cursor = Some(cursor);
+        if cursor.id() != cursor_before {
+            TickCounters::add(&self.counters.passes_with_events);
+        }
+        result
     }
 
     /// Settles a pass's result on this user alone:
@@ -241,7 +218,8 @@ impl UserTask {
     /// | An error that ends a homeserver's run in the key-based runner ([`EventProcessorError::should_not_retry_now`]) | Back off the task, see [`TaskBackoff`] |
     /// | Any other error | Log it; the user is read again at the next interval |
     ///
-    /// A single event that fails has already gone to the retry queue in [`Self::run`].
+    /// A failed read of the user's cursor is settled the same way. A single event that fails
+    /// has already gone to the retry queue in [`Self::run`].
     async fn post_run(&mut self, result: Result<(), EventProcessorError>) {
         let Err(err) = result else {
             self.not_found_backoff.record_success(&self.user_pk).await;
@@ -251,7 +229,8 @@ impl UserTask {
 
         if err.should_not_retry_now() {
             TickCounters::add(&self.counters.errors_should_not_retry_now);
-            let pause = self.backoff.record_failure();
+            let pause = self.backoff.next_pause();
+            self.backoff.record_failure();
             warn!(
                 ?err,
                 backoff_secs = pause.as_secs(),
