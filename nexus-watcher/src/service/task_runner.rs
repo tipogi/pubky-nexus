@@ -16,7 +16,7 @@ use nexus_common::types::DynError;
 pub type TaskFn =
     Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Result<(), DynError>> + Send>> + Send + Sync>;
 
-/// A periodic task to be run by [`run_periodic_tasks`].
+/// A periodic task to be run by [`run_tasks`].
 ///
 /// Each task has a name (for logging), an interval in milliseconds, and an
 /// async function that will be called on every tick of its interval timer.
@@ -50,12 +50,45 @@ impl PeriodicTask {
     }
 }
 
-/// Runs a set of [`PeriodicTask`]s concurrently, each on its own interval tick.
+/// A boxed async function called once with the cancellation signal (see [`run_tasks`]), whose
+/// future is the whole life of a [`LongRunningTask`].
+type LongRunningTaskFn =
+    Box<dyn FnOnce(Receiver<bool>) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
+
+/// A task that runs as one long future, with its own loop, next to the [`PeriodicTask`]s of
+/// [`run_tasks`].
+///
+/// Its future must end once the shutdown signal, which it holds itself, or the cancellation
+/// signal it is given is set.
+pub(crate) struct LongRunningTask {
+    name: String,
+    task_fn: LongRunningTaskFn,
+}
+
+impl LongRunningTask {
+    /// Create a [`LongRunningTask`] from a name and a function that takes the cancellation
+    /// signal and returns the task's future.
+    pub fn new<F, Fut>(name: impl Into<String>, f: F) -> Self
+    where
+        F: FnOnce(Receiver<bool>) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        Self {
+            name: name.into(),
+            task_fn: Box::new(move |cancel_rx| Box::pin(f(cancel_rx))),
+        }
+    }
+}
+
+/// Runs a set of [`PeriodicTask`]s concurrently, each on its own interval tick, next to a set
+/// of [`LongRunningTask`]s.
 ///
 /// Each task runs in a loop that:
 /// 1. Waits for the next interval tick (using the task's own `interval_ms`)
 /// 2. Calls the task's async function
 /// 3. Checks for shutdown or cancellation signals
+///
+/// A long-running task is spawned once, given the cancellation signal, and ends on its own.
 ///
 /// If any task **panics**, an internal cancellation signal is sent so that all
 /// other tasks stop after completing their current iteration. The function
@@ -66,8 +99,9 @@ impl PeriodicTask {
 /// # Returns
 ///
 /// A `Vec<TaskResult>` with one entry per task, indicating how it finished.
-pub(crate) async fn run_periodic_tasks(
+pub(crate) async fn run_tasks(
     tasks: Vec<PeriodicTask>,
+    long_running_tasks: Vec<LongRunningTask>,
     shutdown_rx: Receiver<bool>,
 ) -> Vec<TaskResult> {
     let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -107,6 +141,11 @@ pub(crate) async fn run_periodic_tasks(
                 }
             }
         });
+        name_map.insert(handle.id(), task.name);
+    }
+
+    for task in long_running_tasks {
+        let handle = join_set.spawn((task.task_fn)(cancel_rx.clone()));
         name_map.insert(handle.id(), task.name);
     }
 
@@ -217,7 +256,7 @@ mod tests {
             let _ = shutdown_tx.send(true);
         });
 
-        let results = run_periodic_tasks(tasks, shutdown_rx).await;
+        let results = run_tasks(tasks, Vec::new(), shutdown_rx).await;
 
         assert_eq!(results.len(), 2);
         for r in &results {
@@ -247,7 +286,7 @@ mod tests {
             }),
         ];
 
-        let results = run_periodic_tasks(tasks, shutdown_rx).await;
+        let results = run_tasks(tasks, Vec::new(), shutdown_rx).await;
 
         let panicked: Vec<_> = results
             .iter()
@@ -291,7 +330,7 @@ mod tests {
             let _ = shutdown_tx.send(true);
         });
 
-        let results = run_periodic_tasks(tasks, shutdown_rx).await;
+        let results = run_tasks(tasks, Vec::new(), shutdown_rx).await;
 
         // Both tasks should have completed normally
         for r in &results {
@@ -331,7 +370,7 @@ mod tests {
             let _ = shutdown_tx.send(true);
         });
 
-        let results = run_periodic_tasks(tasks, shutdown_rx).await;
+        let results = run_tasks(tasks, Vec::new(), shutdown_rx).await;
 
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].outcome, TaskOutcome::Completed);
@@ -399,7 +438,7 @@ mod tests {
             let _ = shutdown_tx.send(true);
         });
 
-        let results = run_periodic_tasks(tasks, shutdown_rx).await;
+        let results = run_tasks(tasks, Vec::new(), shutdown_rx).await;
 
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].outcome, TaskOutcome::Completed);

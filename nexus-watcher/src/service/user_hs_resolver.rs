@@ -650,6 +650,24 @@ pub async fn get_user_ids_by_homeserver(hs_id: &str) -> GraphResult<Vec<String>>
     Ok(maybe_user_ids.unwrap_or_default())
 }
 
+/// Each id of `user_ids`, bound on `hs_id`, that is a valid public key, with its key. Logs the
+/// others and leaves them out.
+pub(crate) fn valid_user_keys<'a>(
+    user_ids: &'a [String],
+    hs_id: &str,
+) -> Vec<(PublicKey, &'a str)> {
+    user_ids
+        .iter()
+        .filter_map(|user_id| match user_id.parse::<PublicKey>() {
+            Ok(user_pk) => Some((user_pk, user_id.as_str())),
+            Err(_) => {
+                warn!(%user_id, homeserver = %hs_id, "Invalid user public key, skipping");
+                None
+            }
+        })
+        .collect()
+}
+
 struct HsResolverMetrics {
     run_total: Histogram<u64>,
     run_failed: Histogram<u64>,

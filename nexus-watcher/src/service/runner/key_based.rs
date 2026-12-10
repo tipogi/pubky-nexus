@@ -118,19 +118,18 @@ impl KeyBasedEventProcessorRunner {
             retry_scheduler,
         }
     }
+}
 
-    /// Returns the HS IDs relevant for this run, ordered by their priority.
-    async fn hs_by_priority(&self) -> Result<Vec<String>, DynError> {
-        let active_hs_ids = Homeserver::get_all_active_from_graph().await?;
-
-        let result_hs_ids: Vec<String> = active_hs_ids
-            .into_iter()
-            // Exclude any blacklisted HS
-            .filter(|hs_id| !self.hs_blacklist.is_blacklisted(hs_id))
-            .collect();
-
-        Ok(result_hs_ids)
-    }
+/// Returns the HS IDs with non-stale bound users, ordered by their priority, without the ones
+/// `hs_blacklist` holds.
+pub(crate) async fn homeservers_by_priority(
+    hs_blacklist: &HsBlacklist,
+) -> Result<Vec<String>, DynError> {
+    Ok(Homeserver::get_all_active_from_graph()
+        .await?
+        .into_iter()
+        .filter(|hs_id| !hs_blacklist.is_blacklisted(hs_id))
+        .collect())
 }
 
 #[async_trait::async_trait]
@@ -157,7 +156,7 @@ impl TEventProcessorRunner for KeyBasedEventProcessorRunner {
     }
 
     async fn pre_run(&self) -> Result<Vec<String>, DynError> {
-        self.hs_by_priority().await
+        homeservers_by_priority(&self.hs_blacklist).await
     }
 
     fn poll_limit(&self) -> usize {

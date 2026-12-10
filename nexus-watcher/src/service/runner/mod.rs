@@ -3,6 +3,7 @@ mod key_based_hs_backoff;
 mod key_based_user_backoff;
 mod key_based_user_resume;
 
+pub(crate) use key_based::homeservers_by_priority;
 pub use key_based::KeyBasedEventProcessorRunner;
 pub use key_based_hs_backoff::HomeserverBackoff;
 pub use key_based_user_backoff::UserNotFoundBackoff;

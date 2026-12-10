@@ -12,6 +12,9 @@ const MAX_FAILURES: u32 = 10;
 /// subsequent runs that user should be skipped: the 1st 404 skips the user once,
 /// the 2nd skips twice, and so on, capped at `MAX_FAILURES`.
 /// A successful fetch clears the user's state.
+///
+/// A user's task (`UserTask`) shares this backoff with every other task, and a "run" there is
+/// one of its passes: a pass the backoff skips counts as a skipped run.
 #[derive(Default)]
 pub struct UserNotFoundBackoff {
     inner: Mutex<HashMap<PublicKey, BackoffEntry>>,
