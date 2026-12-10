@@ -9,6 +9,7 @@ use tokio::sync::watch::Receiver;
 use tokio::time::Instant;
 use tracing::{debug, warn};
 
+use super::counters::TickCounters;
 use crate::errors::EventProcessorError;
 use crate::service::indexer::UserStep;
 use crate::service::runner::UserNotFoundBackoff;
@@ -127,12 +128,15 @@ pub(super) struct UserTask {
     /// [`WatcherConfig::external_hs_monitoring_interval_ms`](nexus_common::WatcherConfig::external_hs_monitoring_interval_ms)
     interval: Duration,
     stop: StopSignal,
+    /// What the task did since the supervisor's last tick, shared with the supervisor
+    counters: Arc<TickCounters>,
     /// The user's cursor on the homeserver: read once at start, then moved by each pass to the
     /// cursor it stored
     cursor: EventCursor,
 }
 
 impl UserTask {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         user_pk: PublicKey,
         step: UserStep,
@@ -141,6 +145,7 @@ impl UserTask {
         backoff: TaskBackoff,
         interval: Duration,
         stop: StopSignal,
+        counters: Arc<TickCounters>,
     ) -> Self {
         Self {
             user_pk,
@@ -150,6 +155,7 @@ impl UserTask {
             backoff,
             interval,
             stop,
+            counters,
             cursor: EventCursor::new(0),
         }
     }
@@ -170,10 +176,22 @@ impl UserTask {
         while self.sleep_unless_stopped(wait).await {
             match self.pre_run().await {
                 Ok(()) => {
+                    TickCounters::add(&self.counters.passes);
+                    let cursor_before = self.cursor.id();
                     let result = self.run().await;
+                    if self.cursor.id() != cursor_before {
+                        TickCounters::add(&self.counters.passes_with_events);
+                    }
                     self.post_run(result).await;
                 }
-                Err(skip) => debug!(?skip, "Skipping this pass"),
+                Err(skip) => {
+                    TickCounters::add(match skip {
+                        Skip::Blacklisted => &self.counters.skipped_blacklist,
+                        Skip::NotFound => &self.counters.skipped_not_found,
+                        Skip::BackedOff => &self.counters.skipped_backoff,
+                    });
+                    debug!(?skip, "Skipping this pass");
+                }
             }
             wait = self.interval;
         }
@@ -232,6 +250,7 @@ impl UserTask {
         };
 
         if err.should_not_retry_now() {
+            TickCounters::add(&self.counters.errors_should_not_retry_now);
             let pause = self.backoff.record_failure();
             warn!(
                 ?err,
@@ -239,12 +258,14 @@ impl UserTask {
                 "User's pass failed; backing off this user's task",
             );
         } else if err.is_not_found() {
+            TickCounters::add(&self.counters.errors_not_found);
             self.not_found_backoff.record_failure(&self.user_pk).await;
             warn!(
                 ?err,
                 "User event fetch returned 404; backing off this user for future passes"
             );
         } else {
+            TickCounters::add(&self.counters.errors_other);
             warn!(
                 ?err,
                 "User's pass failed; reading the user again at the next interval"

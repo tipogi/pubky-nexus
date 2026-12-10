@@ -2,6 +2,7 @@
 //! and a supervisor keeps the set of tasks in step with the graph. A prototype that replaces
 //! the key-based runner's periodic task, see [`UserTaskSupervisor`].
 
+mod counters;
 mod supervisor;
 mod user_task;
 

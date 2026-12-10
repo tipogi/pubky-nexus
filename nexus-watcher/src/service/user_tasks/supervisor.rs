@@ -12,6 +12,7 @@ use tokio::task::{Id, JoinError, JoinSet};
 use tokio::time::MissedTickBehavior;
 use tracing::{debug, error, info, warn, Instrument};
 
+use super::counters::TickCounters;
 use super::user_task::{StopSignal, TaskBackoff, UserTask};
 use crate::errors::EventProcessorError;
 use crate::events::retry::RetryScheduler;
@@ -36,6 +37,9 @@ use crate::service::user_hs_resolver;
 ///
 /// A user's task is keyed by user, not by homeserver, so only one task ever writes a user's
 /// cursor. No task is aborted, and there is no cap on the tasks.
+///
+/// Each tick ends with one log line of what the supervisor and its tasks did since the last
+/// tick, see [`TickCounters::log_and_reset`].
 pub struct UserTaskSupervisor {
     /// See [WatcherConfig::key_based_events_limit]
     limit: u16,
@@ -51,6 +55,8 @@ pub struct UserTaskSupervisor {
     initial_backoff_secs: u64,
     /// See [WatcherConfig::max_backoff_secs]: the longest pause of each task's own backoff
     max_backoff_secs: u64,
+    /// What the supervisor and its tasks did since the last tick, shared with every task
+    counters: Arc<TickCounters>,
     event_handler: Arc<dyn EventHandler>,
     client: Arc<dyn HomeserverClient>,
     retry_scheduler: Arc<RetryScheduler>,
@@ -75,6 +81,7 @@ impl UserTaskSupervisor {
             not_found_backoff: Arc::new(UserNotFoundBackoff::default()),
             initial_backoff_secs: config.initial_backoff_secs,
             max_backoff_secs: config.max_backoff_secs,
+            counters: Arc::new(TickCounters::default()),
             event_handler,
             client,
             retry_scheduler,
@@ -110,9 +117,16 @@ impl UserTaskSupervisor {
         info!("Every user task stopped");
     }
 
-    /// One tick: collect the ended tasks, read the plan, and start or stop tasks to match it
+    /// One tick: collect the ended tasks, read the plan, start or stop tasks to match it, and
+    /// log the counters
     async fn tick(&self, tasks: &mut UserTasks) {
-        let panicked = tasks.collect_ended();
+        self.reconcile(tasks).await;
+        self.counters.log_and_reset(tasks.set.len());
+    }
+
+    /// Collects the ended tasks, reads the plan, and starts or stops tasks to match it
+    async fn reconcile(&self, tasks: &mut UserTasks) {
+        let panicked = tasks.collect_ended(&self.counters);
         if panicked > 0 {
             warn!(
                 panicked,
@@ -202,9 +216,11 @@ impl UserTaskSupervisor {
             TaskBackoff::new(self.initial_backoff_secs, self.max_backoff_secs),
             self.interval,
             StopSignal::new(stop_rx, self.shutdown_rx.clone()),
+            self.counters.clone(),
         );
 
         let handle = tasks.set.spawn(task.live().instrument(span));
+        TickCounters::add(&self.counters.started);
         tasks.user_of.insert(handle.id(), user_pk.clone());
         tasks.by_user.insert(
             user_pk,
@@ -256,13 +272,16 @@ struct UserTasks {
 }
 
 impl UserTasks {
-    /// Takes the tasks that ended, without waiting, and drops their users. Returns how many
-    /// panicked.
-    fn collect_ended(&mut self) -> usize {
+    /// Takes the tasks that ended, without waiting, drops their users, and adds each to
+    /// `counters` as stopped or panicked. Returns how many panicked.
+    fn collect_ended(&mut self, counters: &TickCounters) -> usize {
         let mut panicked = 0;
         while let Some(ended) = self.set.try_join_next_with_id() {
             if self.settle(ended) {
+                TickCounters::add(&counters.panicked);
                 panicked += 1;
+            } else {
+                TickCounters::add(&counters.stopped);
             }
         }
         panicked
