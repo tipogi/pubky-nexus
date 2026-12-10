@@ -5,6 +5,7 @@ mod seed;
 pub mod stats;
 mod task_runner;
 pub mod user_hs_resolver;
+mod user_tasks;
 
 /// Module exports
 pub use constants::{
@@ -13,8 +14,9 @@ pub use constants::{
 pub use indexer::{KeyBasedEventProcessor, RunError, RunOutcome, TEventProcessor};
 pub use runner::{KeyBasedEventProcessorRunner, TEventProcessorRunner};
 pub use seed::SeedError;
-pub(crate) use task_runner::{run_periodic_tasks, PeriodicTask};
+pub(crate) use task_runner::{run_tasks, LongRunningTask, PeriodicTask};
 pub use user_hs_resolver::UserHsResolverRunner;
+pub use user_tasks::UserTaskSupervisor;
 
 use crate::events::retry::{RetryProcessor, RetryScheduler};
 use crate::events::{DefaultEventHandler, EventHandler};
@@ -62,11 +64,13 @@ impl NexusWatcher {
         WatcherConfig::load_or_create(config_file_path, DEFAULT_WATCHER_CONFIG_TOML).await
     }
 
-    /// Starts the Nexus Watcher with parallel periodic task loops.
+    /// Starts the Nexus Watcher with parallel task loops.
     ///
     /// Runs three tasks, each on its own tick interval:
-    /// 1. **Key-based indexing** of every homeserver, task `external-homeservers`
-    ///    ([`WatcherConfig::external_hs_monitoring_interval_ms`]).
+    /// 1. **User tasks**, task `user-supervisor`: a [`UserTaskSupervisor`] that keeps one
+    ///    long-lived task per planned user, and waits for them all on shutdown
+    ///    ([`WatcherConfig::external_hs_monitoring_interval_ms`]). It replaces the key-based
+    ///    runner's periodic task, [`KeyBasedEventProcessorRunner`], which is no longer started.
     /// 2. **User HS resolver** ([`WatcherConfig::hs_resolver_interval_ms`]).
     /// 3. **Retry processor** ([`WatcherConfig::retry_processor_interval_ms`]).
     ///
@@ -85,7 +89,6 @@ impl NexusWatcher {
     pub async fn start(shutdown_rx: Receiver<bool>, config: WatcherConfig) -> Result<(), DynError> {
         debug!(?config, "Running NexusWatcher with ");
 
-        let external_hs_monitoring_interval_ms = config.external_hs_monitoring_interval_ms;
         let hs_resolver_interval_ms = config.hs_resolver_interval_ms;
         let retry_processor_interval_ms = config.retry_processor_interval_ms;
 
@@ -112,13 +115,13 @@ impl NexusWatcher {
             Arc::new(DefaultEventHandler::from_config(&config, client.clone()));
         let retry_scheduler = Arc::new(RetryScheduler::from_config(&config));
 
-        let key_based_runner = Arc::new(KeyBasedEventProcessorRunner::new(
+        let user_supervisor = UserTaskSupervisor::new(
             &config,
             client.clone(),
             event_handler.clone(),
             retry_scheduler,
             shutdown_rx.clone(),
-        ));
+        );
         let user_hs_resolver_runner = Arc::new(UserHsResolverRunner::from_config(
             &config,
             client,
@@ -133,14 +136,6 @@ impl NexusWatcher {
         ));
 
         let tasks = vec![
-            PeriodicTask::new(
-                "external-homeservers",
-                external_hs_monitoring_interval_ms,
-                move || {
-                    let runner = key_based_runner.clone();
-                    async move { runner.run().await.map(|_| ()) }
-                },
-            ),
             PeriodicTask::new("user-hs-resolver", hs_resolver_interval_ms, move || {
                 let runner = user_hs_resolver_runner.clone();
                 async move { runner.run().await }
@@ -151,7 +146,11 @@ impl NexusWatcher {
             }),
         ];
 
-        let task_results = run_periodic_tasks(tasks, shutdown_rx).await;
+        let long_running_tasks = vec![LongRunningTask::new("user-supervisor", |cancel_rx| {
+            user_supervisor.run(cancel_rx)
+        })];
+
+        let task_results = run_tasks(tasks, long_running_tasks, shutdown_rx).await;
 
         info!("Nexus Watcher shut down gracefully");
         task_results_into_result(task_results)
