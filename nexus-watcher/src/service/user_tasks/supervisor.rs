@@ -228,7 +228,6 @@ impl UserTaskSupervisor {
         }
 
         let readable = PubkyId::try_from(hs_id)
-            .map_err(|e| e.to_string())
             .and_then(|homeserver_id| homeserver_id.to_public_key().map(|_| homeserver_id));
         match readable {
             Ok(homeserver_id) => Some(homeserver_id),

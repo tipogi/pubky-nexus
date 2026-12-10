@@ -125,14 +125,11 @@ impl KeyBasedEventProcessorRunner {
 pub(crate) async fn homeservers_by_priority(
     hs_blacklist: &HsBlacklist,
 ) -> Result<Vec<String>, DynError> {
-    let active_hs_ids = Homeserver::get_all_active_from_graph().await?;
-
-    let result_hs_ids: Vec<String> = active_hs_ids
+    Ok(Homeserver::get_all_active_from_graph()
+        .await?
         .into_iter()
         .filter(|hs_id| !hs_blacklist.is_blacklisted(hs_id))
-        .collect();
-
-    Ok(result_hs_ids)
+        .collect())
 }
 
 #[async_trait::async_trait]
